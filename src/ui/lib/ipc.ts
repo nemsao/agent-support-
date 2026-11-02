@@ -3,6 +3,7 @@
 
 import { useAppStore } from '../store/appStore';
 import type { TelegramForumTopicContext } from '../../models/telegram';
+import type { AIChatRecipientRequest } from '../../models/aiChatTools';
 
 
 declare global {
@@ -395,6 +396,9 @@ declare global {
         getWebhookPort: () => Promise<{ success: boolean; port?: number }>;
       };
       ai: {
+        getGlobalConfig:  () => Promise<{ success: boolean; config?: any; error?: string }>;
+        saveGlobalConfig: (config: any) => Promise<{ success: boolean; error?: string }>;
+        testGlobalConfig: (config?: any) => Promise<{ success: boolean; message?: string; error?: string }>;
         listAssistants:  () => Promise<{ success: boolean; assistants: any[]; error?: string }>;
         getAssistant:    (id: string) => Promise<{ success: boolean; assistant?: any; error?: string }>;
         getDefault:      () => Promise<{ success: boolean; assistant: any | null }>;
@@ -405,7 +409,8 @@ declare global {
         uploadFile:      (assistantId: string, filePath: string) => Promise<{ success: boolean; id?: number; fileName?: string; error?: string }>;
         removeFile:      (fileId: number) => Promise<{ success: boolean; error?: string }>;
         suggest:         (assistantId: string, chatHistory: any[]) => Promise<{ success: boolean; suggestions: string[]; error?: string }>;
-        chat:            (assistantId: string, messages: any[], structured?: boolean, maxTokens?: number) => Promise<{ success: boolean; result?: string; totalTokens?: number; promptTokens?: number; completionTokens?: number; error?: string }>;
+        chat:            (assistantId: string, messages: any[], structured?: boolean, maxTokens?: number, workflowTools?: boolean, triggerData?: any) => Promise<{ success: boolean; result?: string; recipientRequest?: AIChatRecipientRequest; totalTokens?: number; promptTokens?: number; completionTokens?: number; error?: string }>;
+    workflowAgent:   (params: { assistantId: string; currentNodes: any[]; currentEdges: any[]; channel: string; userPrompt: string; history: Array<{ role: 'user' | 'assistant'; content: string }> }) => Promise<any>;
         getAccountAssistant:  (zaloId: string, role: string) => Promise<{ success: boolean; assistant?: any | null; error?: string }>;
         setAccountAssistant:  (zaloId: string, role: string, assistantId: string | null) => Promise<{ success: boolean; error?: string }>;
         getAccountAssistants: (zaloId: string) => Promise<{ success: boolean; suggestion?: string | null; panel?: string | null; error?: string }>;
@@ -413,10 +418,15 @@ declare global {
         getUsageStats: (opts?: { assistantId?: string; days?: number }) => Promise<{ success: boolean; stats: any[]; error?: string }>;
         // AI Conversations
         getOrCreateConversation: (params: { zaloId: string; threadId: string; assistantId: string }) => Promise<{ success: boolean; conversation?: any; error?: string }>;
+        createConversation:       (params: { zaloId: string; threadId: string; assistantId: string }) => Promise<{ success: boolean; conversation?: any; error?: string }>;
         getConversationMessages: (params: { conversationId: string }) => Promise<{ success: boolean; messages: any[]; error?: string }>;
         addConversationMessage:  (params: { conversationId: string; role: string; content: string; segmentsJson?: string }) => Promise<{ success: boolean; error?: string }>;
         getConversations:        (params: { zaloId: string; threadId: string }) => Promise<{ success: boolean; conversations: any[]; error?: string }>;
         deleteConversation:      (params: { conversationId: string }) => Promise<{ success: boolean; error?: string }>;
+        getQuoteRecipients:      (params: { assistantId: string; accountId: string }) => Promise<{ success: boolean; recipients: any[]; error?: string }>;
+        saveQuoteRecipients:     (params: { assistantId: string; accountId: string; recipients: any[] }) => Promise<{ success: boolean; recipients: any[]; error?: string }>;
+        getPendingQuoteReplies:  (params: { assistantId: string; accountId: string; threadId: string }) => Promise<{ success: boolean; replies: any[]; error?: string }>;
+        completeQuoteReplies:    (params: { assistantId: string; accountId: string; threadId: string; replyIds: string[] }) => Promise<{ success: boolean; count: number; error?: string }>;
       };
       tunnel: {
         start:  () => Promise<{ success: boolean; url?: string; error?: string }>;
@@ -778,6 +788,14 @@ function wrapErpApi<T extends Record<string, any> | undefined>(api: T): T {
 
 const erp = wrapErpApi(window.electronAPI?.erp);
 
+// The renderer can also be opened directly by Vite in a normal browser for
+// UI inspection. In that environment Electron's preload bridge does not
+// exist, so event subscriptions must safely become no-ops instead of making
+// React hooks crash with "ipc.on is not a function".
+const noopUnsubscribe = () => {};
+const noopOn = (_channel: string, _callback: (...args: any[]) => void) => noopUnsubscribe;
+const noopRemoveAllListeners = (_channel: string) => {};
+
 export const ipc = {
   login: window.electronAPI?.login,
   zalo: window.electronAPI?.zalo,
@@ -805,8 +823,8 @@ export const ipc = {
   lockScreen: window.electronAPI?.lockScreen,
   library: window.electronAPI?.library,
   logs: window.electronAPI?.logs,
-  on: window.electronAPI?.on,
-  removeAllListeners: window.electronAPI?.removeAllListeners,
+  on: window.electronAPI?.on ?? noopOn,
+  removeAllListeners: window.electronAPI?.removeAllListeners ?? noopRemoveAllListeners,
 };
 
 /**

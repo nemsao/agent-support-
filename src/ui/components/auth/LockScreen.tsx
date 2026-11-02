@@ -23,11 +23,11 @@ export default function LockScreen({ onUnlock }: Props) {
 
   // Check cooldown on mount
   useEffect(() => {
-    ipc.lockScreen.status().then(res => {
+    ipc.lockScreen?.status?.().then(res => {
       if (res.isCoolingDown && res.remainingCooldown) {
         setCooldown(res.remainingCooldown);
       }
-    });
+    }).catch(() => {});
   }, []);
 
   // Cooldown timer

@@ -9,6 +9,7 @@ import Logger from '../../src/utils/Logger';
 import EventBroadcaster from '../../src/services/event/EventBroadcaster';
 import FileStorageService from '../../src/services/file/FileStorageService';
 import { uploadEmployeeMedia } from './proxyHelper';
+import ChatZaloTrackingService from '../../src/services/ai/ChatZaloTrackingService';
 
 /**
  * Registry of IPC handler functions.
@@ -110,6 +111,9 @@ async function prepareLocalFilesForProxy(params: any): Promise<any> {
 
 function wrap(channel: string, fn: (service: ZaloService, params: any) => Promise<any>) {
     const handler = async (_event: any, params: any) => {
+        let trackedDeliveryId: string | undefined;
+        let tracking: ChatZaloTrackingService | undefined;
+        let deliverySucceeded = false;
         try {
             // ─── Workspace-aware proxy routing ─────────────────────────
             // Skip if this call comes from HttpRelayService (boss-side proxy)
@@ -128,10 +132,23 @@ function wrap(channel: string, fn: (service: ZaloService, params: any) => Promis
             // ───────────────────────────────────────────────────────────
 
             // Strip relay flag before passing to service
-            let { auth, isReconnection = false, _fromRelay, ...rest } = params;
+            let { auth, isReconnection = false, _fromRelay, strictAccountId = false, aiChatRequestId, aiChatDisplayName, ...rest } = params;
             if (!auth) return { error: 'Missing auth' };
 
-            let zaloId = resolveZaloId(auth);
+            let zaloId: string;
+            if (strictAccountId) {
+                // AI popup selection must never fall back to a different connected account.
+                const authObj = typeof auth === 'string' ? JSON.parse(auth) : auth;
+                const requestedId = String(authObj?.accountId || '');
+                const connection = requestedId ? ConnectionManager.getConnection(requestedId) : undefined;
+                if (!connection || !ConnectionManager.isConnected(requestedId)) {
+                    return { success: false, error: 'Tài khoản Zalo đã chọn chưa kết nối.' };
+                }
+                zaloId = requestedId;
+                auth = { ...(connection.auth?.cookies ? connection.auth : authObj), accountId: requestedId };
+            } else {
+                zaloId = resolveZaloId(auth);
+            }
 
             // ─── Fallback: suy luận zaloId từ cookies-less auth + activeAccountId ──
             // Khi có nhiều connection và cookies rỗng, resolveZaloId không match được.
@@ -161,10 +178,37 @@ function wrap(channel: string, fn: (service: ZaloService, params: any) => Promis
             // ──────────────────────────────────────────────────────────────
 
             const service = await getService(typeof auth === 'string' ? auth : JSON.stringify(auth), isReconnection);
+            if (strictAccountId && service.getZaloId() !== zaloId) {
+                return { success: false, error: 'Tài khoản gửi không khớp với tài khoản Zalo đã chọn.' };
+            }
+            if (aiChatRequestId) {
+                if (channel !== 'zalo:sendMessage' || !strictAccountId || typeof rest.message !== 'string') {
+                    throw new Error('Yêu cầu theo dõi tin Agent không hợp lệ.');
+                }
+                tracking = new ChatZaloTrackingService(DatabaseService.getInstance());
+                trackedDeliveryId = tracking.beginSend(String(aiChatRequestId), zaloId, rest.threadId, rest.type,
+                    rest.message, String(aiChatDisplayName || ''));
+            }
             const result = await fn(service, rest);
+            deliverySucceeded = true;
+            if (trackedDeliveryId && tracking) {
+                const messageId = result?.message?.msgId ?? result?.msgId;
+                Logger.info(`[zaloIpc] AI quote send accepted assistantTask=${aiChatRequestId} accountId=${zaloId} threadId=${rest.threadId} threadType=${rest.type} displayName=${String(aiChatDisplayName || '').slice(0, 100)} messageId=${messageId == null ? '(missing)' : String(messageId)}`);
+                try { tracking.finishSend(trackedDeliveryId, result); }
+                catch (trackingError: any) {
+                    Logger.error(`[zaloIpc] Message sent but anchor could not be saved: ${trackingError.message}`);
+                    return { success: true, response: result, trackingWarning: 'Tin đã gửi nhưng chưa lưu được mốc để thu thập phản hồi.' };
+                }
+                if (messageId == null) {
+                    return { success: true, response: result, trackingWarning: 'Zalo đã nhận yêu cầu gửi, nhưng phản hồi API không có message ID để xác minh mốc hội thoại.' };
+                }
+            }
             return { success: true, response: result };
         } catch (error: any) {
             const errorMsg = error?.message || error?.toString() || 'Unknown error';
+            if (trackedDeliveryId && tracking && !deliverySucceeded) {
+                try { tracking.failSend(trackedDeliveryId, errorMsg); } catch {}
+            }
             Logger.error(`[zaloIpc] ${channel} error:`, error);
             return { success: false, error: errorMsg };
         }

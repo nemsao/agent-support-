@@ -1,7 +1,8 @@
 import React, { useState, useCallback, useRef } from 'react';
 import ipc, { buildZaloAuth } from '@/lib/ipc';
 import { useAccountStore } from '@/store/accountStore';
-import { submitSharedGroup, scanGroupViaBackend, DEFAULT_CATEGORIES, type SharedGroupCategory } from '@/lib/backendService';
+import DataAccessor from '@/lib/data/DataAccessor';
+import { DEFAULT_CATEGORIES, type SharedGroupCategory } from '@/lib/backendService';
 
 // ─── Icons ──────────────────────────────────────────────────────────────────
 
@@ -211,7 +212,7 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
       const group = groups[i];
       setProgress({ current: i + 1, total: groups.length, phase: `Đang tra cứu: ${group.csvName || group.groupId}` });
 
-      // Flow: Join nhóm → Scan backend → Lấy số TV → Submit
+      // Flow (local-only): Join nhóm → getGroupLinkInfo phân trang → Lưu vào DB local
       try {
         const linkUrl = group.link.startsWith('http') ? group.link : `https://zalo.me/g/${group.groupId}`;
 
@@ -231,45 +232,61 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
           console.log(`[BulkImport] Join error for ${group.groupId}:`, joinErr.message);
         }
 
-        // Step 2: Scan backend để lấy số thành viên
+        // Step 2: LOCAL — getGroupLinkInfo phân trang để lấy thành viên (thay cloud scan)
         setProgress({ current: i + 1, total: groups.length, phase: `Đang quét: ${group.csvName || group.groupId}` });
 
-        // Backend cần numeric groupId, thử dùng joinedGroupId hoặc gọi getGroupLinkInfo 1 lần
-        let numericGroupId = joinedGroupId;
+        let numericGroupId = joinedGroupId || '';
+        let groupName = '';
+        let groupAvatar = '';
+        let creatorId = '';
+        let adminIds: string[] = [];
+        const currentMems: any[] = [];
+        let page = 1;
 
-        if (!numericGroupId || !/^\d+$/.test(numericGroupId)) {
-          // Gọi getGroupLinkInfo để lấy numeric ID (chậm hơn để tránh rate limit)
+        while (true) {
           try {
-            const linkInfoRes: any = await ipc.zalo?.getGroupLinkInfo({ auth, link: linkUrl, memberPage: 1 });
-            if (linkInfoRes?.success && linkInfoRes?.response) {
-              numericGroupId = linkInfoRes.response.groupId || '';
-              if (!group.resolvedName) group.resolvedName = linkInfoRes.response.name || group.csvName;
-              if (!group.avatar) group.avatar = linkInfoRes.response.fullAvt || linkInfoRes.response.avt || '';
+            const linkInfoRes: any = await ipc.zalo?.getGroupLinkInfo({ auth, link: linkUrl, memberPage: page });
+            if (!linkInfoRes?.success || !linkInfoRes?.response) break;
+            const data = linkInfoRes.response;
+            if (page === 1) {
+              if (!numericGroupId || !/^\d+$/.test(numericGroupId)) numericGroupId = data.groupId || '';
+              groupName = data.name || '';
+              groupAvatar = data.fullAvt || data.avt || '';
+              creatorId = String(data.creatorId || '').replace(/_0$/, '');
+              adminIds = (data.adminIds || []).map((a: string) => String(a).replace(/_0$/, ''));
             }
+            currentMems.push(...(data.currentMems || []));
+            if (!data.hasMoreMember) break;
+            page++;
+            await new Promise(r => setTimeout(r, 300)); // tránh rate limit
           } catch (linkErr: any) {
             console.log(`[BulkImport] getGroupLinkInfo error for ${group.groupId}:`, linkErr.message);
+            break;
           }
         }
 
-        // Scan backend nếu có numeric ID
-        let memberCount = 0;
-        if (numericGroupId && /^\d+$/.test(numericGroupId)) {
-          try {
-            const scanRes = await scanGroupViaBackend({
-              pageId,
-              cookie: acc.cookies,
-              imei: acc.imei,
-              groupId: numericGroupId,
-            });
+        if (!group.resolvedName) group.resolvedName = groupName || group.csvName;
+        if (!group.avatar) group.avatar = groupAvatar;
 
-            if (scanRes?.success) {
-              memberCount = scanRes.totalMembers || scanRes.members?.length || 0;
-            }
-          } catch (scanErr: any) {
-            console.log(`[BulkImport] scanGroupViaBackend error for ${numericGroupId}:`, scanErr.message);
-          }
-        }
+        // Build member list từ currentMems (chỉ ID số hợp lệ)
+        const adminSet = new Set([creatorId, ...adminIds].filter(Boolean));
+        const members = currentMems
+          .map((mem: any) => {
+            const memberId = String(mem.id || '').replace(/_0$/, '').trim();
+            if (!memberId || !/^\d+$/.test(memberId)) return null;
+            let role = 0;
+            if (memberId === creatorId) role = 2;
+            else if (adminSet.has(memberId)) role = 1;
+            return {
+              memberId,
+              displayName: mem.dName || mem.zaloName || '',
+              avatar: mem.avatar || mem.avatar_25 || '',
+              role,
+            };
+          })
+          .filter(Boolean) as Array<{ memberId: string; displayName: string; avatar: string; role: number }>;
 
+        const memberCount = members.length;
         const resolvedName = group.resolvedName || group.csvName;
         const avatar = group.avatar || '';
         const { categoryId } = resolveCategory(group.lineVuc);
@@ -287,32 +304,28 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
           group.error = memberCount > 0 ? `Chỉ có ${memberCount} thành viên (< ${minMembers})` : 'Không lấy được số thành viên';
           skippedCount++;
         } else {
-          // Submit to backend
+          // Lưu local vào DB (thay submit cloud)
           try {
             if (!/^\d+$/.test(finalGroupId)) {
               group.status = 'error';
               group.error = `group_id "${finalGroupId}" không hợp lệ (phải là số)`;
               errorCount++;
             } else {
-              const submitRes = await submitSharedGroup({
-                pageId,
-                groupId: finalGroupId,
-                groupName: resolvedName,
-                groupAvatar: avatar,
-                groupLink: linkUrl,
-                memberCount,
-                categoryId,
-                note: `[Bulk import] Lĩnh vực: ${group.lineVuc || 'N/A'}`,
+              // Save group contact
+              await DataAccessor.updateContactProfile({
+                zaloId: pageId, contactId: finalGroupId,
+                displayName: resolvedName, avatarUrl: avatar, phone: '', contactType: 'group',
               });
-
-              if (submitRes.success) {
-                group.status = 'success';
-                successCount++;
-              } else {
-                group.status = 'error';
-                group.error = submitRes.message || 'Lỗi submit';
-                errorCount++;
+              // Save members
+              if (members.length > 0) {
+                await DataAccessor.saveGroupMembers({
+                  zaloId: pageId,
+                  groupId: finalGroupId,
+                  members,
+                });
               }
+              group.status = 'success';
+              successCount++;
             }
           } catch (err: any) {
             group.status = 'error';

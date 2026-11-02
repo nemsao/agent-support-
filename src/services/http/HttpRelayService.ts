@@ -716,7 +716,7 @@ class HttpRelayService {
             if (params?.auth !== undefined) {
                 const realAuth = this.resolveRealAuth(zaloId, params.auth);
                 if (realAuth) {
-                    params = { ...params, auth: realAuth, _fromRelay: true };
+                    params = { ...params, auth: params.strictAccountId ? { ...realAuth, accountId: zaloId } : realAuth, _fromRelay: true };
                 } else if (zaloId) {
                     Logger.warn(`[HttpRelayService] Proxy: could not resolve real auth for zaloId=${zaloId}, channel=${channel}`);
                     params = { ...params, _fromRelay: true };
@@ -1676,6 +1676,20 @@ class HttpRelayService {
                     try {
                         const parsed = JSON.parse(body);
                         const AIAssistantService = require('../ai/AIAssistantService').default;
+                        if (parsed.workflowTools || parsed.params?.workflowTools) {
+                            const ChatWorkflowAgentService = require('../ai/ChatWorkflowAgentService').default;
+                            const chatTriggerData = parsed.triggerData || parsed.params?.triggerData || {};
+                            if (chatTriggerData.zaloId && !employee.assigned_accounts.includes(chatTriggerData.zaloId)) {
+                                return this.json(res, 403, { success: false, error: 'Không có quyền truy cập tài khoản trong Chat này.' });
+                            }
+                            const agentResult = await ChatWorkflowAgentService.getInstance().runTurn({
+                                assistantId: parsed.assistantId || parsed.params?.assistantId,
+                                messages: parsed.messages || parsed.params?.messages || [],
+                                triggerData: chatTriggerData,
+                                allowedAccountIds: employee.assigned_accounts,
+                            });
+                            return this.json(res, 200, { success: true, ...agentResult });
+                        }
                         const result = await AIAssistantService.getInstance().chat(
                             parsed.assistantId || parsed.params?.assistantId,
                             parsed.messages || parsed.params?.messages || [],
@@ -1703,6 +1717,60 @@ class HttpRelayService {
                     } catch (err: any) {
                         Logger.error(`[HttpRelayService] AI suggest error: ${err.message}`);
                         return this.json(res, 200, { success: false, error: err.message, suggestions: [] });
+                    }
+                });
+                return;
+            }
+
+            // ── AI Workflow Agent (async — agent loop + LLM chạy trên Boss) ──
+            if (method === 'POST' && pathname === '/api/command/ai/workflow-agent') {
+                this.readBody(req, async (body) => {
+                    try {
+                        const parsed = JSON.parse(body);
+                        const assistantId = parsed.assistantId || parsed.params?.assistantId;
+                        const currentNodes = parsed.currentNodes || parsed.params?.currentNodes || [];
+                        const currentEdges = parsed.currentEdges || parsed.params?.currentEdges || [];
+                        const channel = parsed.channel || parsed.params?.channel || 'zalo';
+                        const userPrompt = parsed.userPrompt || parsed.params?.userPrompt || '';
+                        const history = parsed.history || parsed.params?.history || [];
+
+                        const AIAssistantService = require('../ai/AIAssistantService').default;
+                        const assistant = AIAssistantService.getInstance().getAssistant(assistantId);
+                        if (!assistant || !assistant.enabled) {
+                            return this.json(res, 200, { success: false, error: 'Trợ lý AI không khả dụng' });
+                        }
+
+                        // Stream agent steps tới employee qua Socket.IO
+                        // (transport chính) + SSE legacy (fallback nếu còn kết nối cũ)
+                        const employeeId = employee.employee_id;
+                        const pushStep = (e: any) => {
+                            try {
+                                SocketIOService.getInstance().emitToEmployee(employeeId, 'ai:agentStep', {
+                                    assistantId, step: e,
+                                });
+                            } catch { /* không phá agent loop */ }
+                            try {
+                                this.pushViaSSE(employeeId, 'ai:agentStep', { assistantId, step: e });
+                            } catch { /* SSE optional */ }
+                        };
+
+                        const { default: WorkflowAgentService } = require('../ai/WorkflowAgentService');
+                        const result = await WorkflowAgentService.getInstance().runTurn({
+                            assistantId,
+                            platform: assistant.platform,
+                            model: assistant.model,
+                            apiKey: assistant.apiKey,
+                            baseUrl: assistant.baseUrl,
+                            currentNodes,
+                            currentEdges,
+                            channel,
+                            userPrompt,
+                            history,
+                        }, pushStep);
+                        return this.json(res, 200, result);
+                    } catch (err: any) {
+                        Logger.error(`[HttpRelayService] AI workflow-agent error: ${err.message}`);
+                        return this.json(res, 200, { success: false, error: err.message });
                     }
                 });
                 return;

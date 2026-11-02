@@ -413,14 +413,87 @@ export default function WorkflowEditor({ workflowId, onBack }: Props) {
     }
   };
 
-  // ── Apply AI-generated nodes & edges (append to canvas) ──────────────
-  const handleAIApply = (newNodes: any[], newEdges: any[]) => {
-    setNodes(ns => [...ns, ...newNodes.map((n: any) => toRFNode(n))]);
-    setEdges(es => [...es, ...newEdges.map((e: any) => ({
-      ...e, type: 'custom',
-      markerEnd: { type: MarkerType.ArrowClosed },
-      style: { stroke: '#4b5563' },
-    }))]);
+  // ── Apply AI agent operations (5 verbs: add/update/delete/rewire/deleteEdges) ──
+  const handleAIApplyOps = (ops: any) => {
+    // ── DELETE: remove nodes + cleanup mọi edges chạm vào node xóa ──────
+    const deleteSet = new Set<string>(ops?.delete?.nodeIds || []);
+    if (deleteSet.size > 0) {
+      setNodes(ns => ns.filter(n => !deleteSet.has(n.id)));
+      setEdges(es => es.filter(e => !deleteSet.has(e.source) && !deleteSet.has(e.target)));
+    }
+
+    // ── DELETE_EDGES: ngắt kết nối giữa 2 node còn sống ──────────────────
+    if (Array.isArray(ops?.deleteEdges) && ops.deleteEdges.length > 0) {
+      const cutKeys = new Set(ops.deleteEdges.map((d: any) => `${d.source}->${d.target}`));
+      setEdges(es => es.filter(e => !cutKeys.has(`${e.source}->${e.target}`)));
+    }
+
+    // ── ADD: append node mới (uuid remap + offset phải canvas) ───────────
+    const addNodes = ops?.add?.nodes || [];
+    const addEdges = ops?.add?.edges || [];
+    const idMap: Record<string, string> = {};
+    if (addNodes.length > 0) {
+      const maxX = nodes.length > 0
+        ? Math.max(...nodes.map(n => (n.position?.x || 0) + 250))
+        : 100;
+      const newNodes = addNodes.map((n: any) => {
+        const newId = uuidv4();
+        idMap[n.id] = newId;
+        return {
+          id: newId,
+          type: n.type,
+          label: n.label || getNodeLabel(n.type),
+          position: {
+            x: (n.position?.x || 300) + (nodes.length > 0 ? maxX - 200 : 0),
+            y: n.position?.y || 100,
+          },
+          config: n.config || {},
+        };
+      });
+      setNodes(ns => [...ns, ...newNodes.map((n: any) => toRFNode(n))]);
+    }
+    if (addEdges.length > 0) {
+      const newEdges = addEdges.map((e: any) => ({
+        id: uuidv4(),
+        source: idMap[e.source] || e.source,
+        sourceHandle: e.sourceHandle || 'default',
+        target: idMap[e.target] || e.target,
+        type: 'custom',
+        markerEnd: { type: MarkerType.ArrowClosed },
+        style: { stroke: '#4b5563' },
+      }));
+      setEdges(es => [...es, ...newEdges]);
+    }
+
+    // ── REWIRE: thêm edge nối node hiện có ──────────────────────────────
+    if (Array.isArray(ops?.rewire?.edges) && ops.rewire.edges.length > 0) {
+      const rewires = ops.rewire.edges.map((e: any) => ({
+        id: uuidv4(),
+        source: e.source,
+        sourceHandle: e.sourceHandle || 'default',
+        target: e.target,
+        type: 'custom',
+        markerEnd: { type: MarkerType.ArrowClosed },
+        style: { stroke: '#4b5563' },
+      }));
+      setEdges(es => [...es, ...rewires]);
+    }
+
+    // ── UPDATE: replace label/config node hiện có (replace FULL config) ─
+    const updates = ops?.update || [];
+    if (updates.length > 0) {
+      setNodes(ns => ns.map(n => {
+        const u = updates.find((x: any) => x.nodeId === n.id);
+        if (!u) return n;
+        return {
+          ...n,
+          data: { ...n.data, label: u.label ?? n.data?.label },
+          // config full-replace: chỉ giữ keys thuộc schema (validator đã warn keys lạ)
+          config: u.config != null ? u.config : n.config,
+        };
+      }));
+    }
+
     setSelectedNode(null);
   };
 
@@ -740,13 +813,13 @@ export default function WorkflowEditor({ workflowId, onBack }: Props) {
         />
       )}
 
-      {/* AI Workflow Builder Dialog */}
+      {/* AI Workflow Agent Dialog */}
       {showAIDialog && (
         <WorkflowAIDialog
           currentNodes={buildWorkflow().nodes}
           currentEdges={buildWorkflow().edges}
           channel={workflowMeta.channel}
-          onApply={handleAIApply}
+          onApplyOps={handleAIApplyOps}
           onClose={() => setShowAIDialog(false)}
         />
       )}

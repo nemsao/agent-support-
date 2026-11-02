@@ -185,12 +185,14 @@ export default function App() {
 
   // ─── Lock screen: check status on mount ─────────────────────────────────
   useEffect(() => {
-    ipc.lockScreen.status().then(res => {
+    // Browser preview (http://localhost:27799) has no Electron preload API.
+    // Keep the renderer usable for UI inspection instead of crashing at boot.
+    ipc.lockScreen?.status?.().then(res => {
       if (res.success && res.enabled) {
         setLockEnabled(true);
         setIsLocked(true);
       }
-    });
+    }).catch(() => {});
   }, []);
 
   // ─── Early init RestQueryService (employee mode) — trước workspace:switched ──

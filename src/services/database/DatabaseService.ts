@@ -7,6 +7,7 @@ import type { Account, Message, Contact, CRMNote, CRMCampaign, CRMCampaignContac
 import type { TelegramPeer } from '../../models/telegram';
 import { CHANNEL } from '../../ui/lib/channelHelper';
 import { getTelegramMessagePreview } from '../telegram/TelegramMessagePreview';
+import { AI_ZALO_TRACKING_SCHEMA } from './aiZaloTrackingSchema';
 
 // better-sqlite3: native SQLite - no WASM heap, memory-mapped I/O
 let db: BetterSqlite3.Database | null = null;
@@ -1015,6 +1016,35 @@ class DatabaseService {
             );
             CREATE INDEX IF NOT EXISTS idx_ai_msg_conv ON ai_conversation_messages(conversation_id);
         `);
+
+        this.exec(`
+            CREATE TABLE IF NOT EXISTS ai_quote_recipients (
+                id              TEXT PRIMARY KEY,
+                assistant_id    TEXT NOT NULL,
+                account_id      TEXT NOT NULL,
+                thread_id       TEXT NOT NULL,
+                thread_type     INTEGER NOT NULL DEFAULT 1,
+                display_name    TEXT NOT NULL DEFAULT '',
+                enabled         INTEGER NOT NULL DEFAULT 1,
+                created_at      INTEGER NOT NULL,
+                updated_at      INTEGER NOT NULL,
+                UNIQUE(assistant_id, account_id, thread_id, thread_type)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_quote_recipient_scope ON ai_quote_recipients(assistant_id, account_id, enabled);
+        `);
+
+        this.exec(AI_ZALO_TRACKING_SCHEMA);
+        // Existing user databases may have been created before quote task types
+        // were introduced. Keep old tracked messages classified as ordinary
+        // sends so they cannot wake the automatic price collection flow.
+        const trackingTaskColumns = this.query<{ name: string }>('PRAGMA table_info(ai_zalo_tasks)');
+        if (!trackingTaskColumns.some(column => column.name === 'task_type')) {
+            this.exec("ALTER TABLE ai_zalo_tasks ADD COLUMN task_type TEXT NOT NULL DEFAULT 'message'");
+        }
+        // Restore quote classification for requests created before task_type
+        // existed; otherwise their replies would only work through manual reads.
+        this.exec(`UPDATE ai_zalo_tasks SET task_type = 'quote' WHERE task_type = 'message'
+            AND draft LIKE 'Có khách cần báo giá %'`);
 
         // ─── Facebook Integration Tables ──────────────────────────────────────────
         this.exec(`
@@ -8193,6 +8223,56 @@ class DatabaseService {
             return this.queryOne<any>(`SELECT * FROM ai_conversations WHERE id = ?`, [id]);
         } catch (err: any) {
             Logger.error(`[DB] getOrCreateAIConversation: ${err.message}`);
+            return null;
+        }
+    }
+
+    public getAIQuoteRecipients(assistantId: string, accountId: string): any[] {
+        if (!this.initialized) return [];
+        return this.query<any>(`SELECT * FROM ai_quote_recipients WHERE assistant_id = ? AND account_id = ? ORDER BY display_name COLLATE NOCASE`, [assistantId, accountId]);
+    }
+
+    public saveAIQuoteRecipients(assistantId: string, accountId: string, recipients: Array<{ threadId: string; threadType: number; displayName?: string; enabled?: boolean }>): any[] {
+        if (!this.initialized) return [];
+        if (!assistantId?.trim() || !accountId?.trim() || !Array.isArray(recipients)) throw new Error('Thiếu Assistant, tài khoản hoặc danh sách nơi hỏi giá.');
+        const normalized = recipients.map(item => {
+            const threadId = String(item?.threadId || '').trim();
+            const threadType = Number(item?.threadType);
+            if (!threadId || ![0, 1].includes(threadType)) throw new Error('Nơi hỏi giá phải có thread ID và loại hội thoại hợp lệ (0=user, 1=group).');
+            return { threadId, threadType, displayName: String(item.displayName || threadId).slice(0, 200), enabled: item.enabled === false ? 0 : 1 };
+        });
+        const seen = new Set<string>();
+        for (const item of normalized) {
+            const key = `${item.threadType}:${item.threadId}`;
+            if (seen.has(key)) throw new Error('Danh sách nơi hỏi giá có người nhận bị trùng.');
+            seen.add(key);
+        }
+        const now = Date.now();
+        this.transaction(() => {
+            this.run(`DELETE FROM ai_quote_recipients WHERE assistant_id = ? AND account_id = ?`, [assistantId, accountId]);
+            for (const item of normalized) {
+                this.run(`INSERT INTO ai_quote_recipients (id, assistant_id, account_id, thread_id, thread_type, display_name, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+                    `quote_rec_${now}_${Math.random().toString(36).slice(2, 9)}`, assistantId, accountId, item.threadId, item.threadType,
+                    item.displayName, item.enabled, now, now,
+                ]);
+            }
+        });
+        return this.getAIQuoteRecipients(assistantId, accountId);
+    }
+
+    /** Tạo một phiên chat AI mới, không lấy lại phiên gần nhất. */
+    public createAIConversation(zaloId: string, threadId: string, assistantId: string): any {
+        if (!this.initialized) return null;
+        try {
+            const id = `aiconv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const now = Date.now();
+            this.run(
+                `INSERT INTO ai_conversations (id, zalo_id, thread_id, assistant_id, title, last_message_at, created_at, updated_at) VALUES (?, ?, ?, ?, '', ?, ?, ?)`,
+                [id, zaloId, threadId, assistantId, now, now, now]
+            );
+            return this.queryOne<any>(`SELECT * FROM ai_conversations WHERE id = ?`, [id]);
+        } catch (err: any) {
+            Logger.error(`[DB] createAIConversation: ${err.message}`);
             return null;
         }
     }

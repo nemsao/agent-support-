@@ -9,14 +9,21 @@ import ipc from '@/lib/ipc';
 import { useChatStore } from '@/store/chatStore';
 import { useAccountStore } from '@/store/accountStore';
 import { useAppStore } from '@/store/appStore';
-import { parseStructuredResponse } from '../../../utils/aiUtils';
+import { parseStructuredResponse, type AIStructuredSegment } from '../../../utils/aiUtils';
 import { BotIcon, ClipboardListIcon, DiamondIcon, EditIcon, FileTextIcon, HelpCircleIcon, LightningIcon, SparklesIcon, StarIcon, TargetIcon } from '@/components/common/icons';
+import ForwardMessageModal from '../chat/ForwardMessageModal';
+import type { AIChatRecipientRequest, ZaloMessageTarget } from '../../../models/aiChatTools';
+import { sendSelectedZaloMessages, summarizeZaloSendResults } from '../../../utils/zaloMessageTools';
+import AIGroupActionModal from './AIGroupActionModal';
+import AIQuoteRecipientsModal from './AIQuoteRecipientsModal';
+import AIQuoteReplyCard, { hasQuoteAmount } from './AIQuoteReplyCard';
 
 
 interface ChatMsg {
   role: 'user' | 'assistant';
   content: string;
-  segments?: Array<{ type: 'text' | 'image'; content: any }>; // Parsed structured JSON segments
+  persistedId?: number;
+  segments?: AIStructuredSegment[];
 }
 
 interface AssistantSummary {
@@ -42,6 +49,32 @@ const PLATFORM_ICON_TEXTS: Record<string, string> = {
 
 const clampContextCount = (value: number) => Math.min(100, Math.max(1, Math.round(value)));
 
+async function getPanelConversationId(accountId: string | null, threadId: string | null, assistantId: string): Promise<string | null> {
+  if (!accountId || !threadId || !assistantId) return null;
+  try {
+    const res = await ipc.ai?.getOrCreateConversation({ zaloId: accountId, threadId, assistantId });
+    return res?.success ? res.conversation?.id || null : null;
+  } catch { return null; }
+}
+
+async function createPanelConversationId(accountId: string | null, threadId: string | null, assistantId: string): Promise<string | null> {
+  try {
+    const res = await ipc.ai?.createConversation({ zaloId: accountId || '', threadId: threadId || '', assistantId });
+    return res?.success ? res.conversation?.id || null : null;
+  } catch { return null; }
+}
+
+/** Persistence is best effort and must never prevent a new chat turn. */
+async function savePanelMessage(conversationReady: Promise<string | null>, message: {
+  role: 'user' | 'assistant'; content: string; segmentsJson?: string;
+}): Promise<string | null> {
+  const conversationId = await conversationReady;
+  if (conversationId) {
+    try { await ipc.ai?.addConversationMessage({ conversationId, ...message }); } catch {}
+  }
+  return conversationId;
+}
+
 export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
   const [assistants, setAssistants] = useState<AssistantSummary[]>([]);
   const [activeId, setActiveId] = useState<string>('');
@@ -51,12 +84,35 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
   const [loadingAssistants, setLoadingAssistants] = useState(true);
   const [assistantContextMsgCount, setAssistantContextMsgCount] = useState(30);
   const [contextCountInput, setContextCountInput] = useState('30');
-  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [creatingConversation, setCreatingConversation] = useState(false);
+  const [quoteRecipientsOpen, setQuoteRecipientsOpen] = useState(false);
+  const conversationRef = useRef<{ scope: string; ready: Promise<string | null> } | null>(null);
+  const historyRevisionRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const [recipientRequest, setRecipientRequest] = useState<{
+    request: AIChatRecipientRequest;
+    conversationReady: Promise<string | null>;
+    scope: string;
+    accountId: string | null;
+  } | null>(null);
+  const [sendingZalo, setSendingZalo] = useState(false);
+  const sendingZaloRef = useRef(false);
+  const chatTurnRef = useRef(false);
+  const mountedRef = useRef(true);
+  const [quoteProcessing, setQuoteProcessing] = useState(false);
+  const [quoteReplyError, setQuoteReplyError] = useState('');
 
-  const { activeThreadId } = useChatStore();
+  const { activeThreadId, activeThreadType } = useChatStore();
   const { activeAccountId } = useAccountStore();
+  const scope = JSON.stringify([activeAccountId, activeThreadId, activeId]);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  useEffect(() => { setRecipientRequest(null); }, [scope]);
   const {
     aiAutoInjectZaloContext,
     setAiAutoInjectZaloContext,
@@ -94,54 +150,50 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
 
   // Load conversation when thread OR assistant changes
   useEffect(() => {
-    if (!activeAccountId || !activeThreadId || !activeId) {
-      setMessages([]);
-      setConversationId(null);
-      return;
-    }
+    let cancelled = false;
+    const historyRevision = ++historyRevisionRef.current;
+    setMessages([]);
+    const ready = getPanelConversationId(activeAccountId, activeThreadId, activeId);
+    conversationRef.current = { scope, ready };
+    if (!activeId) return () => { cancelled = true; };
 
     // Cache assistant selection for this thread
-    const threadKey = `${activeAccountId}_${activeThreadId}`;
-    setAiThreadAssistant(threadKey, activeId);
+    if (activeAccountId && activeThreadId) setAiThreadAssistant(`${activeAccountId}_${activeThreadId}`, activeId);
 
     // Fetch contextMessageCount for this assistant
     const currentAssistant = assistants.find(a => a.id === activeId);
     const initialDefault = clampContextCount(currentAssistant?.contextMessageCount || 30);
     setAssistantContextMsgCount(initialDefault);
 
-    (async () => {
+    // Config and history load independently. Neither gates typing or sending.
+    void (async () => {
       try {
         const res = await ipc.ai?.getAssistant(activeId);
-        if (res?.success && res.assistant) {
+        if (!cancelled && res?.success && res.assistant) {
           setAssistantContextMsgCount(clampContextCount(res.assistant.contextMessageCount || 30));
         }
       } catch {}
-
-      // Load conversation from DB
-      try {
-        const convRes = await ipc.ai?.getOrCreateConversation({ zaloId: activeAccountId, threadId: activeThreadId, assistantId: activeId });
-        if (convRes?.success && convRes.conversation) {
-          setConversationId(convRes.conversation.id);
-          const msgRes = await ipc.ai?.getConversationMessages({ conversationId: convRes.conversation.id });
-          if (msgRes?.success && msgRes.messages?.length > 0) {
-            const loaded: ChatMsg[] = msgRes.messages.map((m: any) => ({
-              role: m.role,
-              content: m.content,
-              segments: m.segments_json ? JSON.parse(m.segments_json) : undefined,
-            }));
-            setMessages(loaded);
-          } else {
-            setMessages([]);
-          }
-        } else {
-          setConversationId(null);
-          setMessages([]);
-        }
-      } catch {
-        setConversationId(null);
-        setMessages([]);
-      }
     })();
+
+    void (async () => {
+      try {
+        const conversationId = await ready;
+        if (cancelled || !conversationId) return;
+        const msgRes = await ipc.ai?.getConversationMessages({ conversationId });
+        // A late history response must not erase a message the user just sent.
+        if (cancelled || historyRevisionRef.current !== historyRevision) return;
+        if (msgRes?.success && msgRes.messages?.length > 0) {
+          const loaded: ChatMsg[] = msgRes.messages.map((m: any) => ({
+            role: m.role,
+            content: m.content,
+            persistedId: Number(m.id),
+            segments: m.segments_json ? JSON.parse(m.segments_json) : undefined,
+          }));
+          setMessages(previous => [...loaded, ...previous.filter(message => message.persistedId && !loaded.some(saved => saved.persistedId === message.persistedId))]);
+        }
+      } catch { /* History is optional for starting a new turn. */ }
+    })();
+    return () => { cancelled = true; };
   }, [activeId, activeThreadId, activeAccountId, assistants]);
 
   const effectiveContextMsgCount = aiQuickPanelContextCountOverride ?? assistantContextMsgCount;
@@ -174,29 +226,20 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
 
   const handleSend = useCallback(async () => {
     const text = input.trim();
-    if (!text || !activeId || loading) return;
+    if (!text || !activeId || loading || chatTurnRef.current || recipientRequest || sendingZaloRef.current) return;
+    chatTurnRef.current = true;
+    historyRevisionRef.current += 1;
+    const turnScope = scope;
 
     const userMsg: ChatMsg = { role: 'user', content: text };
     setMessages(prev => [...prev, userMsg]);
     setInput('');
     setLoading(true);
 
-    // Save user message to DB
-    let convId = conversationId;
-    if (activeAccountId && activeThreadId) {
-      if (!convId) {
-        try {
-          const convRes = await ipc.ai?.getOrCreateConversation({ zaloId: activeAccountId, threadId: activeThreadId, assistantId: activeId });
-          if (convRes?.success && convRes.conversation) {
-            convId = convRes.conversation.id;
-            setConversationId(convId);
-          }
-        } catch {}
-      }
-      if (convId) {
-        ipc.ai?.addConversationMessage({ conversationId: convId, role: 'user', content: text }).catch(() => {});
-      }
-    }
+    const conversationReady = conversationRef.current?.scope === turnScope
+      ? conversationRef.current.ready
+      : getPanelConversationId(activeAccountId, activeThreadId, activeId);
+    const userSaved = savePanelMessage(conversationReady, { role: 'user', content: text });
 
     try {
       const panelMsgs = [...messages, userMsg];
@@ -212,30 +255,179 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
       }
       msgsToSend.push(...panelMsgs);
 
-      const res = await ipc.ai?.chat(activeId, msgsToSend, true);
-      if (res?.success && res.result) {
+      const res = await ipc.ai?.chat(activeId, msgsToSend, true, undefined, true, {
+        zaloId: activeAccountId || '',
+        threadId: activeThreadId || '',
+        threadType: activeThreadType,
+        content: text,
+      });
+      if (res?.success && res.recipientRequest?.type === 'send_quote_to_configured_recipients') {
+        // Do not render or persist a staging response. Show the actual send
+        // outcome once the configured recipients have been processed.
+        if (mountedRef.current && scopeRef.current === turnScope) {
+          await sendQuoteToConfiguredRecipients(res.recipientRequest, userSaved, turnScope);
+        }
+      } else if (res?.success && res.result) {
         const segments = parseStructuredResponse(res.result);
         const assistantMsg: ChatMsg = { role: 'assistant', content: res.result!, segments: segments || undefined };
-        setMessages(prev => [...prev, assistantMsg]);
-        // Save assistant response to DB
-        if (convId) {
-          ipc.ai?.addConversationMessage({
-            conversationId: convId,
-            role: 'assistant',
-            content: res.result!,
-            segmentsJson: segments ? JSON.stringify(segments) : undefined,
-          }).catch(() => {});
+        const responseSaved = savePanelMessage(userSaved, {
+          role: 'assistant', content: res.result!, segmentsJson: segments ? JSON.stringify(segments) : undefined,
+        });
+        if (mountedRef.current && scopeRef.current === turnScope) {
+          setMessages(prev => [...prev, assistantMsg]);
+           if (res.recipientRequest?.type === 'insert_zalo_chat_reply') {
+             window.dispatchEvent(new CustomEvent('ai:insertToChat', { detail: { text: res.recipientRequest.message } }));
+           } else if (res.recipientRequest) {
+             setRecipientRequest({ request: res.recipientRequest, conversationReady: responseSaved, scope: turnScope, accountId: activeAccountId });
+           }
         }
       } else {
         const errorMsg: ChatMsg = { role: 'assistant', content: `Error: ${res?.error || 'Không có phản hồi'}` };
-        setMessages(prev => [...prev, errorMsg]);
+        if (mountedRef.current && scopeRef.current === turnScope) setMessages(prev => [...prev, errorMsg]);
       }
     } catch (e: any) {
-      setMessages(prev => [...prev, { role: 'assistant', content: `Error: ${e.message}` }]);
+      if (mountedRef.current && scopeRef.current === turnScope) setMessages(prev => [...prev, { role: 'assistant', content: `Error: ${e.message}` }]);
     }
-    setLoading(false);
+    chatTurnRef.current = false;
+    if (mountedRef.current) setLoading(false);
     setTimeout(() => inputRef.current?.focus(), 100);
-  }, [input, activeId, loading, messages, getZaloChatContext, effectiveContextMsgCount, conversationId, activeAccountId, activeThreadId]);
+  }, [input, activeId, loading, messages, getZaloChatContext, effectiveContextMsgCount, activeAccountId, activeThreadId, activeThreadType, scope, recipientRequest]);
+
+  // Tool outcomes are facts from IPC, not claims generated by the model.
+  const recordZaloToolResult = useCallback((text: string, context: NonNullable<typeof recipientRequest>) => {
+    const segments = [{ type: 'text' as const, content: text }];
+    const content = JSON.stringify(segments);
+    if (mountedRef.current && scopeRef.current === context.scope) {
+      setMessages(prev => [...prev, { role: 'assistant', content, segments }]);
+    }
+    void savePanelMessage(context.conversationReady, { role: 'assistant', content, segmentsJson: content });
+  }, []);
+
+  const cancelRecipientSelection = useCallback(() => {
+    if (!recipientRequest || sendingZaloRef.current) return;
+    const cancelMessages: Record<string, string> = {
+      select_zalo_recipients: 'Đã hủy chọn người nhận. Không gửi tin nhắn.',
+      create_zalo_group: 'Đã hủy thao tác tạo nhóm.',
+      add_zalo_group_members: 'Đã hủy thao tác thêm thành viên.',
+      remove_zalo_group_members: 'Đã hủy thao tác xóa thành viên.',
+      send_zalo_friend_requests: 'Đã hủy thao tác kết bạn.',
+    };
+    recordZaloToolResult(cancelMessages[recipientRequest.request.type] || 'Đã hủy thao tác.', recipientRequest);
+    setRecipientRequest(null);
+  }, [recipientRequest, recordZaloToolResult]);
+
+  const sendToSelectedRecipients = useCallback(async (_messages: any[], targets: ZaloMessageTarget[], message: string) => {
+    const context = recipientRequest;
+    if (!context || sendingZaloRef.current || scopeRef.current !== context.scope) return;
+    // Ref is set synchronously so a double click cannot send a batch twice.
+    sendingZaloRef.current = true;
+    setSendingZalo(true);
+    try {
+      const results = await sendSelectedZaloMessages(message, targets, useAccountStore.getState().accounts, async params => {
+        if (!ipc.zalo?.sendMessage) throw new Error('Chức năng gửi tin Zalo chưa khả dụng.');
+        return ipc.zalo.sendMessage(params);
+      }, context.request.id);
+      const followUp = results.some(r => r.success && !r.trackingWarning)
+        ? 'Bạn có thể hỏi lại để Agent gom phản hồi từ mốc tin đã gửi.'
+        : 'Chưa có mốc gửi thành công để thu thập phản hồi.';
+      recordZaloToolResult(`${summarizeZaloSendResults(results)}\nMã yêu cầu: ${context.request.id}\n${followUp}\n\nNội dung gửi:\n${message.trim()}`, context);
+    } catch (error: any) {
+      recordZaloToolResult(`Không thể gửi tin Zalo: ${error.message}`, context);
+    } finally {
+      sendingZaloRef.current = false;
+      if (mountedRef.current) {
+        setSendingZalo(false);
+        setRecipientRequest(current => current?.request.id === context.request.id ? null : current);
+      }
+    }
+  }, [recipientRequest, recordZaloToolResult]);
+
+  const completeGroupAction = useCallback((text: string) => {
+    const context = recipientRequest;
+    if (!context) return;
+    recordZaloToolResult(text, context);
+    setRecipientRequest(null);
+  }, [recipientRequest, recordZaloToolResult]);
+
+  const sendQuoteToConfiguredRecipients = useCallback(async (request: AIChatRecipientRequest, conversationReady: Promise<string | null>, turnScope: string) => {
+    if (!activeId || !activeAccountId) return;
+    const context = { request, conversationReady, scope: turnScope, accountId: activeAccountId };
+    try {
+      const config = await ipc.ai?.getQuoteRecipients({ assistantId: activeId, accountId: activeAccountId });
+      const targets: ZaloMessageTarget[] = (config?.recipients || [])
+        .filter((row: any) => Number(row.enabled) === 1 || row.enabled === true)
+        .filter((row: any) => String(row.account_id) === activeAccountId && String(row.thread_id || '').trim() && [0, 1].includes(Number(row.thread_type)))
+        .map((row: any) => ({ threadId: String(row.thread_id), threadType: Number(row.thread_type), accountId: activeAccountId, displayName: row.display_name }));
+      if (!targets.length) {
+        recordZaloToolResult('Chưa có nơi hỏi giá mặc định. Hãy bấm Cài đặt nơi hỏi giá để thêm user/nhóm.', context);
+        return;
+      }
+      sendingZaloRef.current = true;
+      setSendingZalo(true);
+      const results = await sendSelectedZaloMessages(request.message, targets, useAccountStore.getState().accounts, params => ipc.zalo!.sendMessage(params), request.id);
+      const sent = results.filter(result => result.success && result.messageId);
+      const awaitingConfirmation = results.filter(result => result.success && !result.messageId);
+      const failed = results.filter(result => !result.success);
+      const outcome = [
+        sent.length ? `Đã gửi yêu cầu báo giá tới ${sent.map(result => result.displayName || result.threadId).join(', ')}.` : '',
+        awaitingConfirmation.length ? `Đang chờ Zalo xác nhận gửi tới ${awaitingConfirmation.map(result => result.displayName || result.threadId).join(', ')}.` : '',
+        ...failed.map(result => `Chưa gửi được tới ${result.displayName || result.threadId}: ${result.error}`),
+        sent.some(result => result.trackingWarning) ? 'Chưa lưu được mốc theo dõi cho một số nơi nhận.' : '',
+      ].filter(Boolean).join('\n');
+      recordZaloToolResult(outcome, context);
+    } catch (error: any) { recordZaloToolResult(`Không thể gửi hỏi giá: ${error?.message || 'Lỗi không xác định'}`, context); }
+    finally { sendingZaloRef.current = false; setSendingZalo(false); }
+  }, [activeId, activeAccountId, recordZaloToolResult]);
+
+  const handleNewConversation = useCallback(async () => {
+    if (!activeId || creatingConversation || loading || recipientRequest) return;
+    setCreatingConversation(true);
+    try {
+      const newReady = createPanelConversationId(activeAccountId, activeThreadId, activeId);
+      conversationRef.current = { scope, ready: newReady };
+      historyRevisionRef.current += 1;
+      setMessages([]);
+      setRecipientRequest(null);
+      const id = await newReady;
+      if (!id) throw new Error('Không thể tạo cuộc trò chuyện AI mới');
+    } catch (e: any) {
+      useAppStore.getState().showNotification(e?.message || 'Không thể tạo chat AI mới', 'error');
+    } finally {
+      setCreatingConversation(false);
+      setTimeout(() => inputRef.current?.focus(), 50);
+    }
+  }, [activeId, activeAccountId, activeThreadId, creatingConversation, loading, recipientRequest, scope]);
+
+  // The main-process Agent handles the event even when this panel is closed.
+  // This listener only renders the already-persisted result; it never calls AI.
+  useEffect(() => {
+    let cancelled = false;
+    setQuoteProcessing(false);
+    setQuoteReplyError('');
+    const matches = (event: any) => event?.assistantId === activeId
+      && event.sourceAccountId === activeAccountId && event.sourceThreadId === activeThreadId;
+    const stopProcessing = ipc.on?.('ai:quoteProcessing', (event: any) => {
+      if (!matches(event)) return;
+      setQuoteProcessing(!!event.processing);
+      if (event.processing) setQuoteReplyError('');
+      if (event.error) setQuoteReplyError(`Chưa cập nhật được báo giá: ${event.error}. Agent sẽ tự thử lại.`);
+    });
+    const stopReceived = ipc.on?.('ai:quoteReply', (event: any) => {
+      if (matches(event)) { setQuoteProcessing(true); setQuoteReplyError(''); }
+    });
+    const stopUpdates = ipc.on?.('ai:quoteUpdated', (event: any) => {
+      if (!matches(event) || !event.content) return;
+      void (async () => {
+        const conversationId = await conversationRef.current?.ready;
+        if (cancelled || scopeRef.current !== scope || conversationId !== event.conversationId) return;
+        const segments = parseStructuredResponse(event.content);
+        setMessages(previous => previous.some(message => message.persistedId === event.messageRowId)
+          ? previous
+          : [...previous, { role: 'assistant', content: event.content, segments: segments || undefined, persistedId: event.messageRowId }]);
+      })();
+    });
+    return () => { cancelled = true; stopProcessing?.(); stopUpdates?.(); stopReceived?.(); };
+  }, [activeId, activeAccountId, activeThreadId, scope]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -298,12 +490,19 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
         <div className="flex items-center justify-between mb-2">
           <h2 className="text-sm font-semibold text-white flex items-center gap-1.5"><BotIcon className="w-4 h-4 inline" /> Trợ lý AI
           </h2>
+          <div className="flex items-center gap-1">
+          {activeId && activeAccountId && <button onClick={() => setQuoteRecipientsOpen(true)} className="h-7 px-2 rounded-lg hover:bg-gray-700 text-[11px] text-gray-400 hover:text-white" title="Cài đặt nơi hỏi giá">⚙ Nơi hỏi giá</button>}
+          <button onClick={handleNewConversation} disabled={!activeId || creatingConversation || loading || !!recipientRequest}
+            className="h-7 px-2 rounded-lg hover:bg-gray-700 flex items-center justify-center text-[11px] text-gray-400 hover:text-white disabled:opacity-40 transition-colors" title="Tạo cuộc trò chuyện AI mới">
+            {creatingConversation ? 'Đang tạo...' : '+ Chat mới'}
+          </button>
           <button onClick={onClose}
             className="w-7 h-7 rounded-lg hover:bg-gray-700 flex items-center justify-center text-gray-400 hover:text-white transition-colors">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
               <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
             </svg>
           </button>
+          </div>
         </div>
 
         {/* Assistant selector */}
@@ -375,7 +574,7 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
             </div>
             <button
               onClick={handleSummarize}
-              disabled={loading}
+              disabled={loading || !!recipientRequest || sendingZalo}
               className="text-[12px] px-2 py-0.5 rounded bg-purple-900/60 text-purple-100 hover:bg-purple-800/50 disabled:opacity-40 transition-colors flex-shrink-0"
               title="AI tóm tắt hội thoại hiện tại"
             ><FileTextIcon className="w-4 h-4 inline" /> Tóm tắt
@@ -408,6 +607,8 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
         </div>
       )}
 
+      {quoteProcessing && <div className="px-3 py-2 text-xs text-purple-200" role="status">Đã nhận phản hồi mới, Agent đang cập nhật báo giá...</div>}
+      {quoteReplyError && <div className="px-3 py-2 text-xs text-amber-200" role="alert">{quoteReplyError}</div>}
       {/* Messages */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto p-3 space-y-3">
         {messages.length === 0 && activeId && (
@@ -421,15 +622,22 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
             </p>
           </div>
         )}
-        {messages.map((msg, i) => (
+        {messages.map((msg, i) => {
+          const plainText = msg.segments?.length
+            ? msg.segments.filter(segment => segment.type === 'text').map(segment => String(segment.content || '')).join('\n')
+            : msg.content;
+          const isQuote = msg.role === 'assistant' && (msg.segments?.some(segment => segment.presentation === 'quote')
+            || (/báo giá|phản hồi.{0,40}giá/iu.test(plainText) && hasQuoteAmount(plainText)));
+          return (
           <div key={i} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-            <div className={`max-w-[85%] rounded-xl px-3 py-2 text-sm leading-relaxed ${
-              msg.role === 'user'
+            <div className={`rounded-xl text-sm leading-relaxed ${isQuote
+              ? 'w-full max-w-full overflow-hidden border border-emerald-500/35 bg-slate-900 shadow-lg shadow-emerald-950/30'
+              : `max-w-[85%] px-3 py-2 ${msg.role === 'user'
                 ? 'bg-blue-600 text-white'
-                : 'bg-gray-800 text-gray-200 border border-gray-700'
+                : 'bg-gray-800 text-gray-200 border border-gray-700'}`
             }`}>
               {/* Render structured segments (text + images) or plain text */}
-              {msg.segments && msg.segments.length > 0 ? (
+              {isQuote ? <AIQuoteReplyCard text={plainText} /> : msg.segments && msg.segments.length > 0 ? (
                 <div className="space-y-2">
                   {msg.segments.map((seg, si) => (
                     seg.type === 'image' && Array.isArray(seg.content) ? (
@@ -448,7 +656,7 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
                 <div className="whitespace-pre-wrap break-words">{msg.content}</div>
               )}
               {msg.role === 'assistant' && !msg.content.startsWith('Error:') && (
-                <div className="flex items-center gap-1.5 mt-2 pt-1.5 border-t border-gray-700/50">
+                <div className={`flex items-center gap-1.5 border-t ${isQuote ? 'border-emerald-500/15 px-3 py-2' : 'mt-2 pt-1.5 border-gray-700/50'}`}>
                   <button onClick={() => {
                     const textToInsert = msg.segments
                       ? msg.segments.filter(s => s.type === 'text').map(s => s.content).join('\n')
@@ -472,7 +680,8 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
               )}
             </div>
           </div>
-        ))}
+          );
+        })}
         {loading && (
           <div className="flex justify-start">
             <div className="bg-gray-800 border border-gray-700 rounded-xl px-3 py-2">
@@ -499,7 +708,7 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
               className="flex-1 bg-transparent text-sm text-white placeholder-gray-500 resize-none outline-none max-h-24 overflow-y-auto"
               style={{ minHeight: '1.5rem' }}
             />
-            <button onClick={handleSend} disabled={loading || !input.trim()}
+            <button onClick={handleSend} disabled={loading || !!recipientRequest || sendingZalo || !input.trim()}
               className="w-7 h-7 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 flex items-center justify-center text-white transition-colors flex-shrink-0">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
                 <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
@@ -508,6 +717,28 @@ export default function AIQuickPanel({ onClose }: { onClose: () => void }) {
           </div>
         </div>
       )}
+      {recipientRequest && recipientRequest.scope === scope && recipientRequest.request.type === 'select_zalo_recipients' && (
+        <ForwardMessageModal
+          key={recipientRequest.request.id}
+          mode="ai-send"
+          messages={[]}
+          allowedChannel="zalo"
+          initialAccountId={recipientRequest.accountId || undefined}
+          initialComposeText={recipientRequest.request.message}
+          submitting={sendingZalo}
+          onClose={cancelRecipientSelection}
+          onForward={sendToSelectedRecipients}
+        />
+      )}
+      {recipientRequest && recipientRequest.scope === scope && recipientRequest.request.type !== 'select_zalo_recipients' && (
+        <AIGroupActionModal
+          key={recipientRequest.request.id}
+          request={recipientRequest.request}
+          onClose={cancelRecipientSelection}
+          onComplete={completeGroupAction}
+        />
+      )}
+      {quoteRecipientsOpen && activeId && activeAccountId && <AIQuoteRecipientsModal assistantId={activeId} accountId={activeAccountId} onClose={() => setQuoteRecipientsOpen(false)} />}
     </div>
   );
 }

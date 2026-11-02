@@ -14,3 +14,6 @@ agents/
 tmp/
 docs/
 .vscode/
+
+# Cloned mautrix/meta fork (see src/bridge-e2ee/go.mod)
+src/bridge-e2ee/meta/

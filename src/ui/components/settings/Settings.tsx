@@ -6,7 +6,7 @@ import { useEmployeeStore } from '@/store/employeeStore';
 import { playNotificationSound, requestNotificationPermission, showDesktopNotification } from '@/utils/NotificationService';
 import { showConfirm } from '../common/ConfirmDialog';
 import { extractApiError } from '@/utils/apiError';
-import { AlertIcon, ArrowRightIcon, BellIcon, BookIcon, ClipboardIcon, FolderIcon, HardDriveIcon, LightningIcon, LinkIcon, LockIcon, MessageIcon, MonitorIcon, PackageIcon, PaletteIcon, RefreshIcon, ShieldIcon, UserIcon, UsersIcon, ClipboardListIcon, GlobeIcon, MinimizeIcon, SmartphoneIcon, StarIcon, SunIcon } from '../common/icons';
+import { AlertIcon, ArrowRightIcon, BellIcon, BookIcon, BotIcon, ClipboardIcon, FolderIcon, HardDriveIcon, LightningIcon, LinkIcon, LockIcon, MessageIcon, MonitorIcon, PackageIcon, PaletteIcon, RefreshIcon, ShieldIcon, UserIcon, UsersIcon, ClipboardListIcon, GlobeIcon, MinimizeIcon, SmartphoneIcon, StarIcon, SunIcon } from '../common/icons';
 import IntroductionSettings from './IntroductionSettings';
 import ChangelogSettings from './ChangelogSettings';
 import ConversationSettings from './ConversationSettings';
@@ -19,8 +19,9 @@ import TunnelSettings from './TunnelSettings';
 import LogViewer from './LogViewer';
 import { loadSeenTabs, markTabSeen, SETTINGS_WATCHLIST, hasUnseenChangelog, markChangelogSeen } from '@/utils/settingsSeenTabs';
 import { isZalo, isFacebook, isTelegram } from '@/lib/channelHelper';
+import GlobalAISettings from './GlobalAISettings';
 
-type SettingsTab = 'notifications' | 'accounts' | 'storage' | 'conversation' | 'employees' | 'workspace' | 'introduction' | 'changelog' | 'appearance' | 'proxy' | 'security' | 'webhooks' | 'logs';
+type SettingsTab = 'notifications' | 'accounts' | 'storage' | 'conversation' | 'employees' | 'workspace' | 'introduction' | 'changelog' | 'appearance' | 'proxy' | 'security' | 'webhooks' | 'logs' | 'ai';
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('conversation');
@@ -159,6 +160,7 @@ export default function Settings() {
 
   const NAV_ITEMS: { id: SettingsTab; icon: React.ReactNode; label: string; requiredPerm?: string }[] = [
     { id: 'conversation',  icon: <MessageIcon className="w-4 h-4" />, label: 'Hội thoại' },
+    { id: 'ai',            icon: <BotIcon className="w-4 h-4" />, label: 'AI dùng chung' },
     { id: 'appearance',    icon: <PaletteIcon className="w-4 h-4" />, label: 'Giao diện' },
     { id: 'notifications', icon: <BellIcon className="w-4 h-4" />, label: 'Thông báo' },
     { id: 'accounts',      icon: <UserIcon className="w-4 h-4" />, label: 'Tài khoản', requiredPerm: 'settings_accounts' },
@@ -220,6 +222,8 @@ export default function Settings() {
 
       {/* ─── Right content ─── */}
       <div className="flex-1 overflow-y-auto pb-6 p-2 space-y-5">
+
+        {activeTab === 'ai' && <GlobalAISettings />}
 
         {/* ── Appearance ── */}
         {activeTab === 'appearance' && (

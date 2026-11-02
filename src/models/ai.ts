@@ -1,4 +1,11 @@
-export type AIPlatform = 'openai' | 'gemini' | 'claude' | 'deepseek' | 'grok' | 'mistral' | '9router' | 'openrouter';
+export type AIPlatform = 'openai' | 'xkiro' | 'gemini' | 'claude' | 'deepseek' | 'grok' | 'mistral' | '9router' | 'openrouter' | 'ollama' | 'lmstudio';
+
+export interface GlobalAIConfig {
+    provider: 'openai-compatible';
+    endpoint: string;
+    apiKey: string;
+    model: string;
+}
 
 export interface AIAssistant {
     id: string;

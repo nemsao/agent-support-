@@ -8,11 +8,7 @@ import PhoneDisplay from '@/components/common/PhoneDisplay';
 import GroupAvatar from '@/components/common/GroupAvatar';
 import CampaignCreateModal from '@/components/crm/campaigns/CampaignCreateModal';
 import AddToContactsModal from '@/components/crm/contacts/AddToContactsModal';
-import PaymentQrSection from '@/components/crm/groups/PaymentQrSection';
-import ShareGroupModal from '@/components/crm/groups/ShareGroupModal';
-import SharedGroupsCategoryPopup from '@/components/crm/groups/SharedGroupsCategoryPopup';
 import BulkImportGroupsModal from '@/components/crm/groups/BulkImportGroupsModal';
-import AffiliateIntroPopup from '@/components/crm/groups/AffiliateIntroPopup';
 import { syncZaloGroups, MemberPlaceholder, SyncGroupsProgress } from '@/lib/zaloGroupUtils';
 import { AlertIcon, CheckIcon, SearchIcon } from '@/components/common/icons';
 import { usePremiumMemberSync } from '@/hooks/usePremiumMemberSync';
@@ -138,19 +134,8 @@ function ZaloGroupMembersTab() {
   // ── Tab state ─────────────────────────────────────────────────────────
   const [activeTab, setActiveTab] = useState<'members' | 'scan'>('members');
 
-  // ── Share group modal state ───────────────────────────────────────────────
-  const [showShareModal, setShowShareModal] = useState(false);
-  const [shareGroupInfo, setShareGroupInfo] = useState<{
-    groupId: string; groupName: string; groupAvatar: string; memberCount: number;
-  } | null>(null);
-
-  // ── Payment popup state ──────────────────────────────────────────────────
-  const [showPaymentPopup, setShowPaymentPopup] = useState(false);
-
-  // ── Shared groups popup state ────────────────────────────────────────────
-  const [showSharedGroupsPopup, setShowSharedGroupsPopup] = useState(false);
+  // ── Bulk import modal state ─────────────────────────────────────────────
   const [showBulkImport, setShowBulkImport] = useState(false);
-  const [showAffiliateIntro, setShowAffiliateIntro] = useState(false);
 
   // ── Scan tab state ────────────────────────────────────────────────────
   const [scanLinkInput, setScanLinkInput] = useState('');
@@ -164,12 +149,6 @@ function ZaloGroupMembersTab() {
 
   // ── Export notification state ──────────────────────────────────────────
   const [exportNotif, setExportNotif] = useState<{ message: string; folderPath?: string } | null>(null);
-
-  // ── Premium state ────────────────────────────────────────────────────
-  const [premiumLoaded, setPremiumLoaded] = useState(false);
-  const [premiumLoading, setPremiumLoading] = useState(false);
-  const [isPremium, setIsPremium] = useState(false);
-  const [premiumExpiresAt, setPremiumExpiresAt] = useState<string | null>(null);
 
   // ── Red dot: "mới" badge cho tab Quét thành viên ─────────────────────
   const [scanTabSeen, setScanTabSeen] = useState(() => {
@@ -205,7 +184,7 @@ function ZaloGroupMembersTab() {
 
   const selectedGroup = groups.find(g => g.contact_id === selectedGroupId) ?? null;
 
-  // ── Premium member sync hook ──────────────────────────────────────────
+  // ── Group member sync hook (local-only) ───────────────────────────────
   const { syncMembers } = usePremiumMemberSync({
     accountId: activeAccountId || '',
     groupId: selectedGroupId || '',
@@ -302,7 +281,7 @@ function ZaloGroupMembersTab() {
     }
   }, [activeAccountId, loadGroupsFromDB]);
 
-  // ── Fetch members - uses premium hook for scan API fallback ───────────
+  // ── Fetch members - local sync hook ────────────────────────────────────
   const fetchMembersFromAPI = useCallback(async () => {
     if (!activeAccountId || !selectedGroupId) return;
 
@@ -535,15 +514,9 @@ function ZaloGroupMembersTab() {
     }
   }, [activeAccountId, loadGroupsFromDB]);
 
-  // ── Scan from "Quét thành viên" tab (gọi backend API) ──────────────
+  // ── Scan from "Quét thành viên" tab (local sync — cloud API removed) ──
   const handleScanTab = useCallback(async () => {
     if (!activeAccountId || !scanLinkInput.trim()) return;
-
-    // Kiểm tra premium trước khi quét
-    if (!isPremium) {
-      setScanTabError('Cần nâng cấp gói Premium để sử dụng tính năng này.');
-      return;
-    }
 
     const acc = useAccountStore.getState().getActiveAccount();
     if (!acc) { setScanTabError('Không tìm thấy tài khoản'); return; }
@@ -582,27 +555,147 @@ function ZaloGroupMembersTab() {
         return;
       }
 
-      // Gọi backend API quét thành viên
-      const { scanGroupViaBackend } = await import('@/lib/backendService');
-      const result = await scanGroupViaBackend({
-        pageId: activeAccountId,
-        cookie: acc.cookies,
-        imei: acc.imei,
+      // ═══ PATH A: getGroupInfo → memVerList (kỹ thuật từ zca-js issue #359) ═══
+      // memVerList trả về UID của TẤT CẢ thành viên kể cả khi nhóm lockViewMember
+      // (admin ẩn danh sách). Chỉ hoạt động với nhóm đã tham gia.
+      let members: Array<{ memberId: string; displayName: string; avatar: string; role: number }> = [];
+      let usedMemVer = false;
+
+      try {
+        const giRes: any = await ipc.zalo?.getGroupInfo({ auth, groupId });
+        const gridMap = giRes?.response?.gridInfoMap ?? {};
+        const gData: any = gridMap[groupId] ?? Object.values(gridMap)[0];
+
+        const memVerEntries: string[] = Array.isArray(gData?.memVerList)
+          ? gData.memVerList
+          : (gData?.memVerList && typeof gData.memVerList === 'object' ? Object.keys(gData.memVerList) : []);
+
+        if (memVerEntries.length > 0) {
+          const ids = [...new Set(
+            memVerEntries.map(s => String(s).split('_')[0]).filter(id => id && /^\d+$/.test(id))
+          )];
+
+          const gCreator = String(gData.creatorId || '').replace(/_0$/, '');
+          const gAdmins: string[] = (gData.adminIds || []).map((a: string) => String(a).replace(/_0$/, ''));
+          const gAdminSet = new Set([gCreator, ...gAdmins].filter(Boolean));
+
+          // Prebuilt placeholders (tên rỗng) → syncZaloGroups enrich qua getUserInfo batch
+          const placeholders = ids.map(id => ({
+            memberId: id,
+            displayName: '',
+            avatar: '',
+            role: id === gCreator ? 2 : (gAdminSet.has(id) ? 1 : 0),
+          }));
+
+          await syncZaloGroups({
+            activeAccountId,
+            auth,
+            groupId,
+            memberIds: ids,
+            placeholders,
+            onPhase1Done: async () => {},
+            onGroupEnriched: async () => {},
+          });
+
+          // Đọc lại thành viên đã enrich từ DB
+          const dbRes = await DataAccessor.getGroupMembers({ zaloId: activeAccountId, groupId });
+          const dbMembers = (dbRes?.members ?? [])
+            .filter((m: any) => m.member_id && /^\d+$/.test(m.member_id))
+            .map((m: any) => ({
+              memberId: m.member_id,
+              displayName: m.display_name || '',
+              avatar: m.avatar || '',
+              role: m.role ?? 0,
+            }));
+
+          if (dbMembers.length > 0) {
+            members = dbMembers;
+            usedMemVer = true;
+            console.log(`[GroupMembersTab] PATH A memVerList: ${dbMembers.length} members (kể cả lockViewMember)`);
+            // Cập nhật thông tin nhóm từ getGroupInfo nếu chưa có từ link
+            if (!groupInfoFromLink && (gData.name || gData.fullAvt || gData.avt)) {
+              setResolvedGroupInfo({
+                groupId, name: gData.name || groupId,
+                avatar: gData.fullAvt || gData.avt || '',
+                creatorId: gCreator, adminIds: gAdmins,
+              });
+            }
+          }
+        }
+      } catch (giErr: any) {
+        console.warn('[GroupMembersTab] getGroupInfo/memVerList failed (chưa tham gia nhóm?):', giErr?.message);
+      }
+
+      // ═══ PATH B (fallback): phân trang getGroupLinkInfo ═══
+      // Cho nhóm CHƯA tham gia / đang chờ duyệt (memVerList không có dữ liệu).
+      if (!usedMemVer) {
+      const linkForScan = scanLinkInput.trim().includes('zalo.me')
+        ? scanLinkInput.trim()
+        : `https://zalo.me/g/${groupId}`;
+
+      const creatorId = groupInfoFromLink?.creatorId || '';
+      const adminIdList = groupInfoFromLink?.adminIds || [];
+      const adminSet = new Set([creatorId, ...adminIdList].filter(Boolean));
+
+      const currentMems: any[] = [];
+      let page = 1;
+      let totalMember = 0;
+
+      while (true) {
+        const pageRes: any = await ipc.zalo?.getGroupLinkInfo({ auth, link: linkForScan, memberPage: page });
+        if (!pageRes?.success || !pageRes?.response) {
+          if (page === 1) {
+            setScanTabError(pageRes?.error || 'Không lấy được thông tin nhóm. Kiểm tra lại đường dẫn.');
+            return;
+          }
+          break; // trang sau lỗi → dùng dữ liệu đã thu thập
+        }
+        const data = pageRes.response;
+        if (page === 1) {
+          totalMember = data.totalMember || 0;
+        }
+        currentMems.push(...(data.currentMems || []));
+        if (!data.hasMoreMember) break;
+        page++;
+        await new Promise(r => setTimeout(r, 300)); // tránh rate limit giữa các trang
+      }
+
+      // Build member list (chỉ ID số hợp lệ, strip hậu tố _0)
+      members = currentMems
+        .map((mem: any) => {
+          const memberId = String(mem.id || '').replace(/_0$/, '').trim();
+          if (!memberId || !/^\d+$/.test(memberId)) return null;
+          let role = 0;
+          if (memberId === creatorId) role = 2;       // Trưởng nhóm
+          else if (adminSet.has(memberId)) role = 1;  // Phó nhóm
+          return {
+            memberId,
+            displayName: mem.dName || mem.zaloName || '',
+            avatar: mem.avatar || mem.avatar_25 || '',
+            role,
+          };
+        })
+        .filter(Boolean) as Array<{ memberId: string; displayName: string; avatar: string; role: number }>;
+      } // end PATH B
+
+      if (members.length === 0) {
+        setScanTabError('Không tìm thấy thành viên nào. Với nhóm chưa tham gia, hãy bấm "Tham gia" trước (chế độ chờ duyệt vẫn quét được); nhóm tắt hoàn toàn chế độ duyệt thì không thể quét.');
+        return;
+      }
+
+      // Lưu vào DB local
+      await DataAccessor.saveGroupMembers({
+        zaloId: activeAccountId,
         groupId,
+        members,
       });
 
-      if (!result?.success) {
-        setScanTabError(result?.error || 'Quét thất bại');
-        return;
-      }
-
-      const members = result.members || [];
-      if (members.length === 0) {
-        setScanTabError('Không tìm thấy thành viên nào trong nhóm.');
-        return;
-      }
-
-      setScanTabResults(members);
+      // Hiển thị kết quả
+      setScanTabResults(members.map(m => ({
+        userId: m.memberId,
+        displayName: m.displayName || m.memberId,
+        avatar: m.avatar,
+      })));
       setScanTabGroupId(groupId);
 
       // Update resolvedGroupInfo nếu chưa có (trường hợp nhập groupId số)
@@ -610,37 +703,15 @@ function ZaloGroupMembersTab() {
         setResolvedGroupInfo({ groupId, name: groupId, avatar: '', creatorId: '', adminIds: [] });
       }
 
-      // Xác định role từ creatorId/adminIds (lấy từ getGroupLinkInfo)
-      const creatorId = groupInfoFromLink?.creatorId || '';
-      const adminIdList = groupInfoFromLink?.adminIds || [];
-      const adminSet = new Set([creatorId, ...adminIdList].filter(Boolean));
-
-      // Lưu vào DB
-      await DataAccessor.saveGroupMembers({
-        zaloId: activeAccountId,
-        groupId,
-        members: members.map((m: any) => {
-          const mid = m.userId || m.id;
-          let role = 0;
-          if (mid === creatorId) role = 2;       // Trưởng nhóm
-          else if (adminSet.has(mid)) role = 1;  // Phó nhóm
-          return {
-            memberId: mid,
-            displayName: m.displayName || m.zaloName || m.userId || m.id,
-            avatar: m.avatar || '',
-            role,
-          };
-        }),
-      });
-
-      // Reload members tab
+      // Reload members tab + group list
       await loadMembersFromDB(groupId);
+      await loadGroupsFromDB();
     } catch (err: any) {
       setScanTabError(err?.message || 'Lỗi không xác định');
     } finally {
       setScanTabLoading(false);
     }
-  }, [activeAccountId, scanLinkInput, isPremium, loadMembersFromDB, resolveAndSaveGroupInfo, resolvedGroupInfo]);
+  }, [activeAccountId, scanLinkInput, loadMembersFromDB, loadGroupsFromDB, resolveAndSaveGroupInfo, resolvedGroupInfo]);
 
   // ── Join group from scan tab ──────────────────────────────────────────
   const handleJoinFromScanTab = useCallback(async () => {
@@ -683,64 +754,6 @@ function ZaloGroupMembersTab() {
       setScanJoinLoading(false);
     }
   }, [activeAccountId, scanLinkInput, loadGroupsFromDB, resolveAndSaveGroupInfo]);
-
-  // ── Load premium status ───────────────────────────────────────────────
-  // Lần đầu (không có localStorage): gọi backend → lưu localStorage
-  // Các lần sau: đọc localStorage, chỉ gọi backend khi user ấn nút cấp nhật
-  const loadPremiumStatus = useCallback(async (fromBackend = false) => {
-    if (!activeAccountId) return;
-
-    const storageKey = `premium_${activeAccountId}`;
-
-    // Nếu không phải manual reload → đọc cache trước
-    if (!fromBackend) {
-      let cached = false;
-      try {
-        const raw = localStorage.getItem(storageKey);
-        if (raw) {
-          const data = JSON.parse(raw);
-          const expiresDate = new Date(data.expiresAt);
-          setIsPremium(expiresDate > new Date());
-          setPremiumExpiresAt(data.expiresAt);
-          cached = true;
-        }
-      } catch {}
-      if (!cached) {
-        setIsPremium(false);
-        setPremiumExpiresAt(null);
-      }
-      setPremiumLoaded(true);
-      return;
-    }
-
-    // Gọi backend (lần đầu hoặc manual reload)
-    setPremiumLoading(true);
-    try {
-      const { getPremiumStatus } = await import('@/lib/backendService');
-      const status = await getPremiumStatus(activeAccountId);
-
-      setIsPremium(status.isPremium);
-      setPremiumExpiresAt(status.expiresAt);
-
-      // Lưu vào localStorage
-      localStorage.setItem(storageKey, JSON.stringify({
-        expiresAt: status.expiresAt,
-        updatedAt: new Date().toISOString(),
-      }));
-    } catch (err) {
-      console.error('[GroupMembersTab] loadPremiumStatus error:', err);
-      // Lỗi → lưu ngày hôm qua để không gọi spam lại
-      const yesterday = new Date(Date.now() - 86400000).toISOString();
-      setIsPremium(false);
-      setPremiumExpiresAt(yesterday);
-      localStorage.setItem(storageKey, JSON.stringify({
-        expiresAt: yesterday,
-        updatedAt: new Date().toISOString(),
-      }));
-    } finally {
-      setPremiumLoading(false);
-    }
-  }, [activeAccountId]);
 
   const toggleMember = (id: string) => {
     setSelectedMemberIds(prev => {
@@ -816,13 +829,6 @@ function ZaloGroupMembersTab() {
     if (selectedGroupId) loadMembersFromDB(selectedGroupId);
   }, [selectedGroupId]);
 
-  // Load premium status when scan tab is opened (once per account)
-  useEffect(() => {
-    if (activeTab === 'scan' && activeAccountId && !premiumLoaded) {
-      loadPremiumStatus();
-    }
-  }, [activeTab, activeAccountId, premiumLoaded, loadPremiumStatus]);
-
   // ── Listen for external navigation to scan tab (from TopBar "Kiếm tiền") ──
   useEffect(() => {
     const handler = () => {
@@ -895,7 +901,6 @@ function ZaloGroupMembersTab() {
             <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
           </svg>
           Quét thành viên
-          <span className="ml-1 px-1.5 py-0.5 text-[10px] font-bold bg-gradient-to-r from-yellow-600 to-orange-600 text-white-important rounded-full leading-none">Premium</span>
           {!scanTabSeen && (
             <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-red-500 animate-pulse" />
           )}
@@ -904,13 +909,13 @@ function ZaloGroupMembersTab() {
 
       {/* ── Tab content ──────────────────────────────────────────────────── */}
       {activeTab === 'scan' ? (
-        /* ── Tab: Quét thành viên (Premium) ──────────────────────────────── */
+        /* ── Tab: Quét thành viên (local sync) ────────────────────────── */
         <div className="flex-1 overflow-y-auto">
           <div className="mx-auto px-6 py-6 space-y-5 relative">
 
             {/* Header */}
             <div className="text-center pb-2 relative">
-              {/* ── Nút Kiếm tiền + Hỗ trợ ────────────────────────────── */}
+              {/* ── Nút Hỗ trợ ──────────────────────────────────────────── */}
               <div className="absolute top-0 right-0 flex items-center gap-2 z-10">
                 <button
                   onClick={() => ipc.shell?.openExternal('https://fb.com/deplaoapp')}
@@ -925,31 +930,18 @@ function ZaloGroupMembersTab() {
                   </svg>
                   Hỗ trợ
                 </button>
-                <button
-                  onClick={() => setShowAffiliateIntro(true)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full
-                    bg-gradient-to-r from-amber-600 via-orange-600 to-red-600
-                    text-white-important text-xs font-bold shadow-lg shadow-orange-500/30
-                    hover:shadow-orange-500/50 hover:scale-105
-                    animate-pulse transition-all duration-200"
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>
-                  </svg>
-                  Kiếm tiền
-                </button>
               </div>
 
-              <h2 className="text-lg font-bold text-white">Quét thành viên nhóm ẩn</h2>
-              <p className="text-sm text-gray-400 mt-1">Tiếp cận hàng nghìn khách hàng tiềm năng từ các nhóm Zalo chất lượng</p>
+              <h2 className="text-lg font-bold text-white">Quét thành viên nhóm</h2>
+              <p className="text-sm text-gray-400 mt-1">Đồng bộ thành viên nhóm Zalo về máy của bạn</p>
             </div>
 
             {/* Feature cards */}
             <div className="grid grid-cols-2 gap-3">
               {[
-                { icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-purple-400"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>, title: 'Nhóm ẩn thành viên', desc: 'Bạn đã tham gia nhưng admin ẩn danh sách - quét vẫn lấy được hết' },
-                { icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-blue-400"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>, title: 'Nhóm chờ duyệt', desc: 'Chưa được duyệt vào nhóm vẫn quét được thành viên - không cần chờ admin phê duyệt' },
-                { icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-green-400"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>, title: 'Nhanh chóng', desc: '1000+ thành viên chỉ trong vài giây' },
+                { icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-purple-400"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>, title: 'Đồng bộ danh sách', desc: 'Lấy toàn bộ thành viên nhóm bạn đã tham gia về máy cục bộ' },
+                { icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-blue-400"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>, title: 'Nhanh chóng', desc: 'Đồng bộ hàng trăm thành viên trong vài giây' },
+                { icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-green-400"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>, title: 'Hoạt động offline', desc: 'Chạy hoàn toàn trên máy — không phụ thuộc server ngoài' },
                 { icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="text-yellow-400"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>, title: 'Kết quả chi tiết', desc: 'Tên, ảnh đại diện, UID - thêm vào chiến dịch kết bạn, nhắn tin, mời vào nhóm ngay' },
               ].map((f, i) => (
                 <div key={i} className="bg-gray-800 border border-gray-700 rounded-xl p-3.5 flex gap-3">
@@ -995,37 +987,10 @@ function ZaloGroupMembersTab() {
                     </>
                   )}
                 </button>
-                <button
-                  onClick={() => {
-                    if (!scanLinkInput.trim()) return;
-                    // Extract groupId from link or use input directly
-                    let groupId = scanLinkInput.trim();
-                    let groupName = '';
-                    if (resolvedGroupInfo) {
-                      groupId = resolvedGroupInfo.groupId;
-                      groupName = resolvedGroupInfo.name;
-                    }
-                    setShareGroupInfo({
-                      groupId,
-                      groupName: groupName || groupId,
-                      groupAvatar: resolvedGroupInfo?.avatar || '',
-                      memberCount: 0,
-                    });
-                    setShowShareModal(true);
-                  }}
-                  disabled={!scanLinkInput.trim()}
-                  className="px-4 py-2.5 bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors flex items-center gap-1.5 flex-shrink-0">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
-                    <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
-                  </svg>
-                  Chia sẻ
-                </button>
               </div>
               <p className="text-[12px] text-gray-400">Kết quả khi quét xong sẽ lưu vào tab `Thành viên nhóm` để bạn sử dụng thêm vào chiến dịch.</p>
               <p className="text-[12px] text-gray-400">UID thành viên nhóm không thể chia sẻ giữa các tài khoản với nhau do chính sách từ Zalo.</p>
               <p className="text-[12px] text-gray-400">Nếu bạn quét nhóm chưa join cần ít nhất ở chế độ chờ duyệt, với trường hợp nhóm tắt chờ duyệt thì bạn không thể quét được nhóm này.</p>
-              <p className="text-[12px] text-gray-400">Bạn có thể chia sẻ group cho cộng đồng để xây dựng kho nhóm dùng chung toàn bộ app.</p>
             </div>
 
             {/* Resolved group info card */}
@@ -1090,23 +1055,6 @@ function ZaloGroupMembersTab() {
                     className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors">
                     Xem trong tab Thành viên →
                   </button>
-                  <button
-                    onClick={() => {
-                      setShareGroupInfo({
-                        groupId: scanTabGroupId || '',
-                        groupName: resolvedGroupInfo?.name || scanTabGroupId || '',
-                        groupAvatar: resolvedGroupInfo?.avatar || '',
-                        memberCount: scanTabResults.length,
-                      });
-                      setShowShareModal(true);
-                    }}
-                    className="px-3 py-1.5 bg-green-600 hover:bg-green-700 text-white text-xs font-medium rounded-lg transition-colors flex items-center gap-1">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
-                      <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
-                    </svg>
-                    Chia sẻ nhóm này
-                  </button>
                 </div>
                 <div className="max-h-80 overflow-y-auto divide-y divide-gray-700/50">
                   {scanTabResults.slice(0, 50).map((m, i) => (
@@ -1127,110 +1075,29 @@ function ZaloGroupMembersTab() {
               </div>
             )}
 
-            {/* Shared groups description */}
+            {/* Bulk import CSV (local) */}
             <div className="bg-gray-800 border border-gray-700 rounded-xl p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="w-7 h-7 rounded-lg bg-green-500/15 flex items-center justify-center flex-shrink-0">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#4ade80" strokeWidth="2">
-                      <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
-                      <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
-                    </svg>
-                  </div>
-                  <div>
-                    <p className="text-md font-semibold text-white">Nhóm chung từ cộng đồng</p>
-                    <p className="text-[10px] text-gray-300">Cùng nhau phát triển, chia sẻ giá trị</p>
-                  </div>
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-lg bg-green-500/15 flex items-center justify-center flex-shrink-0">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#4ade80" strokeWidth="2">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+                  </svg>
                 </div>
-              </div>
-
-              {/* Benefits grid */}
-              <div className="grid grid-cols-3 gap-2">
-                {[
-                  { icon: '🎯', title: 'Tiết kiệm thời gian', desc: 'Không cần tự tìm nhóm, đã có danh sách nhóm chất lượng' },
-                  { icon: '🤝', title: 'Cùng nhau phát triển', desc: 'Chia sẻ nhóm tốt giúp cộng đồng cùng tiếp cận khách hàng' },
-                  { icon: '✅', title: 'Đảm bảo chất lượng', desc: 'Mọi nhóm đều qua kiểm duyệt, không spam không ảo hoặc nhóm ít thành viên' },
-                ].map((b, i) => (
-                    <div key={i} className="bg-gray-700/30 rounded-lg p-2 text-center">
-                      <span className="text-base">{b.icon}</span>
-                      <p className="text-[14px] text-white font-medium mt-1 leading-tight">{b.title}</p>
-                      <p className="text-[12px] text-gray-400 mt-0.5 leading-tight">{b.desc}</p>
-                    </div>
-                ))}
+                <div>
+                  <p className="text-md font-semibold text-white">Nhập hàng loạt nhóm từ CSV</p>
+                  <p className="text-[10px] text-gray-300">Tự động tham gia, quét và lưu vào máy của bạn</p>
+                </div>
               </div>
 
               {/* CTA */}
               <button
-                  onClick={() => setShowSharedGroupsPopup(true)}
+                  onClick={() => setShowBulkImport(true)}
                   className="w-full py-4 bg-green-600/10 hover:bg-green-600/20 border border-green-500/20 text-green-400 text-xs font-medium rounded-lg transition-colors flex items-center justify-center gap-1.5">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                  <circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/>
-                  <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/>
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>
                 </svg>
-                Khám phá kho nhóm chung
+                Chọn file CSV và bắt đầu
               </button>
-            </div>
-
-            {/* Premium status */}
-            <div className="bg-gray-800 border border-gray-700 rounded-xl p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className={`w-2 h-2 rounded-full ${isPremium ? 'bg-green-400' : 'bg-gray-500'}`} />
-                  <span className="text-sm text-white font-medium">Premium</span>
-                  <button
-                    onClick={() => loadPremiumStatus(true)}
-                    disabled={premiumLoading}
-                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors flex items-center gap-1 ${
-                      premiumLoading
-                        ? 'bg-green-700 text-white'
-                        : 'bg-green-600 hover:bg-green-700 text-white'
-                    }`}>
-                    {premiumLoading ? <>{SpinIcon} Đang cập nhật...</> : <>{RefreshIcon} Cập nhật</>}
-                  </button>
-                  {isPremium && premiumExpiresAt && (
-                    <span className="text-xs text-gray-600">· Hết hạn: {new Date(premiumExpiresAt).toLocaleDateString('vi-VN')}</span>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  {isPremium ? (
-                    <span className="px-2 py-0.5 bg-green-500/15 text-green-400 text-[11px] font-medium rounded-full">Đang hoạt động</span>
-                  ) : (
-                    <span className="px-2 py-0.5 bg-gray-600/50 text-gray-400 text-[11px] font-medium rounded-full">Chưa kích hoạt</span>
-                  )}
-                </div>
-              </div>
-              {!isPremium && (
-                <>
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="font-bold text-white">Từ ~833đ</span>
-                    <span className="text-sm text-gray-400">/ ngày / tài khoản</span>
-                  </div>
-                  <p className="text-xs text-gray-400 leading-relaxed">
-                    Tiếp cận hàng chục nghìn khách hàng tiềm năng từ các nhóm chất lượng trên Zalo
-                  </p>
-                  <button
-                    onClick={() => setShowPaymentPopup(true)}
-                    className="w-full py-2.5 bg-blue-500 hover:bg-blue-600 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <rect x="1" y="4" width="22" height="16" rx="2" ry="2"/><line x1="1" y1="10" x2="23" y2="10"/>
-                    </svg>
-                    Nâng cấp gói
-                  </button>
-                </>
-              )}
-              {isPremium && (
-                <div className="flex items-center justify-between">
-                  <p className="text-xs text-gray-400">Quét không giới hạn thành viên nhóm</p>
-                  <button
-                    onClick={() => setShowPaymentPopup(true)}
-                    className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg transition-colors flex items-center gap-1.5">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-                    </svg>
-                    Gia hạn thêm
-                  </button>
-                </div>
-              )}
             </div>
 
             {/* How it works */}
@@ -1901,69 +1768,6 @@ function ZaloGroupMembersTab() {
       </div>
       )}
 
-      {/* ── Share Group Modal ──────────────────────────────────────────── */}
-      {showShareModal && shareGroupInfo && (() => {
-        const acc = useAccountStore.getState().getActiveAccount();
-        return (
-          <ShareGroupModal
-            groupId={shareGroupInfo.groupId}
-            groupName={shareGroupInfo.groupName}
-            groupAvatar={shareGroupInfo.groupAvatar}
-            memberCount={shareGroupInfo.memberCount}
-            pageId={activeAccountId}
-            displayName={acc?.display_name || acc?.full_name || activeAccountId}
-            avatarUrl={acc?.avatar_url || ''}
-            onClose={() => { setShowShareModal(false); setShareGroupInfo(null); }}
-            onSubmitted={() => { setShowShareModal(false); setShareGroupInfo(null); }}
-          />
-        );
-      })()}
-
-      {/* ── Payment QR Popup ──────────────────────────────────────────── */}
-      {showPaymentPopup && (() => {
-        const allAccounts = useAccountStore.getState().accounts;
-        const zaloAccounts = allAccounts.filter(acc => (acc.channel || 'zalo') === 'zalo');
-        return (
-          <PaymentQrSection
-            accounts={zaloAccounts.map(acc => ({
-              pageId: acc.zalo_id,
-              displayName: acc.display_name || acc.full_name || acc.zalo_id,
-              expiresAt: null,
-              avatar: acc.avatar_url || '',
-            }))}
-            onClose={() => setShowPaymentPopup(false)}
-            onPaymentSuccess={() => {
-              setShowPaymentPopup(false);
-              // Xóa localStorage cache để force load từ BE
-              try { localStorage.removeItem(`premium_${activeAccountId}`); } catch {}
-              loadPremiumStatus(true);
-            }}
-          />
-        );
-      })()}
-
-      {/* ── Shared Groups Category Popup ──────────────────────────────── */}
-      {showSharedGroupsPopup && (
-        <SharedGroupsCategoryPopup
-          pageId={activeAccountId}
-          onClose={() => setShowSharedGroupsPopup(false)}
-          onShareGroup={() => {
-            setShowSharedGroupsPopup(false);
-            setShareGroupInfo({
-              groupId: '',
-              groupName: '',
-              groupAvatar: '',
-              memberCount: 0,
-            });
-            setShowShareModal(true);
-          }}
-          onBulkImport={() => {
-            setShowSharedGroupsPopup(false);
-            setShowBulkImport(true);
-          }}
-        />
-      )}
-
       {/* ── Bulk Import Groups Modal ──────────────────────────────────── */}
       {showBulkImport && (
         <BulkImportGroupsModal
@@ -1975,11 +1779,6 @@ function ZaloGroupMembersTab() {
             loadGroupsFromDB?.();
           }}
         />
-      )}
-
-      {/* ── Affiliate Intro Popup ─────────────────────────────────────── */}
-      {showAffiliateIntro && (
-        <AffiliateIntroPopup onClose={() => setShowAffiliateIntro(false)} />
       )}
 
       {/* ── Export success notification ──────────────────────────────── */}

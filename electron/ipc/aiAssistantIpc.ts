@@ -6,6 +6,8 @@ import DatabaseService from '../../src/services/database/DatabaseService';
 import WorkspaceManager from '../../src/utils/WorkspaceManager';
 import { proxyToBoss } from './proxyHelper';
 import Logger from '../../src/utils/Logger';
+import AIConfigService from '../../src/services/ai/AIConfigService';
+import axios from 'axios';
 
 
 function isEmployeeMode(): boolean {
@@ -15,6 +17,12 @@ function isEmployeeMode(): boolean {
     } catch {}
     return false;
 }
+
+// Stable assistant row backed by Settings → AI dùng chung. Chat and Workflow
+// intentionally read the ai_assistants table, so saving the shared config must
+// also materialize it there instead of leaving the model visible only to the
+// low-level API client.
+const GLOBAL_ASSISTANT_ID = '__global_ai_assistant__';
 
 /** Proxy request-response tới Boss (giống wrap() trong zaloIpc) — trả về kết quả từ Boss */
 async function proxyToBossWithResult(channel: string, params: any): Promise<any> {
@@ -30,6 +38,69 @@ async function proxyToBossWithResult(channel: string, params: any): Promise<any>
 }
 
 export function registerAIAssistantIpc(): void {
+
+  // ─── Global OpenAI-compatible configuration ─────────────────────────────
+  ipcMain.handle('ai:getGlobalConfig', async () => {
+    try {
+      if (isEmployeeMode()) return await proxyToBossWithResult('ai:getGlobalConfig', {});
+      return { success: true, config: AIConfigService.getInstance().getMaskedConfig() };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('ai:saveGlobalConfig', async (_e, { config }: { config: any }) => {
+    try {
+      if (isEmployeeMode()) return await proxyToBossWithResult('ai:saveGlobalConfig', { config });
+      if (!config?.endpoint?.trim()) return { success: false, error: 'Vui lòng nhập endpoint AI' };
+      if (!config?.model?.trim()) return { success: false, error: 'Vui lòng nhập model AI' };
+      if (!config?.apiKey?.trim() && config.apiKey !== '***') return { success: false, error: 'Vui lòng nhập API key' };
+      AIConfigService.getInstance().saveConfig(config);
+      const saved = AIConfigService.getInstance().getConfig();
+      const platform = /xkiro/i.test(saved.endpoint) ? 'xkiro' : 'openai';
+      const assistantId = AIAssistantService.getInstance().saveAssistant({
+        id: GLOBAL_ASSISTANT_ID,
+        name: platform === 'xkiro' ? 'AI dùng chung (Xkiro)' : 'AI dùng chung',
+        platform: platform as any,
+        apiKey: saved.apiKey,
+        model: saved.model,
+        baseUrl: saved.endpoint,
+        systemPrompt: '',
+        maxTokens: 1000,
+        temperature: 0.7,
+        contextMessageCount: 30,
+        enabled: true,
+        isDefault: true,
+      });
+      Logger.info(`[AIAssistantIpc] synced shared AI config to assistant id=${assistantId}, platform=${platform}, model=${saved.model}`);
+      return { success: true, assistantId };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
+  ipcMain.handle('ai:testGlobalConfig', async (_e, { config }: { config?: any }) => {
+    try {
+      if (isEmployeeMode()) return await proxyToBossWithResult('ai:testGlobalConfig', { config });
+      const stored = AIConfigService.getInstance().getConfig();
+      const endpoint = String(config?.endpoint || stored.endpoint).trim().replace(/\/+$/, '')
+        .replace(/\/chat\/completions$/, '');
+      const url = /\/v\d+$/.test(endpoint) ? `${endpoint}/chat/completions` : `${endpoint}/v1/chat/completions`;
+      const apiKey = config?.apiKey && config.apiKey !== '***' ? config.apiKey : stored.apiKey;
+      const model = String(config?.model || stored.model).trim();
+      if (!apiKey) return { success: false, message: 'Chưa có API key' };
+      const response = await axios.post(url, {
+        model,
+        messages: [{ role: 'user', content: 'Trả lời đúng một từ: OK' }],
+        max_tokens: 10,
+      }, { headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }, timeout: 30000 });
+      const answer = response.data?.choices?.[0]?.message?.content || response.data?.response || 'OK';
+      return { success: true, message: `✅ Kết nối thành công: ${String(answer).substring(0, 80)}` };
+    } catch (e: any) {
+      const message = e.response?.data?.error?.message || e.response?.data?.message || e.message;
+      return { success: false, message: `❌ ${message}` };
+    }
+  });
 
   // ─── List all assistants ──────────────────────────────────────────────────
   ipcMain.handle('ai:listAssistants', async () => {
@@ -206,7 +277,7 @@ export function registerAIAssistantIpc(): void {
   });
 
   // ─── Direct chat ──────────────────────────────────────────────────────────
-  ipcMain.handle('ai:chat', async (_e, { assistantId, messages, structured, maxTokens }: { assistantId: string; messages: any[]; structured?: boolean; maxTokens?: number }) => {
+  ipcMain.handle('ai:chat', async (_e, { assistantId, messages, structured, maxTokens, workflowTools, triggerData }: { assistantId: string; messages: any[]; structured?: boolean; maxTokens?: number; workflowTools?: boolean; triggerData?: any }) => {
     try {
       // Employee mode: proxy qua Boss REST API để Boss gọi AI
       if (isEmployeeMode()) {
@@ -218,24 +289,91 @@ export function registerAIAssistantIpc(): void {
             const res = await fetch(`${baseUrl}/api/command/ai/chat`, {
               method: 'POST',
               headers: { 'Authorization': `Bearer ${ws.token}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ assistantId, messages, structured, maxTokens }),
-              signal: AbortSignal.timeout(120000),
+              body: JSON.stringify({ assistantId, messages, structured, maxTokens, workflowTools, triggerData }),
+              // 300s — khớp timeout local-platform (Ollama) phía Boss, tránh
+              // employee abort giữa chừng khi inference dài
+              signal: AbortSignal.timeout(300000),
             });
             const json: any = await res.json();
-            if (json?.success) return { success: true, result: json.result, totalTokens: json.totalTokens, promptTokens: json.promptTokens, completionTokens: json.completionTokens };
+            if (json?.success) return { success: true, result: json.result, recipientRequest: json.recipientRequest, totalTokens: json.totalTokens, promptTokens: json.promptTokens, completionTokens: json.completionTokens };
             return { success: false, error: json?.error || 'AI chat thất bại' };
           }
         } catch {}
         return { success: false, error: 'Không kết nối tới Boss' };
       }
 
-      Logger.info(`[AIAssistantIpc] chat: assistantId=${assistantId}, messagesCount=${messages?.length}, structured=${!!structured}, maxTokens=${maxTokens ?? 'default'}`);
+      Logger.info(`[AIAssistantIpc] chat: assistantId=${assistantId}, messagesCount=${messages?.length}, structured=${!!structured}, workflowTools=${!!workflowTools}, maxTokens=${maxTokens ?? 'default'}`);
+      if (workflowTools) {
+        const { default: ChatWorkflowAgentService } = require('../../src/services/ai/ChatWorkflowAgentService');
+        const result = await ChatWorkflowAgentService.getInstance().runTurn({ assistantId, messages: messages || [], triggerData: triggerData || {} });
+        return { success: true, ...result };
+      }
       const result = await AIAssistantService.getInstance().chat(assistantId, messages, !!structured, maxTokens);
       return { success: true, ...result };
     } catch (e: any) {
       const status = e.response?.status;
       const errData = e.response?.data;
       Logger.error(`[AIAssistantIpc] chat: status=${status}, message=${e.message}, responseData=${JSON.stringify(errData)?.substring(0, 500)}`);
+      return { success: false, error: e.message };
+    }
+  });
+
+  // ─── Workflow AI Agent (harness: tool-calling loop) ──────────────────────
+  ipcMain.handle('ai:workflowAgent', async (_e, {
+    assistantId, currentNodes, currentEdges, channel, userPrompt, history,
+  }: {
+    assistantId: string;
+    currentNodes: any[];
+    currentEdges: any[];
+    channel: string;
+    userPrompt: string;
+    history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  }) => {
+    try {
+      // Employee mode: proxy qua Boss REST (agent loop + LLM chạy trên Boss)
+      if (isEmployeeMode()) {
+        try {
+          const { default: WorkspaceManager } = require('../../src/utils/WorkspaceManager');
+          const ws = WorkspaceManager.getInstance().getActiveWorkspace();
+          if (ws?.bossUrl && ws?.token) {
+            const baseUrl = ws.bossUrl.replace(/\/+$/, '');
+            const res = await fetch(`${baseUrl}/api/command/ai/workflow-agent`, {
+              method: 'POST',
+              headers: { 'Authorization': `Bearer ${ws.token}`, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ assistantId, currentNodes, currentEdges, channel, userPrompt, history }),
+              signal: AbortSignal.timeout(300000),
+            });
+            const json: any = await res.json();
+            return json;
+          }
+        } catch (e: any) {
+          return { success: false, error: e.message || 'Không kết nối tới Boss' };
+        }
+        return { success: false, error: 'Không kết nối tới Boss' };
+      }
+
+      // Boss/standalone: resolve assistant → run agent loop
+      const assistant = AIAssistantService.getInstance().getAssistant(assistantId);
+      if (!assistant || !assistant.enabled) return { success: false, error: 'Trợ lý AI không khả dụng' };
+
+      const resolved = AIConfigService.getInstance().resolveAssistant(assistant);
+
+      const { default: WorkflowAgentService } = require('../../src/services/ai/WorkflowAgentService');
+      const result = await WorkflowAgentService.getInstance().runTurn({
+        assistantId,
+         platform: resolved.platform,
+         model: resolved.model,
+         apiKey: resolved.apiKey,
+         baseUrl: resolved.baseUrl,
+        currentNodes: currentNodes || [],
+        currentEdges: currentEdges || [],
+        channel: channel || 'zalo',
+        userPrompt,
+        history: history || [],
+      });
+      return result;
+    } catch (e: any) {
+      Logger.error(`[AIAssistantIpc] workflowAgent: ${e.message}`);
       return { success: false, error: e.message };
     }
   });
@@ -303,6 +441,15 @@ export function registerAIAssistantIpc(): void {
     }
   });
 
+  ipcMain.handle('ai:createConversation', async (_e, { zaloId, threadId, assistantId }: { zaloId: string; threadId: string; assistantId: string }) => {
+    try {
+      const conversation = DatabaseService.getInstance().createAIConversation(zaloId, threadId, assistantId);
+      return conversation ? { success: true, conversation } : { success: false, error: 'Không thể tạo cuộc trò chuyện AI mới' };
+    } catch (e: any) {
+      return { success: false, error: e.message };
+    }
+  });
+
   ipcMain.handle('ai:getConversationMessages', async (_e, { conversationId }: { conversationId: string }) => {
     try {
       const messages = DatabaseService.getInstance().getAIConversationMessages(conversationId);
@@ -337,6 +484,31 @@ export function registerAIAssistantIpc(): void {
     } catch (e: any) {
       return { success: false, error: e.message };
     }
+  });
+
+  ipcMain.handle('ai:getQuoteRecipients', async (_e, { assistantId, accountId }: { assistantId: string; accountId: string }) => {
+    try { return { success: true, recipients: DatabaseService.getInstance().getAIQuoteRecipients(assistantId, accountId) }; }
+    catch (e: any) { return { success: false, error: e.message, recipients: [] }; }
+  });
+
+  ipcMain.handle('ai:saveQuoteRecipients', async (_e, { assistantId, accountId, recipients }: { assistantId: string; accountId: string; recipients: any[] }) => {
+    try { return { success: true, recipients: DatabaseService.getInstance().saveAIQuoteRecipients(assistantId, accountId, recipients || []) }; }
+    catch (e: any) { return { success: false, error: e.message, recipients: [] }; }
+  });
+
+  ipcMain.handle('ai:getPendingQuoteReplies', async (_e, { assistantId, accountId, threadId }: { assistantId: string; accountId: string; threadId: string }) => {
+    try {
+      const ChatZaloTrackingService = require('../../src/services/ai/ChatZaloTrackingService').default;
+      return { success: true, replies: ChatZaloTrackingService.getPendingQuoteReplies(DatabaseService.getInstance(), { assistantId, accountId, threadId }) };
+    } catch (e: any) { return { success: false, error: e.message, replies: [] }; }
+  });
+
+  ipcMain.handle('ai:completeQuoteReplies', async (_e, { assistantId, accountId, threadId, replyIds }: { assistantId: string; accountId: string; threadId: string; replyIds: string[] }) => {
+    try {
+      const ChatZaloTrackingService = require('../../src/services/ai/ChatZaloTrackingService').default;
+      const count = ChatZaloTrackingService.completeQuoteReplies(DatabaseService.getInstance(), { assistantId, accountId, threadId }, replyIds || []);
+      return { success: true, count };
+    } catch (e: any) { return { success: false, error: e.message, count: 0 }; }
   });
 }
 

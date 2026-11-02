@@ -12,6 +12,7 @@ import { registerCRMIpc } from './ipc/crmIpc';
 import { registerWorkflowIpc } from './ipc/workflowIpc';
 import { registerIntegrationIpc } from './ipc/integrationIpc';
 import { registerAIAssistantIpc } from './ipc/aiAssistantIpc';
+import QuoteReplyAgentService from '../src/services/ai/QuoteReplyAgentService';
 import { registerUtilIpc } from './ipc/utilIpc';
 import { registerEmployeeIpc } from './ipc/employeeIpc';
 import { registerRelayIpc } from './ipc/relayIpc';
@@ -1084,6 +1085,7 @@ app.whenReady().then(async () => {
   registerWorkflowIpc();
   registerIntegrationIpc();
   registerAIAssistantIpc();
+  QuoteReplyAgentService.getInstance().start();
   registerUtilIpc();
   registerEmployeeIpc();
   registerRelayIpc();

@@ -7,6 +7,7 @@ import ChannelBadge from '../common/ChannelBadge';
 import { toLocalMediaUrl } from '@/lib/localMedia';
 import { formatMsgTime } from '@/lib/chat/messageParser';
 import { CHANNEL, isZalo, isTelegram, isFacebook } from '@/lib/channelHelper';
+import type { ZaloMessageTarget } from '../../../models/aiChatTools';
 
 const PAGE_SIZE = 50;
 
@@ -25,25 +26,34 @@ interface ContactItem {
   _accountId?: string;
 }
 
-export default function ForwardMessageModal({ messages, onClose, onForward }: {
+export default function ForwardMessageModal({ messages, onClose, onForward, mode = 'forward', initialComposeText = '', initialAccountId, allowedChannel, submitting = false }: {
   messages: any[];
   onClose: () => void;
-  onForward: (messages: any[], targets: Array<{ threadId: string; threadType: number; accountId: string }>, composeText: string) => void;
+  onForward: (messages: any[], targets: ZaloMessageTarget[], composeText: string) => void;
+  mode?: 'forward' | 'ai-send';
+  initialComposeText?: string;
+  initialAccountId?: string;
+  allowedChannel?: 'zalo';
+  submitting?: boolean;
 }) {
   const { labels: allLabels, groupInfoCache } = useAppStore();
-  const { accounts, activeAccountId } = useAccountStore();
+  const { accounts: allAccounts, activeAccountId } = useAccountStore();
+  const accounts = useMemo(() => allowedChannel ? allAccounts.filter(a => isZalo(a.channel)) : allAccounts, [allAccounts, allowedChannel]);
 
   // One sender account owns the destination list. Default to the account of
   // the open conversation; changing it reloads only that account's contacts.
-  const [selectedAccountId, setSelectedAccountId] = useState(activeAccountId || '');
+  const [selectedAccountId, setSelectedAccountId] = useState(() => {
+    const preferred = initialAccountId || activeAccountId;
+    return accounts.some(a => a.zalo_id === preferred) ? preferred || '' : accounts[0]?.zalo_id || '';
+  });
   const [showAccountDropdown, setShowAccountDropdown] = useState(false);
   const accountDropdownRef = useRef<HTMLDivElement>(null);
 
   // ── Tab + search ──
   const [tab, setTab] = useState<TabKey>('recent');
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [composeText, setComposeText] = useState('');
+  const [selected, setSelected] = useState<Map<string, ContactItem>>(new Map());
+  const [composeText, setComposeText] = useState(initialComposeText);
 
   // ── Pagination state ──
   const [contacts, setContacts] = useState<ContactItem[]>([]);
@@ -127,26 +137,30 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
   useEffect(() => {
     const hasSelected = accounts.some(a => a.zalo_id === selectedAccountId);
     if (!hasSelected) {
-      const fallback = accounts.some(a => a.zalo_id === activeAccountId)
-        ? activeAccountId || ''
-        : accounts[0]?.zalo_id || '';
+      const preferred = initialAccountId || activeAccountId;
+      const fallback = accounts.some(a => a.zalo_id === preferred) ? preferred || '' : accounts[0]?.zalo_id || '';
       setSelectedAccountId(fallback);
     }
-  }, [accounts, activeAccountId, selectedAccountId]);
+  }, [accounts, activeAccountId, initialAccountId, selectedAccountId]);
+
+  // Keep selections across tabs/search pages; never carry them to another sender.
+  useEffect(() => { setSelected(new Map()); }, [selectedAccountId]);
 
   // Reset + load when accounts or tab changes
   useEffect(() => {
-    if (!selectedAccountId) return;
+    if (!selectedAccountId || !accounts.some(a => a.zalo_id === selectedAccountId)) return;
     loadGenerationRef.current += 1;
     loadingRef.current = false;
     const generation = loadGenerationRef.current;
     setPage(0); setContacts([]); setHasMore(true); setTotalCount(0);
-    setSelected(new Set());
     void loadContacts(selectedAccountId, 0, search || undefined, generation);
   }, [selectedAccountId, tab, loadContacts]);
 
   // ── Search with debounce ──
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+  }, [selectedAccountId, tab]);
   const handleSearch = (q: string) => {
     setSearch(q);
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
@@ -214,20 +228,26 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
   }, [contacts, tab, selectedLabelId, effectiveLabelSource, localLabelThreadMap, labels]);
 
   // ── Selection ──
-  const toggleSelect = (id: string) => {
-    setSelected(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const toggleSelect = (contact: ContactItem) => {
+    setSelected(prev => {
+      const next = new Map(prev);
+      next.has(contact.contact_id) ? next.delete(contact.contact_id) : next.set(contact.contact_id, contact);
+      return next;
+    });
   };
 
   // ── Forward ──
   const handleForward = () => {
-    const targets = filtered
-      .filter(c => selected.has(c.contact_id))
+    if (submitting) return;
+    if (mode === 'ai-send' && (!composeText.trim() || composeText.trim().length > 10000)) return;
+    const targets = Array.from(selected.values())
       .map(c => ({
         threadId: c.contact_id,
         threadType: c.contact_type === 'group' ? 1 : 0,
         accountId: c._accountId || selectedAccountId,
+        displayName: c.alias || c.display_name || c.contact_id,
       }));
-    if (targets.length === 0) return;
+    if (targets.length === 0 || targets.some(t => t.accountId !== selectedAccountId)) return;
     onForward(messages, targets, composeText);
   };
 
@@ -261,30 +281,35 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
   const accountName = (account: any) => account?.full_name || account?.display_name || account?.username || account?.zalo_id || '';
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70" onClick={onClose}>
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70" onClick={() => { if (!submitting) onClose(); }}>
       <div className="bg-gray-800 rounded-2xl shadow-2xl w-[480px] max-h-[85vh] flex flex-col border border-gray-700 overflow-hidden"
         onClick={e => e.stopPropagation()}>
 
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-700">
           <div>
-            <h2 className="text-white font-semibold text-base">Chuyển tiếp {msgCount > 1 ? `${msgCount} tin nhắn` : 'tin nhắn'}</h2>
-            <p className="text-xs text-gray-400 mt-0.5 truncate max-w-[350px]">{previewText}</p>
+            <h2 className="text-white font-semibold text-base">{mode === 'ai-send' ? 'Chọn user/nhóm Zalo để gửi' : `Chuyển tiếp ${msgCount > 1 ? `${msgCount} tin nhắn` : 'tin nhắn'}`}</h2>
+            <p className="text-xs text-gray-400 mt-0.5 truncate max-w-[350px]">{mode === 'ai-send' ? 'Kiểm tra nội dung và người nhận rồi bấm Chạy.' : previewText}</p>
           </div>
-          <button onClick={onClose} className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-700 text-gray-400 hover:text-white transition-colors">
+          <button onClick={onClose} aria-label="Đóng popup chọn người nhận" disabled={submitting} className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-700 text-gray-400 hover:text-white transition-colors">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
 
         {/* Compose text */}
         <div className="px-4 py-2.5 border-b border-gray-700 flex-shrink-0">
+          {mode === 'ai-send' && <label htmlFor="ai-zalo-message" className="block text-xs text-gray-400 mb-1.5">Nội dung gửi</label>}
           <textarea
+            id={mode === 'ai-send' ? 'ai-zalo-message' : undefined}
             value={composeText}
             onChange={e => setComposeText(e.target.value)}
-            placeholder="Nhập nội dung kèm..."
-            rows={2}
+            placeholder={mode === 'ai-send' ? 'Nhập nội dung tin nhắn...' : 'Nhập nội dung kèm...'}
+            rows={mode === 'ai-send' ? 4 : 2}
+            maxLength={mode === 'ai-send' ? 10000 : undefined}
+            disabled={submitting}
             className="w-full bg-gray-700 border border-gray-600 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 resize-none focus:outline-none focus:border-blue-500"
           />
+          {mode === 'ai-send' && accounts.length === 0 && <p className="text-xs text-amber-400 mt-1">Chưa có tài khoản Zalo. Hãy thêm tài khoản trước khi gửi.</p>}
         </div>
 
         {/* Sender account selector */}
@@ -294,6 +319,7 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
             {/* Trigger */}
             <button
               onClick={() => setShowAccountDropdown(!showAccountDropdown)}
+              disabled={submitting}
               className="w-full flex items-center gap-2 px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-left hover:border-gray-500 transition-colors">
               {!selectedAccount ? (
                 <span className="text-gray-500">Chọn tài khoản...</span>
@@ -311,7 +337,8 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
                   const isChecked = selectedAccountId === acc.zalo_id;
                   return (
                     <button key={acc.zalo_id}
-                      onClick={() => { setSelectedAccountId(acc.zalo_id); setShowAccountDropdown(false); }}
+                      disabled={submitting}
+                      onClick={() => { setSelected(new Map()); setContacts([]); setSelectedAccountId(acc.zalo_id); setShowAccountDropdown(false); }}
                       className={`w-full flex items-center gap-3 px-3 py-2.5 transition-colors ${isChecked ? 'bg-blue-500/10' : 'hover:bg-gray-600'}`}>
                       {/* Avatar - matching sidebar AccountPanel style */}
                       <div className="relative flex-shrink-0">
@@ -350,6 +377,7 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
         <div className="flex border-b border-gray-700 flex-shrink-0">
           {TABS.map(t => (
             <button key={t.key}
+              disabled={submitting}
               onClick={() => { setTab(t.key); setSelectedLabelId(null); }}
               className={`flex-1 flex items-center justify-center gap-1 py-2.5 text-xs transition-colors border-b-2 ${tab === t.key ? 'border-blue-500 text-blue-400' : 'border-transparent text-gray-400 hover:text-gray-300'}`}
             >
@@ -396,6 +424,7 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <input
               value={search}
+              disabled={submitting}
               onChange={e => handleSearch(e.target.value)}
               autoFocus
               placeholder="Tìm theo tên, SĐT, ID..."
@@ -422,7 +451,8 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
             const isSelected = selected.has(c.contact_id);
             return (
               <button key={c.contact_id}
-                onClick={() => toggleSelect(c.contact_id)}
+                disabled={submitting}
+                onClick={() => toggleSelect(c)}
                 className={`w-full flex items-center gap-3 px-4 py-2.5 transition-colors text-left ${isSelected ? 'bg-blue-600/20' : 'hover:bg-gray-700'}`}>
                 <div className={`w-5 h-5 rounded border flex-shrink-0 flex items-center justify-center transition-colors ${isSelected ? 'bg-blue-500 border-blue-500' : 'border-gray-500'}`}>
                   {isSelected && <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="3"><polyline points="20 6 9 17 4 12"/></svg>}
@@ -473,12 +503,13 @@ export default function ForwardMessageModal({ messages, onClose, onForward }: {
         {/* Footer */}
         {selected.size > 0 && (
           <div className="flex items-center justify-between px-4 py-3 border-t border-gray-700 flex-shrink-0">
-            <button onClick={() => setSelected(new Set())} className="text-xs text-gray-400 hover:text-gray-200 transition-colors">
+            <button onClick={() => setSelected(new Map())} disabled={submitting} className="text-xs text-gray-400 hover:text-gray-200 transition-colors">
               Bỏ chọn tất cả
             </button>
             <button onClick={handleForward}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium rounded-lg transition-colors">
-              Chuyển tiếp ({selected.size})
+              disabled={submitting || (mode === 'ai-send' && !composeText.trim())}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium rounded-lg transition-colors">
+              {submitting ? 'Đang gửi...' : mode === 'ai-send' ? `Chạy (${selected.size})` : `Chuyển tiếp (${selected.size})`}
             </button>
           </div>
         )}

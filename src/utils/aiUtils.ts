@@ -6,6 +6,7 @@
 export interface AIStructuredSegment {
   type: 'text' | 'image';
   content: any;
+  presentation?: 'quote';
 }
 
 /**

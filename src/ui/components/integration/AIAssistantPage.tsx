@@ -8,6 +8,7 @@ import { AlertIcon, BotIcon, LightningIcon, SparklesIcon, TargetIcon, UserIcon }
 
 const PLATFORM_META: Record<string, { label: string; color: string; icon: React.ReactNode }> = {
   openai:   { label: 'OpenAI',   color: 'bg-green-600',   icon: <BotIcon className="w-4 h-4" /> },
+  xkiro:    { label: 'Xkiro',    color: 'bg-violet-600',  icon: <SparklesIcon className="w-4 h-4" /> },
   gemini:   { label: 'Gemini',   color: 'bg-blue-600',    icon: <SparklesIcon className="w-4 h-4" /> },
   claude:   { label: 'Claude',   color: 'bg-amber-600',   icon: <AlertIcon className="w-4 h-4" /> },
   deepseek: { label: 'DeepSeek', color: 'bg-purple-600',  icon: <TargetIcon className="w-4 h-4" /> },

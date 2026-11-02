@@ -23,11 +23,11 @@ export default function LockScreenSettings() {
 
   // Load status on mount
   useEffect(() => {
-    ipc.lockScreen.status().then(res => {
+    ipc.lockScreen?.status?.().then(res => {
       if (res.success) {
         setEnabled(res.enabled);
       }
-    });
+    }).catch(() => {});
   }, []);
 
   const clearMessages = () => { setError(''); setSuccess(''); };

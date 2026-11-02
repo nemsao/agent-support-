@@ -17,6 +17,7 @@ import * as fs from 'fs';
 import { google } from 'googleapis';
 import { parseStructuredResponse, isValidStructuredResponse } from '../../utils/aiUtils';
 import { CHANNEL } from '../../ui/lib/channelHelper';
+import AIConfigService from '../ai/AIConfigService';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -1842,8 +1843,15 @@ class WorkflowEngineService {
         messages.push({ role: 'user', content: cfg.prompt });
 
         const platform = cfg.platform || 'openai';
-        const rawModel = cfg.model || 'gpt-5.4-mini';
+        const globalAI = AIConfigService.getInstance().getConfig();
+        // Manual workflow AI follows the model saved in Settings → AI dùng
+        // chung. Assistant mode returns earlier and uses its own model.
+        const configuredModel = cfg.model === '__custom__' ? cfg.customModel : cfg.model;
+        const rawModel = cfg.aiConfigMode === 'manual'
+          ? (globalAI.model || configuredModel || 'gpt-5.4-mini')
+          : (configuredModel || globalAI.model || 'gpt-5.4-mini');
         const model = this.normalizeModelName(rawModel);
+        const apiKey = cfg.apiKey || globalAI.apiKey;
         const maxTokens = Number(cfg.maxTokens || 500);
         const temperature = Number(cfg.temperature ?? 0.7);
 
@@ -1891,8 +1899,8 @@ class WorkflowEngineService {
           const totalTokens = (res.data.usage?.input_tokens || 0) + (res.data.usage?.output_tokens || 0);
           return { result, totalTokens, model };
         } else {
-          // OpenAI-compatible API (OpenAI, Deepseek, Grok/xAI, Mistral, OpenRouter)
-          const apiUrl = this.getOpenAICompatibleUrl(platform);
+          // OpenAI-compatible API (OpenAI, Deepseek, Grok/xAI, Mistral, OpenRouter, Ollama, LM Studio)
+          const apiUrl = this.resolveWorkflowAIUrl(platform, cfg.baseUrl || globalAI.endpoint);
           const tokenParam = platform === 'openai'
             ? { max_completion_tokens: maxTokens }
             : { max_tokens: maxTokens };
@@ -1906,10 +1914,10 @@ class WorkflowEngineService {
             },
             {
               headers: {
-                Authorization: `Bearer ${cfg.apiKey}`,
+                 Authorization: `Bearer ${apiKey || 'local'}`,
                 'Content-Type': 'application/json',
               },
-              timeout: 60000,
+              timeout: this.isLocalPlatform(platform) ? 300000 : 60000,
             }
           );
           const result = res.data.choices?.[0]?.message?.content?.trim() || '';
@@ -1943,7 +1951,12 @@ class WorkflowEngineService {
         }
 
         const platform = cfg.platform || 'openai';
-        const model = this.normalizeModelName(cfg.model || 'gpt-5.4-mini');
+        const globalAI = AIConfigService.getInstance().getConfig();
+        const configuredModel = cfg.model === '__custom__' ? cfg.customModel : cfg.model;
+        const model = this.normalizeModelName(cfg.aiConfigMode === 'manual'
+          ? (globalAI.model || configuredModel || 'gpt-5.4-mini')
+          : (configuredModel || globalAI.model || 'gpt-5.4-mini'));
+        const apiKey = cfg.apiKey || globalAI.apiKey;
         const classifyMessages = [
           { role: 'system' as const, content: systemMsg },
           { role: 'user' as const, content: cfg.input },
@@ -1986,8 +1999,8 @@ class WorkflowEngineService {
           const category = res.data.content?.[0]?.text?.trim() || '';
           return { category, input: cfg.input };
         } else {
-          // OpenAI-compatible API (OpenAI, Deepseek, Grok/xAI, Mistral, OpenRouter)
-          const apiUrl = this.getOpenAICompatibleUrl(platform);
+          // OpenAI-compatible API (OpenAI, Deepseek, Grok/xAI, Mistral, OpenRouter, Ollama, LM Studio)
+          const apiUrl = this.resolveWorkflowAIUrl(platform, cfg.baseUrl || globalAI.endpoint);
           const tokenParam = platform === 'openai'
             ? { max_completion_tokens: 30 }
             : { max_tokens: 30 };
@@ -1996,10 +2009,10 @@ class WorkflowEngineService {
             { model, messages: classifyMessages, ...tokenParam, temperature: 0 },
             {
               headers: {
-                Authorization: `Bearer ${cfg.apiKey}`,
+                 Authorization: `Bearer ${apiKey || 'local'}`,
                 'Content-Type': 'application/json',
               },
-              timeout: 15000,
+              timeout: this.isLocalPlatform(platform) ? 120000 : 15000,
             }
           );
           const category = res.data.choices?.[0]?.message?.content?.trim() || '';
@@ -3307,13 +3320,30 @@ class WorkflowEngineService {
   /** Get the OpenAI-compatible chat/completions URL for a given platform */
   private getOpenAICompatibleUrl(platform: string): string {
     switch (platform) {
+      case 'xkiro':     return 'https://api.xkiro.com/v1/chat/completions';
       case 'deepseek':   return 'https://api.deepseek.com/v1/chat/completions';
       case 'grok':       return 'https://api.x.ai/v1/chat/completions';
       case 'mistral':    return 'https://api.mistral.ai/v1/chat/completions';
+      case '9router':    return 'http://localhost:20128/v1/chat/completions';
       case 'openrouter': return 'https://openrouter.ai/api/v1/chat/completions';
+      case 'ollama':     return 'http://localhost:11434/v1/chat/completions';
+      case 'lmstudio':   return 'http://localhost:1234/v1/chat/completions';
       case 'openai':
       default:           return 'https://api.openai.com/v1/chat/completions';
     }
+  }
+
+  /** Resolve an OpenAI-compatible endpoint from a base URL or full URL. */
+  private resolveWorkflowAIUrl(platform: string, baseUrl?: string): string {
+    if (!baseUrl) return this.getOpenAICompatibleUrl(platform);
+    let base = String(baseUrl).trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+    if (!/\/v\d+$/.test(base)) base += '/v1';
+    return `${base}/chat/completions`;
+  }
+
+  /** Local OpenAI-compatible servers (no API key required, slower inference) */
+  private isLocalPlatform(platform: string): boolean {
+    return platform === 'ollama' || platform === 'lmstudio';
   }
 
   /** Normalize legacy/incorrect model names to current API model IDs */

@@ -162,6 +162,9 @@ interface Field {
   /** Ẩn field khi config[hideWhenKey] === hideWhenValue */
   hideWhenKey?: string;
   hideWhenValue?: string;
+  /** CHỈ hiện field khi config[showWhenKey] === showWhenValue (ngược của hideWhen) */
+  showWhenKey?: string;
+  showWhenValue?: string;
   /** Khi field này thay đổi, xoá các key con này khỏi config (vd: platform → model) */
   clearsKeyOnChange?: string[];
   /** Lọc options theo giá trị field khác: key=field cần check, map=giá_trị→values_được_hiển_thị */
@@ -1061,8 +1064,9 @@ const CONFIG_SCHEMA: Record<string, Field[]> = {
     },
     {
       key: 'platform', label: 'Nền tảng AI', type: 'select',
-      desc: 'Chọn nhà cung cấp AI. Mỗi nền tảng cần API key riêng.',
+      desc: 'Chọn nhà cung cấp AI. Mỗi nền tảng cần API key riêng (trừ Ollama/LM Studio chạy local).',
       options: [
+        { value: 'xkiro',    label: 'Xkiro (Sasha Movchedev)' },
         { value: 'openai',   label: 'OpenAI (ChatGPT)' },
         { value: 'gemini',   label: 'Google Gemini' },
         { value: 'claude',   label: 'Anthropic Claude' },
@@ -1070,6 +1074,8 @@ const CONFIG_SCHEMA: Record<string, Field[]> = {
         { value: 'grok',     label: 'Grok (xAI)' },
         { value: 'mistral',  label: 'Mistral AI' },
         { value: 'openrouter', label: 'OpenRouter' },
+        { value: 'ollama',   label: 'Ollama (local - miễn phí)' },
+        { value: 'lmstudio', label: 'LM Studio (local - miễn phí)' },
       ],
       hideWhenKey: 'aiConfigMode', hideWhenValue: 'assistant',
       clearsKeyOnChange: ['model'],
@@ -1078,6 +1084,8 @@ const CONFIG_SCHEMA: Record<string, Field[]> = {
       key: 'model', label: 'Model AI', type: 'select',
       desc: 'Chọn model phù hợp với nền tảng đã chọn ở trên.',
       options: [
+        // Xkiro
+        { value: 'qwen/qwen3.8-omni-flash:free', label: 'Qwen 3.8 Omni Flash - Free (Xkiro mặc định)' },
         // OpenAI
         { value: 'gpt-5.4',          label: 'GPT-5.4 - Flagship mới nhất (OpenAI)' },
         { value: 'gpt-5.4-pro',      label: 'GPT-5.4 Pro - Thông minh nhất (OpenAI)' },
@@ -1125,22 +1133,46 @@ const CONFIG_SCHEMA: Record<string, Field[]> = {
         { value: 'meta-llama/llama-4-maverick', label: 'Llama 4 Maverick - Meta, open-source (OpenRouter)' },
         { value: 'qwen/qwen3-max',              label: 'Qwen3 Max - Alibaba (OpenRouter)' },
         { value: 'mistralai/mistral-large-2',   label: 'Mistral Large 2 (OpenRouter)' },
+        // Ollama (local)
+        { value: 'llama3.1:8b',    label: 'Llama 3.1 8B - Cân bằng (Ollama - khuyến nghị)' },
+        { value: 'llama3.2:3b',    label: 'Llama 3.2 3B - Nhẹ, nhanh (Ollama)' },
+        { value: 'qwen2.5:7b',     label: 'Qwen 2.5 7B - Tiếng Việt tốt (Ollama)' },
+        { value: 'qwen2.5:14b',    label: 'Qwen 2.5 14B - Mạnh hơn (Ollama)' },
+        { value: 'gemma2:9b',      label: 'Gemma 2 9B - Google (Ollama)' },
+        { value: 'deepseek-r1:8b', label: 'DeepSeek R1 8B - Lý luận distill (Ollama)' },
+        // LM Studio (local)
+        { value: 'llama-3.1-8b-instruct',    label: 'Llama 3.1 8B Instruct (LM Studio)' },
+        { value: 'qwen2.5-7b-instruct',      label: 'Qwen 2.5 7B Instruct - Tiếng Việt tốt (LM Studio)' },
+        { value: 'gemma-2-9b-it',            label: 'Gemma 2 9B IT (LM Studio)' },
+        { value: 'mistral-7b-instruct-v0.3', label: 'Mistral 7B Instruct (LM Studio)' },
+        // Custom
+        { value: '__custom__',               label: 'Custom model - tự nhập tên model...' },
       ],
       optionsFilter: { key: 'platform', map: {
+        xkiro:    ['qwen/qwen3.8-omni-flash:free', '__custom__'],
         openai:   ['gpt-5.4', 'gpt-5.4-pro', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5', 'o4-mini', 'o3', 'gpt-4.1'],
         gemini:   ['gemini-3.5-flash', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview', 'gemini-2.5-pro'],
         claude:   ['claude-4.6-sonnet-20260301', 'claude-4.5-sonnet-20260115', 'claude-4.0-haiku-20260101', 'claude-4.0-opus-20260101', 'claude-sonnet-4-20250514'],
         deepseek: ['deepseek-v4-flash', 'deepseek-v4-pro', 'deepseek-reasoner'],
         grok:     ['grok-4-fast', 'grok-4', 'grok-4-mini', 'grok-4-mini-fast', 'grok-3'],
         mistral:  ['mistral-large-2-latest', 'codestral-2-latest', 'mistral-small-3-latest', 'mistral-medium-latest', 'open-mistral-nemo-2'],
-        openrouter: ['openrouter/auto', 'openai/gpt-5.4-mini', 'anthropic/claude-4.6-sonnet', 'google/gemini-3.5-flash', 'deepseek/deepseek-v4-flash', 'meta-llama/llama-4-maverick', 'qwen/qwen3-max', 'mistralai/mistral-large-2'],
+        openrouter: ['openrouter/auto', 'openai/gpt-5.4-mini', 'anthropic/claude-4.6-sonnet', 'google/gemini-3.5-flash', 'deepseek/deepseek-v4-flash', 'meta-llama/llama-4-maverick', 'qwen/qwen3-max', 'mistralai/mistral-large-2', '__custom__'],
+        ollama:   ['llama3.1:8b', 'llama3.2:3b', 'qwen2.5:7b', 'qwen2.5:14b', 'gemma2:9b', 'deepseek-r1:8b', '__custom__'],
+        lmstudio: ['llama-3.1-8b-instruct', 'qwen2.5-7b-instruct', 'gemma-2-9b-it', 'mistral-7b-instruct-v0.3', '__custom__'],
       }},
+      hideWhenKey: 'aiConfigMode', hideWhenValue: 'assistant',
+    },
+    {
+      key: 'customModel', label: 'Tên model tùy chỉnh', type: 'text',
+      placeholder: 'VD: llama3.1:70b, qwen2.5:32b, tên model trong LM Studio...',
+      desc: 'Nhập đúng tên model đã tải (ollama pull / LM Studio). VD: llama3.1:8b, qwen2.5:14b.',
+      showWhenKey: 'model', showWhenValue: '__custom__',
       hideWhenKey: 'aiConfigMode', hideWhenValue: 'assistant',
     },
     {
       key: 'apiKey', label: 'API Key', type: 'text',
       placeholder: 'sk-proj-... / AIza... / sk-ant-... / sk-...',
-      desc: 'API key của nền tảng đã chọn. OpenAI: platform.openai.com | Gemini: aistudio.google.com | Claude: console.anthropic.com | Deepseek: platform.deepseek.com | Grok: console.x.ai | Mistral: console.mistral.ai | OpenRouter: openrouter.ai/settings/keys',
+      desc: 'API key của nền tảng đã chọn. OpenAI: platform.openai.com | Gemini: aistudio.google.com | Claude: console.anthropic.com | Deepseek: platform.deepseek.com | Grok: console.x.ai | Mistral: console.mistral.ai | OpenRouter: openrouter.ai/settings/keys | Ollama/LM Studio: KHÔNG cần key (bỏ trống).',
       hideWhenKey: 'aiConfigMode', hideWhenValue: 'assistant',
     },
     {
@@ -1198,7 +1230,8 @@ const CONFIG_SCHEMA: Record<string, Field[]> = {
       key: 'platform', label: 'Nền tảng AI', type: 'select',
       desc: 'Chọn nhà cung cấp AI.',
       options: [
-        { value: 'openai',   label: 'OpenAI (ChatGPT)' },
+         { value: 'xkiro',    label: 'Xkiro (Sasha Movchedev)' },
+         { value: 'openai',   label: 'OpenAI (ChatGPT)' },
         { value: 'gemini',   label: 'Google Gemini' },
         { value: 'claude',   label: 'Anthropic Claude' },
         { value: 'deepseek', label: 'Deepseek' },
@@ -1230,7 +1263,8 @@ const CONFIG_SCHEMA: Record<string, Field[]> = {
       key: 'model', label: 'Model AI', type: 'select',
       desc: 'Chọn model phù hợp với nền tảng đã chọn ở trên.',
       options: [
-        { value: 'gpt-5.4-mini',     label: 'GPT-5.4 Mini - Code, subagent (OpenAI - khuyến nghị)' },
+         { value: 'qwen/qwen3.8-omni-flash:free', label: 'Qwen 3.8 Omni Flash - Free (Xkiro mặc định)' },
+         { value: 'gpt-5.4-mini',     label: 'GPT-5.4 Mini - Code, subagent (OpenAI - khuyến nghị)' },
         { value: 'gpt-5-mini',       label: 'GPT-5 Mini - Cân bằng, giá tốt (OpenAI)' },
         { value: 'gpt-5.4',          label: 'GPT-5.4 - Flagship (OpenAI)' },
         { value: 'gemini-3.5-flash',        label: 'Gemini 3.5 Flash (Google - khuyến nghị)' },
@@ -1248,6 +1282,7 @@ const CONFIG_SCHEMA: Record<string, Field[]> = {
         { value: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash - Rẻ, nhanh (OpenRouter)' },
       ],
       optionsFilter: { key: 'platform', map: {
+        xkiro:    ['qwen/qwen3.8-omni-flash:free', '__custom__'],
         openai:   ['gpt-5.4-mini', 'gpt-5-mini', 'gpt-5.4'],
         gemini:   ['gemini-3.5-flash', 'gemini-3.1-pro-preview', 'gemini-3-flash-preview'],
         claude:   ['claude-4.6-sonnet-20260301', 'claude-4.0-haiku-20260101'],
@@ -4118,6 +4153,7 @@ export default function NodeConfigPanel({ node, nodes, edges, onConfigChange, on
   const [loadingLabelOptions, setLoadingLabelOptions] = useState(false);
   const [assistantList, setAssistantList] = useState<{ id: string; name: string; platform: string; model: string; enabled: boolean }[]>([]);
   const [loadingAssistants, setLoadingAssistants] = useState(false);
+  const [globalAIConfig, setGlobalAIConfig] = useState<{ model?: string; endpoint?: string } | null>(null);
   const [showNodePicker, setShowNodePicker] = useState(false);
   const [showTemplatePopup, setShowTemplatePopup] = useState(false);
   const [templatePopupField, setTemplatePopupField] = useState<string>('');
@@ -4247,6 +4283,28 @@ export default function NodeConfigPanel({ node, nodes, edges, onConfigChange, on
       finally { if (!cancelled) setLoadingAssistants(false); }
     };
     load();
+    return () => { cancelled = true; };
+  }, [node.type]);
+
+  // The shared AI settings are the dynamic source for manual workflow AI.
+  // Keep the hard-coded catalogue, but add the saved model to the picker and
+  // use it when this node is configured manually.
+  useEffect(() => {
+    if (node.type !== 'ai.generateText' && node.type !== 'ai.classify') return;
+    let cancelled = false;
+    ipc.ai?.getGlobalConfig?.().then((res: any) => {
+      if (cancelled || !res?.success || !res.config) return;
+      const nextGlobal = {
+        model: String(res.config.model || '').trim(),
+        endpoint: String(res.config.endpoint || '').trim(),
+      };
+      setGlobalAIConfig(nextGlobal);
+      if (config.aiConfigMode === 'manual' && nextGlobal.model && config.model !== nextGlobal.model) {
+        const next = { ...config, model: nextGlobal.model, customModel: undefined };
+        setConfig(next);
+        onConfigChange(next);
+      }
+    }).catch(() => {});
     return () => { cancelled = true; };
   }, [node.type]);
 
@@ -4395,6 +4453,12 @@ export default function NodeConfigPanel({ node, nodes, edges, onConfigChange, on
       if (effective === field.hideWhenValue) return null;
     }
 
+    // ── showWhen: only render if condition matches ──────────────────────────
+    if (field.showWhenKey && field.showWhenValue) {
+      const cur = String(config[field.showWhenKey] ?? '');
+      if (cur !== field.showWhenValue) return null;
+    }
+
     const isBool = field.type === 'boolean';
     return (
       <div key={field.key} className={isBool ? 'bg-gray-800/40 border border-gray-700/50 rounded-xl px-3 py-2.5' : ''}>
@@ -4424,6 +4488,14 @@ export default function NodeConfigPanel({ node, nodes, edges, onConfigChange, on
             const filterVal = config[field.optionsFilter.key] as string | undefined;
             const allowed = filterVal ? field.optionsFilter.map[filterVal] : null;
             if (allowed) opts = opts.filter(o => allowed.includes(o.value));
+          }
+          // Add the model saved in Settings after platform filtering so it is
+          // available even when it is not part of the static catalogue.
+          if (field.key === 'model' && globalAIConfig?.model && !opts.some(o => o.value === globalAIConfig.model)) {
+            opts = [
+              { value: globalAIConfig.model, label: `${globalAIConfig.model} (AI dùng chung)` },
+              ...opts,
+            ];
           }
           return (
             <select value={config[field.key] ?? opts[0]?.value ?? ''}

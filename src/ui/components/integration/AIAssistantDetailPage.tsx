@@ -16,6 +16,7 @@ import { AlertIcon, BookIcon, BotIcon, ChartIcon, ChatIcon, CheckIcon, ChevronDo
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const PLATFORMS = [
+  { value: 'xkiro',    label: 'Xkiro',          icon: <SparklesIcon className="w-4 h-4" />, color: 'bg-violet-600' },
   { value: 'openai',   label: 'OpenAI',         icon: <BotIcon className="w-4 h-4" />, color: 'bg-green-600' },
   { value: 'gemini',   label: 'Google Gemini',   icon: <SparklesIcon className="w-4 h-4" />, color: 'bg-blue-600' },
   { value: 'claude',   label: 'Anthropic Claude',icon: <AlertIcon className="w-4 h-4" />, color: 'bg-amber-600' },
@@ -24,9 +25,21 @@ const PLATFORMS = [
   { value: 'mistral',  label: 'Mistral AI',      icon: <RefreshIcon className="w-4 h-4" />, color: 'bg-sky-600' },
   { value: '9router',  label: '9Router Proxy',   icon: <ShuffleIcon className="w-4 h-4" />, color: 'bg-cyan-600' },
   { value: 'openrouter', label: 'OpenRouter',    icon: <ShuffleIcon className="w-4 h-4" />, color: 'bg-indigo-600' },
+  { value: 'ollama',   label: 'Ollama (local)',  icon: <HardDriveIcon className="w-4 h-4" />, color: 'bg-teal-600' },
+  { value: 'lmstudio', label: 'LM Studio (local)', icon: <HardDriveIcon className="w-4 h-4" />, color: 'bg-rose-600' },
 ] as const;
 
+/** Platforms cho phép tự nhập model name bất kỳ */
+const FREE_MODEL_PLATFORMS = ['xkiro', '9router', 'openrouter', 'ollama', 'lmstudio'];
+
+/** Local OpenAI-compatible servers — không cần API key thật */
+const LOCAL_SERVER_PLATFORMS = ['ollama', 'lmstudio'];
+
 const MODELS_BY_PLATFORM: Record<string, { value: string; label: string }[]> = {
+  xkiro: [
+    { value: 'qwen/qwen3.8-omni-flash:free', label: 'Qwen 3.8 Omni Flash (free - Xkiro mặc định)' },
+    { value: '__custom__', label: 'Custom model - tự nhập...' },
+  ],
   openai: [
     { value: 'gpt-5.4',       label: 'GPT-5.4 (flagship mới nhất)' },
     { value: 'gpt-5.4-pro',   label: 'GPT-5.4 Pro (thông minh, chính xác nhất)' },
@@ -104,6 +117,24 @@ const MODELS_BY_PLATFORM: Record<string, { value: string; label: string }[]> = {
     { value: 'qwen/qwen3-max',              label: 'Qwen3 Max (Alibaba)' },
     { value: 'mistralai/mistral-large-2',   label: 'Mistral Large 2' },
     { value: '__custom__',                  label: 'Custom model - tự nhập...' },
+  ],
+  ollama: [
+    { value: 'llama3.1:8b',        label: 'Llama 3.1 8B (cân bằng - khuyên dùng)' },
+    { value: 'llama3.2:3b',        label: 'Llama 3.2 3B (nhẹ, nhanh)' },
+    { value: 'qwen2.5:7b',         label: 'Qwen 2.5 7B (tiếng Việt tốt)' },
+    { value: 'qwen2.5:14b',        label: 'Qwen 2.5 14B (mạnh hơn)' },
+    { value: 'gemma2:9b',          label: 'Gemma 2 9B (Google)' },
+    { value: 'deepseek-r1:8b',     label: 'DeepSeek R1 8B (lý luận distill)' },
+    { value: 'phi3.5:3.8b',        label: 'Phi 3.5 3.8B (siêu nhẹ)' },
+    { value: '__custom__',         label: 'Custom model - tự nhập (ollama pull ...)' },
+  ],
+  lmstudio: [
+    { value: 'llama-3.1-8b-instruct',      label: 'Llama 3.1 8B Instruct' },
+    { value: 'qwen2.5-7b-instruct',        label: 'Qwen 2.5 7B Instruct (tiếng Việt tốt)' },
+    { value: 'gemma-2-9b-it',              label: 'Gemma 2 9B IT' },
+    { value: 'mistral-7b-instruct-v0.3',   label: 'Mistral 7B Instruct' },
+    { value: 'deepseek-r1-distill-qwen-7b', label: 'DeepSeek R1 Distill Qwen 7B' },
+    { value: '__custom__',                 label: 'Custom model - tự nhập (tên model trong LM Studio)' },
   ],
 };
 
@@ -193,10 +224,11 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
 
   // Form state
   const [name, setName] = useState('');
-  const [platform, setPlatform] = useState('openai');
+  const [platform, setPlatform] = useState('xkiro');
   const [apiKey, setApiKey] = useState('');
   const [showApiKey, setShowApiKey] = useState(false);
-  const [model, setModel] = useState('gpt-5.4-mini');
+  const [model, setModel] = useState('qwen/qwen3.8-omni-flash:free');
+  const [globalModel, setGlobalModel] = useState('');
   const [customModelInput, setCustomModelInput] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
   const [systemPrompt, setSystemPrompt] = useState('');
@@ -253,6 +285,18 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
   // ─── Load existing assistant + POS integrations ──────────────────────────
 
   const loadData = useCallback(async () => {
+    // Keep the shared AI model available as a live option. The model list
+    // below remains as a catalogue; this adds whatever the user saved in
+    // Settings → AI dùng chung without requiring a code change.
+    try {
+      const global = await ipc.ai?.getGlobalConfig();
+      const savedModel = String(global?.config?.model || '').trim();
+      if (savedModel) {
+        setGlobalModel(savedModel);
+        if (!assistantId) setModel(savedModel);
+      }
+    } catch {}
+
     // Load POS integrations for dropdown
     try {
       const res = await DataAccessor.getIntegrations();
@@ -279,7 +323,7 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
           setName(a.name || '');
           setPlatform(a.platform || 'openai');
           setApiKey(a.apiKey || '');
-          setModel(a.model || 'gpt-5.4-mini');
+          setModel(a.model || 'qwen/qwen3.8-omni-flash:free');
           setBaseUrl(a.baseUrl || '');
           setSystemPrompt(a.systemPrompt || '');
           setPosIntegrationId(a.posIntegrationId || '');
@@ -304,7 +348,7 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
 
   // Auto-set first model when platform changes (skip for platforms that support custom models)
   useEffect(() => {
-    if (platform === '9router' || platform === 'openrouter') return; // these support any model name
+    if (FREE_MODEL_PLATFORMS.includes(platform)) return; // these support any model name
     const models = MODELS_BY_PLATFORM[platform] || [];
     const inList = models.find(m => m.value === model);
     if (models.length && !inList && model !== '__custom__') {
@@ -313,8 +357,15 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
   }, [platform]);
 
   // Derived: check if current model is a custom (free-text) model not in the predefined list
-  const getPlatformModels = () => MODELS_BY_PLATFORM[platform] || [];
-  const isCustomModel = model === '__custom__' || ((platform === '9router' || platform === 'openrouter') &&
+  const getPlatformModels = () => {
+    const models = MODELS_BY_PLATFORM[platform] || [];
+    if (platform !== 'xkiro' || !globalModel || models.some(m => m.value === globalModel)) return models;
+    return [
+      { value: globalModel, label: `${globalModel} (AI dùng chung)` },
+      ...models,
+    ];
+  };
+  const isCustomModel = model === '__custom__' || (FREE_MODEL_PLATFORMS.includes(platform) &&
     !getPlatformModels().find(m => m.value === model) && model.length > 0);
 
   // Keep customModelInput in sync when model is a custom name (not __custom__ sentinel)
@@ -333,7 +384,21 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
 
   const handleSave = async () => {
     if (!name.trim()) { showNotification('Vui lòng nhập tên trợ lý', 'error'); return; }
-    if (!apiKey && !savedId) { showNotification('Vui lòng nhập API Key', 'error'); return; }
+    const isLocalServer = LOCAL_SERVER_PLATFORMS.includes(platform);
+    // API key can come from the application-wide AI configuration.
+    // Local servers do not need a key. Existing assistants keep their key
+    // when the masked placeholder is submitted.
+    let hasGlobalKey = false;
+    if (!apiKey && !savedId && !isLocalServer) {
+      try {
+        const global = await ipc.ai?.getGlobalConfig();
+        hasGlobalKey = !!global?.config?.apiKey;
+      } catch {}
+      if (!hasGlobalKey) {
+        showNotification('Vui lòng nhập API Key hoặc cấu hình AI dùng chung trong Cài đặt', 'error');
+        return;
+      }
+    }
     const resolvedModel = model === '__custom__' ? customModelInput.trim() : model;
     if (!resolvedModel) { showNotification('Vui lòng nhập model name', 'error'); return; }
 
@@ -344,7 +409,7 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
         id: savedId || undefined,
         name: name.trim(),
         platform,
-        apiKey: apiKey || '***',
+        apiKey: apiKey || (isLocalServer ? 'local' : (savedId ? '***' : '')),
         model: resolvedModel,
         baseUrl: baseUrl.trim() || null,
         systemPrompt: systemPrompt.trim(),
@@ -554,7 +619,7 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
   };
 
   const currentPlatform = PLATFORMS.find(p => p.value === platform) || PLATFORMS[0];
-  const currentModels = MODELS_BY_PLATFORM[platform] || [];
+  const currentModels = getPlatformModels();
 
   function formatFileSize(bytes: number) {
     if (bytes < 1024) return bytes + ' B';
@@ -656,7 +721,7 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
                 </div>
                 <div>
                   <label className="block text-xs text-gray-400 mb-1">Model</label>
-                  {(platform === '9router' || platform === 'openrouter') ? (
+                   {(FREE_MODEL_PLATFORMS.includes(platform)) ? (
                     <div className="space-y-1.5">
                       <select value={isCustomModel && model !== '__custom__' ? '__custom__' : model}
                         onChange={e => {
@@ -675,7 +740,7 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
                       {isCustomModel && (
                         <input type="text" value={customModelInput}
                           onChange={e => { setCustomModelInput(e.target.value); setModel(e.target.value); }}
-                          placeholder="Nhập model name bất kỳ, VD: oc/llama-4, vertex/gemini-3-flash..."
+                           placeholder="Nhập model ID bất kỳ, VD: qwen/qwen3.8-omni-flash:free..."
                           className="w-full bg-gray-700 border border-blue-600/50 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-blue-500"/>
                       )}
                     </div>
@@ -708,7 +773,8 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
                 </button>
               </div>
               <p className="text-[10px] text-gray-400 mt-1.5">
-                {platform === 'openai' && 'Lấy tại: platform.openai.com/api-keys'}
+                 {platform === 'openai' && 'Lấy tại: platform.openai.com/api-keys'}
+                 {platform === 'xkiro' && 'Lấy API key từ tài khoản Xkiro'}
                 {platform === 'gemini' && 'Lấy tại: aistudio.google.com/apikey'}
                 {platform === 'claude' && 'Lấy tại: console.anthropic.com/settings/keys'}
                 {platform === 'deepseek' && 'Lấy tại: platform.deepseek.com/api-keys'}
@@ -716,6 +782,8 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
                 {platform === 'mistral' && 'Lấy tại: console.mistral.ai/api-keys'}
                 {platform === '9router' && 'Lấy từ Dashboard -> API Keys 9router tại http://localhost:20128/dashboard'}
                 {platform === 'openrouter' && 'Lấy tại: openrouter.ai/settings/keys'}
+                {platform === 'ollama' && 'Không cần API key (để trống cũng được). Ollama chạy tại localhost:11434 — cài tại ollama.com'}
+                {platform === 'lmstudio' && 'Không cần API key (để trống cũng được). LM Studio server chạy tại localhost:1234'}
               </p>
               {platform === '9router' && (
                 <div className="mt-2 flex items-center gap-2">
@@ -1009,7 +1077,7 @@ export default function AIAssistantDetailPage({ assistantId, onBack }: Props) {
               <div>
                 <label className="block text-xs text-gray-400 mb-1">Base URL (tuỳ chọn)</label>
                 <input type="text" value={baseUrl} onChange={e => setBaseUrl(e.target.value)}
-                  placeholder={platform === '9router' ? 'http://localhost:20128' : platform === 'openrouter' ? 'https://openrouter.ai/api' : 'https://api.custom-proxy.com'}
+                   placeholder={platform === 'xkiro' ? 'https://api.xkiro.com/v1' : platform === '9router' ? 'http://localhost:20128' : platform === 'openrouter' ? 'https://openrouter.ai/api' : platform === 'ollama' ? 'http://localhost:11434' : platform === 'lmstudio' ? 'http://localhost:1234' : 'https://api.custom-proxy.com'}
                   className="w-full bg-gray-700 border border-gray-600 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-blue-500"/>
                 <p className="text-[10px] text-gray-400 mt-1">
                   Ghi đè endpoint API. Để trống để dùng URL mặc định. Hữu ích khi dùng proxy như 9Router, OpenRouter, hoặc các API gateway khác.

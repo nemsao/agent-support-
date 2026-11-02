@@ -13,6 +13,7 @@ import DatabaseService from '../database/DatabaseService';
 import IntegrationRegistry from '../integrations/IntegrationRegistry';
 import Logger from '../../utils/Logger';
 import type { AIAssistant, AIAssistantFile, ChatMessage, AIPlatform } from '../../models';
+import AIConfigService from './AIConfigService';
 
 // ─── Encryption helpers ───────────────────────────────────────────────────────
 
@@ -41,14 +42,22 @@ function decryptApiKey(raw: string): string {
 
 function getOpenAICompatibleUrl(platform: string): string {
   switch (platform) {
+    case 'xkiro':     return 'https://api.xkiro.com/v1/chat/completions';
     case 'deepseek':   return 'https://api.deepseek.com/v1/chat/completions';
     case 'grok':       return 'https://api.x.ai/v1/chat/completions';
     case 'mistral':    return 'https://api.mistral.ai/v1/chat/completions';
     case '9router':    return 'http://localhost:20128/v1/chat/completions';
     case 'openrouter': return 'https://openrouter.ai/api/v1/chat/completions';
+    case 'ollama':     return 'http://localhost:11434/v1/chat/completions';
+    case 'lmstudio':   return 'http://localhost:1234/v1/chat/completions';
     case 'openai':
     default:           return 'https://api.openai.com/v1/chat/completions';
   }
+}
+
+/** Local OpenAI-compatible servers (no API key required, slower inference) */
+function isLocalPlatform(platform: string): boolean {
+  return platform === 'ollama' || platform === 'lmstudio';
 }
 
 /** Resolve API URL - uses baseUrl override if set, otherwise falls back to default */
@@ -81,6 +90,8 @@ function resolveApiUrl(platform: string, model: string, apiKey: string, baseUrl:
 /** Normalize legacy/incorrect model names to current API model IDs */
 function normalizeModelName(model: string): string {
   const aliases: Record<string, string> = {
+    // Temporary Xkiro placeholder used by an earlier configuration.
+    'sasha-movchedev': 'qwen/qwen3.8-omni-flash:free',
     // DeepSeek - fake versioned names that were never real API model IDs
     'deepseek-chat-v3.2':    'deepseek-v4-flash',
     'deepseek-chat-v3.1':    'deepseek-v4-flash',
@@ -334,13 +345,26 @@ VÍ DỤ ĐẦU RA ĐÚNG:
   }
 
   /**
-   * Call LLM API with messages
+   * Call LLM API with messages (wrapped in the concurrency limiter —
+   * Boss-shared local LLMs like Ollama get max 2 concurrent requests).
    */
   private async callLLM(
     assistant: AIAssistant,
     messages: ChatMessage[],
     maxTokensOverride?: number,
   ): Promise<{ result: string; totalTokens: number; promptTokens: number; completionTokens: number }> {
+    const { withAiLimit } = require('./AiConcurrencyLimiter');
+    return withAiLimit(assistant.platform, () => this.callLLMInner(assistant, messages, maxTokensOverride));
+  }
+
+  private async callLLMInner(
+    assistant: AIAssistant,
+    messages: ChatMessage[],
+    maxTokensOverride?: number,
+  ): Promise<{ result: string; totalTokens: number; promptTokens: number; completionTokens: number }> {
+    // The global AI configuration is the fallback for every assistant. An
+    // assistant may still explicitly override endpoint, key, or model.
+    assistant = AIConfigService.getInstance().resolveAssistant(assistant);
     const maxTokens = maxTokensOverride || assistant.maxTokens || 1000;
     const temperature = assistant.temperature ?? 0.7;
     const model = normalizeModelName(assistant.model);
@@ -414,7 +438,7 @@ VÍ DỤ ĐẦU RA ĐÚNG:
               Authorization: `Bearer ${assistant.apiKey}`,
               'Content-Type': 'application/json',
             },
-            timeout: 60000,
+            timeout: isLocalPlatform(assistant.platform) ? 300000 : 60000,
           }
         );
         // Parse response: support nhiều format khác ngoài OpenAI chuẩn
@@ -455,6 +479,14 @@ VÍ DỤ ĐẦU RA ĐÚNG:
   }
 
   // ─── Public AI methods ──────────────────────────────────────────────────
+
+  /** Build the assistant prompt for auxiliary tool-calling agents. */
+  public async getSystemPrompt(assistantId: string, structured: boolean = false): Promise<string> {
+    const assistant = this.getAssistant(assistantId);
+    if (!assistant) throw new Error('Trợ lý AI không tồn tại');
+    if (!assistant.enabled) throw new Error('Trợ lý AI đã bị tắt');
+    return this.buildSystemPrompt(assistant, structured);
+  }
 
   /**
    * Generate chat suggestions based on recent chat history
@@ -701,7 +733,7 @@ YÊU CẦU BẮT BUỘC:
       name: row.name,
       platform: row.platform as AIPlatform,
       apiKey: decryptApiKey(row.api_key_encrypted),
-      model: row.model,
+      model: row.model === 'sasha-movchedev' ? 'qwen/qwen3.8-omni-flash:free' : row.model,
       systemPrompt: row.system_prompt || '',
       baseUrl: row.base_url || null,
       posIntegrationId: row.pos_integration_id || null,

@@ -360,6 +360,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // ─── AI Assistants ────────────────────────────────────────────────
   ai: {
+    getGlobalConfig:  () => ipcRenderer.invoke('ai:getGlobalConfig'),
+    saveGlobalConfig: (config: any) => ipcRenderer.invoke('ai:saveGlobalConfig', { config }),
+    testGlobalConfig: (config?: any) => ipcRenderer.invoke('ai:testGlobalConfig', { config }),
     listAssistants:  () => ipcRenderer.invoke('ai:listAssistants'),
     getAssistant:    (id: string) => ipcRenderer.invoke('ai:getAssistant', { id }),
     getDefault:      () => ipcRenderer.invoke('ai:getDefault'),
@@ -370,18 +373,24 @@ contextBridge.exposeInMainWorld('electronAPI', {
     uploadFile:      (assistantId: string, filePath: string) => ipcRenderer.invoke('ai:uploadFile', { assistantId, filePath }),
     removeFile:      (fileId: number) => ipcRenderer.invoke('ai:removeFile', { fileId }),
     suggest:         (assistantId: string, chatHistory: any[]) => ipcRenderer.invoke('ai:suggest', { assistantId, chatHistory }),
-    chat:            (assistantId: string, messages: any[], structured?: boolean, maxTokens?: number) => ipcRenderer.invoke('ai:chat', { assistantId, messages, structured, maxTokens }),
+    chat:            (assistantId: string, messages: any[], structured?: boolean, maxTokens?: number, workflowTools?: boolean, triggerData?: any) => ipcRenderer.invoke('ai:chat', { assistantId, messages, structured, maxTokens, workflowTools, triggerData }),
+    workflowAgent:   (params: any) => ipcRenderer.invoke('ai:workflowAgent', params),
     getAccountAssistant:  (zaloId: string, role: string) => ipcRenderer.invoke('ai:getAccountAssistant', { zaloId, role }),
     setAccountAssistant:  (zaloId: string, role: string, assistantId: string | null) => ipcRenderer.invoke('ai:setAccountAssistant', { zaloId, role, assistantId }),
     getAccountAssistants: (zaloId: string) => ipcRenderer.invoke('ai:getAccountAssistants', { zaloId }),
     getUsageLogs:  (opts?: any) => ipcRenderer.invoke('ai:getUsageLogs', opts || {}),
     getUsageStats: (opts?: any) => ipcRenderer.invoke('ai:getUsageStats', opts || {}),
     // AI Conversations
-    getOrCreateConversation: (params: any) => ipcRenderer.invoke('ai:getOrCreateConversation', params),
-    getConversationMessages: (params: any) => ipcRenderer.invoke('ai:getConversationMessages', params),
+     getOrCreateConversation: (params: any) => ipcRenderer.invoke('ai:getOrCreateConversation', params),
+     createConversation:       (params: any) => ipcRenderer.invoke('ai:createConversation', params),
+     getConversationMessages: (params: any) => ipcRenderer.invoke('ai:getConversationMessages', params),
     addConversationMessage:  (params: any) => ipcRenderer.invoke('ai:addConversationMessage', params),
     getConversations:        (params: any) => ipcRenderer.invoke('ai:getConversations', params),
-    deleteConversation:      (params: any) => ipcRenderer.invoke('ai:deleteConversation', params),
+     deleteConversation:      (params: any) => ipcRenderer.invoke('ai:deleteConversation', params),
+     getQuoteRecipients:       (params: any) => ipcRenderer.invoke('ai:getQuoteRecipients', params),
+     saveQuoteRecipients:      (params: any) => ipcRenderer.invoke('ai:saveQuoteRecipients', params),
+     getPendingQuoteReplies:  (params: any) => ipcRenderer.invoke('ai:getPendingQuoteReplies', params),
+     completeQuoteReplies:    (params: any) => ipcRenderer.invoke('ai:completeQuoteReplies', params),
   },
 
   // ─── Tunnel ───────────────────────────────────────────────────────
@@ -830,6 +839,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
       'library:itemAdded',
       'library:itemUpdated',
       'library:itemDeleted',
+      // ─── AI agent step stream (workflow agent chạy trên Boss) ─────
+      'ai:agentStep',
+      'ai:quoteReply',
+      'ai:quoteProcessing',
+      'ai:quoteUpdated',
     ];
     if (validChannels.includes(channel)) {
       const subscription = (_event: any, ...args: any[]) => callback(...args);

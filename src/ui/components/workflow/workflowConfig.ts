@@ -1,5 +1,8 @@
 // Node type configurations: default configs, labels, descriptions
-import { CHANNEL } from '@/lib/channelHelper';
+// NOTE: relative import (not '@/') — this module is also required by the
+// main-process validator (src/services/ai/workflowAIValidator.ts) where the
+// Vite alias is not available.
+import { CHANNEL } from '../../lib/channelHelper';
 
 type ChannelTag = 'zalo' | 'facebook' | 'telegram_user' | 'telegram_bot' | 'both';
 type NodeGroupItem = { type: string; label: string; desc: string; channel?: ChannelTag };
@@ -271,8 +274,8 @@ export const DEFAULT_CONFIGS: Record<string, Record<string, any>> = {
   'sheets.readValues':  { spreadsheetId: '', range: 'Sheet1!A1:Z100', serviceAccountPath: '' },
   'sheets.updateCell':  { spreadsheetId: '', range: 'Sheet1!A1', value: '', serviceAccountPath: '' },
   // AI
-  'ai.generateText': { aiConfigMode: 'assistant', assistantId: '', platform: 'openai', apiKey: '', model: 'gpt-5.4-mini', systemPrompt: 'Bạn là trợ lý tư vấn bán hàng chuyên nghiệp.', prompt: '{{ $trigger.content }}', maxTokens: 300, temperature: 0.7 },
-  'ai.classify':     { aiConfigMode: 'assistant', assistantId: '', platform: 'openai', apiKey: '', model: 'gpt-5.4-mini', categories: 'hỏi giá, đặt hàng, khiếu nại, khác', input: '{{ $trigger.content }}' },
+  'ai.generateText': { aiConfigMode: 'assistant', assistantId: '', platform: 'xkiro', apiKey: '', model: 'qwen/qwen3.8-omni-flash:free', systemPrompt: 'Bạn là trợ lý tư vấn bán hàng chuyên nghiệp.', prompt: '{{ $trigger.content }}', maxTokens: 300, temperature: 0.7 },
+  'ai.classify':     { aiConfigMode: 'assistant', assistantId: '', platform: 'xkiro', apiKey: '', model: 'qwen/qwen3.8-omni-flash:free', categories: 'hỏi giá, đặt hàng, khiếu nại, khác', input: '{{ $trigger.content }}' },
   // Notify
   'notify.telegram': { botToken: '', chatId: '', message: '' },
   'notify.discord':  { webhookUrl: '', message: '', username: 'DepLao Bot' },

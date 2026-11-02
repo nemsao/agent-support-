@@ -93,6 +93,8 @@ class HttpClientService {
         'workflow:executed',
         'integration:payment',
         'integration:webhook',
+        // ─── AI agent step stream (workflow agent chạy trên Boss) ──────
+        'ai:agentStep',
     ];
 
     public static getInstance(): HttpClientService {

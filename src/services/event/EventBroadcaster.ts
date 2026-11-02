@@ -468,6 +468,21 @@ class EventBroadcaster {
                 await DatabaseService.getInstance().saveMessage(zaloId, message);
             }
 
+            if (message.threadId) {
+                try {
+                    const ChatZaloTrackingService = require('../ai/ChatZaloTrackingService').default;
+                    let quoteReply: any;
+                    const evaluateReply = (db: DatabaseService) => {
+                        quoteReply = ChatZaloTrackingService.handleIncomingMessage(db, zaloId, message);
+                    };
+                    if (options?.fromRelay) evaluateReply(DatabaseService.getInstance());
+                    else this.runOnBossDb(evaluateReply);
+                    if (quoteReply) this.emit('ai:quoteReply', quoteReply);
+                } catch (trackingErr: any) {
+                    Logger.warn(`[EventBroadcaster] quote tracking hook failed: ${trackingErr.message}`);
+                }
+            }
+
             // ── Check if this message was sent by an employee (pending from relay) ──
             // This runs right after saveMessage so the row exists in DB
             if (message.data?.msgId) {

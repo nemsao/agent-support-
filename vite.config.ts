@@ -10,7 +10,11 @@ const isProd = process.env.NODE_ENV === 'production' || process.env.BUILD_TARGET
  * Dùng require() để tránh async defineConfig (TypeScript không nhận async factory).
  */
 function loadObfuscatorPlugin(): any[] {
-  if (!isProd) return [];
+  // vite-plugin-javascript-obfuscator emits an absolute index.html asset on
+  // Windows when the workspace is opened through a junction (C: -> D:).
+  // Keep production builds reliable; obfuscation is optional and can be
+  // re-enabled with ENABLE_OBFUSCATOR=1 when building from a real path.
+  if (!isProd || process.env.ENABLE_OBFUSCATOR !== '1') return [];
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const mod = require('vite-plugin-javascript-obfuscator');
@@ -95,9 +99,6 @@ const config: UserConfig = {
       },
     } : undefined,
     rollupOptions: {
-      input: {
-        main: resolve(__dirname, 'index.html'),
-      },
       output: {
         // Tách vendor chunk để obfuscator không xử lý node_modules
         manualChunks(id: string) {
@@ -111,6 +112,16 @@ const config: UserConfig = {
   server: {
     port: 27799,
     strictPort: true,
+    // Do not watch generated Electron/build artifacts. In particular,
+    // Windows may lock the E2EE executable inside win-unpacked while the
+    // production app is running, which otherwise crashes Vite with EBUSY.
+    watch: {
+      ignored: [
+        '**/dist/**',
+        '**/dist-electron/**',
+        '**/dist-electron-build/**',
+      ],
+    },
   },
   resolve: {
     alias: {

@@ -18,12 +18,14 @@
   "homepage": "https://deplaoapp.com",
   "license": "MIT",
   "dependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.48",
+    "@ngrok/ngrok": "^1.7.0",
+    "ai": "^7.0.99",
     "axios": "^1.7.8",
     "axios-cookiejar-support": "^5.0.3",
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "^12.9.0",
     "bytenode": "^1.5.7",
-    "@ngrok/ngrok": "^1.7.0",
     "cloudflared": "^0.7.1",
     "dompurify": "^3.4.1",
     "electron-store": "^8.2.0",
@@ -55,7 +57,8 @@
     "tough-cookie": "^5.0.0",
     "uuid": "^13.0.0",
     "xlsx": "^0.18.5",
-    "zca-js": "^2.1.2"
+    "zca-js": "^2.1.2",
+    "zod": "^4.6.5"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
@@ -205,5 +208,14 @@
     "deb": {
       "maintainer": "babyvibe <babyvibe@users.noreply.github.com>"
     }
+  },
+  "allowScripts": {
+    "better-sqlite3@12.9.0": true,
+    "electron@41.5.1": true,
+    "esbuild@0.25.12": true,
+    "ffmpeg-static@5.3.0": true,
+    "bufferutil@4.1.0": true,
+    "utf-8-validate@5.0.10": true,
+    "cloudflared@0.7.1": true
   }
 }

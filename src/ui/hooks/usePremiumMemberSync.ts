@@ -4,20 +4,6 @@ import { buildZaloAuth } from '@/lib/ipc';
 import { useAccountStore } from '@/store/accountStore';
 import { syncZaloGroups, SyncGroupsProgress } from '@/lib/zaloGroupUtils';
 
-/**
- * Check if account has premium from localStorage (no backend call).
- */
-export function isPremiumFromStorage(accountId: string): boolean {
-  try {
-    const raw = localStorage.getItem(`premium_${accountId}`);
-    if (raw) {
-      const data = JSON.parse(raw);
-      return new Date(data.expiresAt) > new Date();
-    }
-  } catch {}
-  return false;
-}
-
 interface UsePremiumMemberSyncOptions {
   accountId: string;
   groupId: string;
@@ -25,9 +11,9 @@ interface UsePremiumMemberSyncOptions {
 }
 
 interface UsePremiumMemberSyncResult {
-  /** Check if current account has premium */
+  /** Always false — premium removed, all accounts use local sync */
   isPremium: boolean;
-  /** Sync members: uses scan API if premium, normal sync if not */
+  /** Sync members: always local syncZaloGroups (cloud scan removed) */
   syncMembers: (opts?: {
     onProgress?: (p: SyncGroupsProgress) => void;
     stopRef?: React.MutableRefObject<boolean>;
@@ -35,16 +21,16 @@ interface UsePremiumMemberSyncResult {
 }
 
 /**
- * Hook for syncing group members with premium fallback.
- * - Premium: uses scanGroupViaBackend for better sync
- * - Non-premium: uses normal syncZaloGroups
+ * Hook for syncing group members.
+ * Local-only build: cloud scan (deplaoapp.com) removed — every account
+ * uses the normal local syncZaloGroups path.
  */
 export function usePremiumMemberSync({
   accountId,
   groupId,
   onMembersSynced,
 }: UsePremiumMemberSyncOptions): UsePremiumMemberSyncResult {
-  const isPremium = isPremiumFromStorage(accountId);
+  const isPremium = false;
 
   const syncMembers = useCallback(async (opts?: {
     onProgress?: (p: SyncGroupsProgress) => void;
@@ -55,45 +41,19 @@ export function usePremiumMemberSync({
     const acc = useAccountStore.getState().getActiveAccount();
     if (!acc) return;
 
-    if (isPremium) {
-      // Premium: use scan API for better sync
-      const { scanGroupViaBackend } = await import('@/lib/backendService');
-      const result = await scanGroupViaBackend({
-        pageId: accountId,
-        cookie: acc.cookies,
-        imei: acc.imei,
-        groupId,
-      });
-
-      if (result?.success && result.members?.length > 0) {
-        await DataAccessor.saveGroupMembers({
-          zaloId: accountId,
-          groupId,
-          members: result.members.map((m: any) => ({
-            memberId: m.userId || m.id,
-            displayName: m.displayName || m.zaloName || m.userId || m.id,
-            avatar: m.avatar || '',
-            role: 0,
-          })),
-        });
+    const auth = buildZaloAuth(acc, accountId);
+    await syncZaloGroups({
+      activeAccountId: accountId,
+      auth,
+      groupId,
+      onProgress: opts?.onProgress,
+      onPhase1Done: async () => {},
+      onGroupEnriched: async () => {
         onMembersSynced?.();
-      }
-    } else {
-      // Non-premium: use normal syncZaloGroups
-      const auth = buildZaloAuth(acc, accountId);
-      await syncZaloGroups({
-        activeAccountId: accountId,
-        auth,
-        groupId,
-        onProgress: opts?.onProgress,
-        onPhase1Done: async () => {},
-        onGroupEnriched: async () => {
-          onMembersSynced?.();
-        },
-        stopRef: opts?.stopRef,
-      });
-    }
-  }, [accountId, groupId, isPremium, onMembersSynced]);
+      },
+      stopRef: opts?.stopRef,
+    });
+  }, [accountId, groupId, onMembersSynced]);
 
   return { isPremium, syncMembers };
 }

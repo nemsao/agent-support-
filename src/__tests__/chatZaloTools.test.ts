@@ -1,5 +1,5 @@
 import { createChatZaloTools } from '../services/ai/ChatZaloTools';
-import { sendSelectedZaloMessages, summarizeZaloSendResults } from '../utils/zaloMessageTools';
+import { sendSelectedZaloMessages, summarizeZaloSendResults } from '../utils/zalo/zaloMessageTools';
 
 describe('Chat Zalo popup tools', () => {
   const createTools = () => createChatZaloTools(definition => definition);

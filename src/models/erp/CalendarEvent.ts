@@ -14,7 +14,12 @@ export interface ErpCalendarEvent {
   color?: string;
   organizer_id?: string;
   linked_task_id?: string;
+  /** Conversation attached to a calendar event (contact_id / thread id). */
   linked_contact_id?: string;
+  /** Chat account of the conversation attached to a calendar event (zalo_id): the reminder opens the right conversation. */
+  linked_account_id?: string;
+  /** Message that created the calendar event ("Thêm vào lịch" (Add to calendar) from a message): the reminder jumps to this message. */
+  linked_msg_id?: string;
   recurring_rule?: string;
   created_at: number;
   updated_at: number;
@@ -50,6 +55,8 @@ export interface CreateCalendarEventInput {
   attendees?: string[];
   linked_task_id?: string;
   linked_contact_id?: string;
+  linked_account_id?: string;
+  linked_msg_id?: string;
 }
 
 export interface ConflictResult {

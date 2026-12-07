@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import ipc from '@/lib/ipc';
-import { useAppStore } from '@/store/appStore';
+import { useAppStore } from '@/store/app/appStore';
 import { BotIcon, CheckIcon, EyeIcon, EyeOffIcon, RefreshIcon } from '../common/icons';
 
 export default function GlobalAISettings() {

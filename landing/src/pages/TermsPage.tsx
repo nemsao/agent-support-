@@ -104,6 +104,9 @@ export default function TermsPage() {
                 <span><strong className="text-white">Phiên đăng nhập Zalo được mã hóa:</strong> Cookie phiên được lưu bảo mật trong vùng dữ liệu riêng của ứng dụng</span>
               </li>
               <li className="flex items-start gap-2"><span className="text-blue-400 mt-0.5">•</span>
+                <span><strong className="text-white">Tin nhắn tự xoá trên Zalo:</strong> Khi hội thoại bật &quot;Tự xoá tin nhắn&quot;, Zalo xoá tin trên các thiết bị Zalo nhưng Deplao vẫn giữ bản đã lưu trên máy bạn (và trong bản sao lưu nếu có)</span>
+              </li>
+              <li className="flex items-start gap-2"><span className="text-blue-400 mt-0.5">•</span>
                 <span><strong className="text-white">Sao lưu định kỳ:</strong> Khuyến nghị backup thư mục dữ liệu hàng tuần để phòng mất dữ liệu khi hỏng ổ cứng</span>
               </li>
             </ul>
@@ -162,18 +165,6 @@ export default function TermsPage() {
                 <span>Khi chính sách thương mại thay đổi trong tương lai, Deplao có thể cập nhật lại giao diện và điều khoản liên quan trước khi áp dụng công khai.</span>
               </li>
             </ul>
-          </section>
-
-          {/* Section 7 */}
-          <section className="glass rounded-2xl border border-white/5 p-6 md:p-8">
-            <h2 className="text-xl font-bold text-white mb-4 flex items-center gap-2">
-              <span className="text-blue-400">7.</span> Sở hữu trí tuệ
-            </h2>
-            <p className="text-slate-400 text-sm leading-relaxed">
-              Deplao và tất cả tài liệu liên quan là tài sản trí tuệ của <strong className="text-white">DepLao Team</strong>.
-              Nghiêm cấm sao chép, phân phối lại, reverse-engineer hoặc bán lại phần mềm dưới bất kỳ hình thức nào
-              khi chưa có sự đồng ý bằng văn bản.
-            </p>
           </section>
 
           {/* Section 8 */}

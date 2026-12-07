@@ -1,33 +1,102 @@
+/**
+ * Settings screen: a menu column grouped into sections (General · Accounts & groups · Data & network · Support) + the page on the right. Each page uses the
+ * shared settingsUi frame (title + 1 description line, blocks, settings rows). Tab codes stay the same because many places open a tab directly through the
+ * nav:settings { tab, subtab } event.
+ */
 import React, { useState, useEffect } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import ipc from '@/lib/ipc';
-import { useAccountStore } from '@/store/accountStore';
-import { useAppStore } from '@/store/appStore';
-import { useEmployeeStore } from '@/store/employeeStore';
-import { playNotificationSound, requestNotificationPermission, showDesktopNotification } from '@/utils/NotificationService';
+import { cn } from '@/lib/cn';
+import { useAccountStore } from '@/store/accounts/accountStore';
+import { FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_STEP, useAppStore } from '@/store/app/appStore';
+import { useEmployeeStore } from '@/store/employee/employeeStore';
+import { playNotificationSound, requestNotificationPermission, showDesktopNotification } from '@/lib/notifications/NotificationService';
 import { showConfirm } from '../common/ConfirmDialog';
-import { extractApiError } from '@/utils/apiError';
-import { AlertIcon, ArrowRightIcon, BellIcon, BookIcon, BotIcon, ClipboardIcon, FolderIcon, HardDriveIcon, LightningIcon, LinkIcon, LockIcon, MessageIcon, MonitorIcon, PackageIcon, PaletteIcon, RefreshIcon, ShieldIcon, UserIcon, UsersIcon, ClipboardListIcon, GlobeIcon, MinimizeIcon, SmartphoneIcon, StarIcon, SunIcon } from '../common/icons';
-import IntroductionSettings from './IntroductionSettings';
-import ChangelogSettings from './ChangelogSettings';
-import ConversationSettings from './ConversationSettings';
-import EmployeeSettings from './EmployeeSettings';
-import WorkspaceSettings from './WorkspaceSettings';
-import ProxySettings from './ProxySettings';
-import LockScreenSettings from './LockScreenSettings';
-import AccountSettings from './AccountSettings';
-import TunnelSettings from './TunnelSettings';
-import LogViewer from './LogViewer';
-import { loadSeenTabs, markTabSeen, SETTINGS_WATCHLIST, hasUnseenChangelog, markChangelogSeen } from '@/utils/settingsSeenTabs';
-import { isZalo, isFacebook, isTelegram } from '@/lib/channelHelper';
+import { extractApiError } from '@/lib/app/apiError';
+import {
+  BellIcon, BookIcon, BotIcon, BriefcaseIcon, CheckIcon, ClipboardIcon, CloudIcon, FolderIcon, GlobeIcon, HardDriveIcon, MessageIcon,
+  ClipboardListIcon, MoonIcon, PaletteIcon, ShieldIcon, SunIcon, TerminalIcon, UserIcon, UsersIcon,
+} from '../common/icons';
+import IntroductionSettings from './introduction/IntroductionSettings';
+import ChangelogSettings from './changelog/ChangelogSettings';
+import ConversationSettings from './conversation/ConversationSettings';
+import EmployeeSettings from './employees/EmployeeSettings';
+import WorkspaceSettings from './workspace/WorkspaceSettings';
+import ProxySettings from './proxy/ProxySettings';
+import AccountSelect from '../common/accounts/AccountSelect';
+import LockScreenSettings from './security/LockScreenSettings';
+import AccountSettings from './accounts/AccountSettings';
+import InAppNotifySettings from './notifications/InAppNotifySettings';
+import AutoLaunchSettings from './notifications/AutoLaunchSettings';
+import LogViewer from './logs/LogViewer';
+import CloudSettings, { type CloudSection } from './cloud/CloudSettings';
+import CloudMediaSummary from './cloud/CloudMediaSummary';
+import { toCloudSection } from './cloud/cloudUi';
+import { useCloudAlert } from './cloud/useCloudAlert';
+import { loadSeenTabs, markTabSeen, SETTINGS_WATCHLIST, hasUnseenChangelog, markChangelogSeen } from '@/lib/app/settingsSeenTabs';
+import { Button, Select, Switch } from '@/components/ui';
+import { DesignSystemPage } from '@/components/ui/DesignSystemPage';
+import { Notice, PathText, SettingsPage, SettingsRow, SettingsSection } from './settingsUi';
+import { tr } from '../../../shared/i18n';
 import GlobalAISettings from './GlobalAISettings';
 import QuotePipelineSettings from './QuotePipelineSettings';
 import FacebookCommentSettings from './FacebookCommentSettings';
+import { useUiLanguages } from '@/hooks/i18n/useUiLanguages';
+import { trx } from '@/lib/i18n/trx';
 
-type SettingsTab = 'notifications' | 'accounts' | 'storage' | 'conversation' | 'employees' | 'workspace' | 'introduction' | 'changelog' | 'appearance' | 'proxy' | 'security' | 'webhooks' | 'logs' | 'ai' | 'quote' | 'fbComment';
+type SettingsTab = 'notifications' | 'accounts' | 'storage' | 'cloud' | 'conversation' | 'employees' | 'workspace' | 'introduction' | 'changelog' | 'appearance' | 'proxy' | 'security' | 'logs' | 'ai' | 'quote' | 'fbComment';
+
+interface NavItem { id: SettingsTab; icon: React.ReactNode; label: string; requiredPerm?: string }
+
+const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
+  {
+    label: tr('Chung'),
+    items: [
+      { id: 'conversation',  icon: <MessageIcon className="w-4 h-4" />, label: tr('Hội thoại') },
+      { id: 'notifications', icon: <BellIcon className="w-4 h-4" />, label: tr('Thông báo') },
+      { id: 'appearance',    icon: <PaletteIcon className="w-4 h-4" />, label: tr('Giao diện') },
+      { id: 'security',      icon: <ShieldIcon className="w-4 h-4" />, label: tr('Bảo mật') },
+    ],
+  },
+  {
+    label: tr('Tài khoản & nhóm'),
+    items: [
+      { id: 'accounts',  icon: <UserIcon className="w-4 h-4" />, label: tr('Tài khoản'), requiredPerm: 'settings_accounts' },
+      { id: 'employees', icon: <UsersIcon className="w-4 h-4" />, label: tr('Nhân viên'), requiredPerm: 'settings_employees' },
+      { id: 'workspace', icon: <BriefcaseIcon className="w-4 h-4" />, label: tr('Workspace') },
+    ],
+  },
+  {
+    label: tr('AI & tự động'),
+    items: [
+      { id: 'ai',        icon: <BotIcon className="w-4 h-4" />, label: tr('AI dùng chung') },
+      { id: 'quote',     icon: <ClipboardListIcon className="w-4 h-4" />, label: tr('Báo giá tự động') },
+      { id: 'fbComment', icon: <MessageIcon className="w-4 h-4" />, label: tr('Trả lời comment FB') },
+    ],
+  },
+  {
+    label: tr('Dữ liệu & mạng'),
+    items: [
+      { id: 'storage', icon: <HardDriveIcon className="w-4 h-4" />, label: tr('Lưu trữ') },
+      { id: 'cloud',   icon: <CloudIcon className="w-4 h-4" />, label: tr('Internet & Cloud') },
+      { id: 'proxy',   icon: <GlobeIcon className="w-4 h-4" />, label: tr('Proxy') },
+    ],
+  },
+  {
+    label: tr('Hỗ trợ'),
+    items: [
+      { id: 'introduction', icon: <BookIcon className="w-4 h-4" />, label: tr('Giới thiệu') },
+      { id: 'changelog',    icon: <ClipboardIcon className="w-4 h-4" />, label: tr('Log phiên bản') },
+      { id: 'logs',         icon: <TerminalIcon className="w-4 h-4" />, label: tr('Nhật ký') },
+    ],
+  },
+];
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('conversation');
   const [introSubtab, setIntroSubtab] = useState<string | null>(null);
+  // Internet & Cloud: the section opened by nav:settings { tab: 'cloud', subtab: 'address' | 'sync' } ('media' / 'db' old ids → 'sync')
+  const [cloudSubtab, setCloudSubtab] = useState<CloudSection | null>(null);
   const [seenTabs, setSeenTabs] = useState<Set<string>>(() => loadSeenTabs());
   const [unreadChangelog, setUnreadChangelog] = useState(() => hasUnseenChangelog());
   const [storagePath, setStoragePath] = useState<string>('');
@@ -39,12 +108,10 @@ export default function Settings() {
   const [changingStorage, setChangingStorage] = useState(false);
   // Pending folder with existing data - shown in choice modal
   const [pendingFolder, setPendingFolder] = useState<string | null>(null);
-  // Live progress khi đang copy media
+  // Live progress while copying media
   const [copyProgress, setCopyProgress] = useState<number>(0);
   const [copyTotal, setCopyTotal] = useState<number>(0);
-  const { accounts } = useAccountStore();
-  const { showNotification, notifSettings, setNotifSettings, getNotifSettingsForAccount, setNotifSettingsForAccount, theme, setTheme } = useAppStore();
-  const [selectedNotifAccount, setSelectedNotifAccount] = useState<string>('__global__');
+  const showNotification = useAppStore(s => s.showNotification);
 
   useEffect(() => {
     ipc.db?.getStoragePath().then((res: any) => {
@@ -61,24 +128,34 @@ export default function Settings() {
     });
   }, []);
 
-  // Lắng nghe sự kiện điều hướng từ các màn hình khác (ví dụ: link điều khoản trong modal đăng nhập)
+  // Listen for navigation events from other screens (e.g. the terms link in the login modal)
   useEffect(() => {
     const handler = (e: Event) => {
       const { tab, subtab } = (e as CustomEvent).detail || {};
+      // Webhooks moved to Tools → Apps, API & Webhook (old links still open the right place).
+      if (tab === 'webhooks') {
+        const app = useAppStore.getState();
+        app.setPluginHubSection('webhooks');
+        app.openPluginHub();
+        return;
+      }
       if (tab) setActiveTab(tab as SettingsTab);
-      if (subtab) setIntroSubtab(subtab);
+      if (subtab) {
+        if (tab === 'cloud') setCloudSubtab(toCloudSection(subtab));
+        else setIntroSubtab(subtab);
+      }
     };
     window.addEventListener('nav:settings', handler);
     return () => window.removeEventListener('nav:settings', handler);
   }, []);
 
-  // Đánh dấu tab đã xem khi người dùng mở lần đầu
+  // Mark the tab as seen when the user opens it for the first time
   useEffect(() => {
     if ((SETTINGS_WATCHLIST as readonly string[]).includes(activeTab)) {
       markTabSeen(activeTab);
       setSeenTabs(loadSeenTabs());
     }
-    // Changelog: đánh dấu đã đọc log phiên bản hiện tại
+    // Changelog: mark the current version log as read
     if (activeTab === 'changelog') {
       markChangelogSeen();
       setUnreadChangelog(false);
@@ -93,35 +170,35 @@ export default function Settings() {
       const newFolder = folderRes.folder;
       if (!newFolder) return;
 
-      // Thư mục đích đã có dữ liệu cũ → hỏi người dùng muốn làm gì
+      // The target folder already has old data → ask the user what to do
       if (folderRes.hasExistingData) {
         setPendingFolder(newFolder);
-        return; // modal sẽ gọi applyStorageChange
+        return; // the modal will call applyStorageChange
       }
 
-      // Thư mục trống → xác nhận sao chép bình thường
+      // Empty folder → confirm the normal copy
       const ok = await showConfirm({
-        title: 'Thay đổi thư mục lưu trữ?',
-        message: `Thư mục mới:\n${newFolder}\n\nDữ liệu hiện tại sẽ được sao chép sang thư mục mới tự động.`,
-        confirmText: 'Tiếp tục',
+        title: tr('Đổi thư mục lưu trữ?'),
+        message: tr('Thư mục mới:\n{{newFolder}}\n\nDữ liệu hiện tại sẽ được sao chép sang đây.', { newFolder }),
+        confirmText: tr('Tiếp tục'),
         variant: 'warning',
       });
       if (!ok) return;
       await applyStorageChange(newFolder, false);
     } catch (err: any) {
-      showNotification(extractApiError(err, 'Lỗi đổi thư mục'), 'error');
+      showNotification(extractApiError(err, tr('Lỗi đổi thư mục')), 'error');
     } finally {
       setChangingStorage(false);
     }
   };
 
-  /** Áp dụng đổi thư mục - useExisting=true: chỉ đổi con trỏ, không copy */
+  /** Apply the folder change - useExisting=true: only changes the pointer, no copy */
   const applyStorageChange = async (newFolder: string, useExisting: boolean) => {
     setChangingStorage(true);
     setCopyProgress(0);
     setCopyTotal(0);
 
-    // Lắng nghe progress event từ main process
+    // Listen for progress events from the main process
     const unsub = ipc.on?.('db:copyProgress', (data: { copied: number; total?: number; done?: boolean }) => {
       setCopyProgress(data.copied);
       if (data.total) setCopyTotal(data.total);
@@ -132,14 +209,14 @@ export default function Settings() {
       if (res?.success) {
         setStoragePath(newFolder);
         setActualDbPath(res.newPath || '');
-        const msg = res.message || 'Đã đổi thư mục lưu trữ thành công!';
+        const msg = res.message || tr('Đã đổi thư mục lưu trữ thành công!');
         const extra = res.mediaError ? ` (Media: ${res.mediaError})` : '';
         showNotification(msg + extra, res.mediaError ? 'warning' : 'success');
       } else {
-        showNotification(extractApiError(res, 'Không thể đổi thư mục'), 'error');
+        showNotification(extractApiError(res, tr('Không thể đổi thư mục')), 'error');
       }
     } catch (err: any) {
-      showNotification(extractApiError(err, 'Lỗi đổi thư mục'), 'error');
+      showNotification(extractApiError(err, tr('Lỗi đổi thư mục')), 'error');
     } finally {
       unsub?.();
       setChangingStorage(false);
@@ -151,520 +228,209 @@ export default function Settings() {
 
   const handleResetStoragePath = async () => {
     const ok = await showConfirm({
-      title: 'Đặt lại thư mục mặc định?',
-      message: 'Dữ liệu sẽ được sao chép về thư mục mặc định và áp dụng ngay.',
-      confirmText: 'Đặt lại',
+      title: tr('Đặt lại thư mục mặc định?'),
+      message: tr('Dữ liệu sẽ được sao chép về thư mục mặc định và áp dụng ngay.'),
+      confirmText: tr('Đặt lại'),
       variant: 'warning',
     });
     if (!ok) return;
     await applyStorageChange(defaultStoragePath, false);
   };
 
-  const NAV_ITEMS: { id: SettingsTab; icon: React.ReactNode; label: string; requiredPerm?: string }[] = [
-    { id: 'conversation',  icon: <MessageIcon className="w-4 h-4" />, label: 'Hội thoại' },
-    { id: 'ai',            icon: <BotIcon className="w-4 h-4" />, label: 'AI dùng chung' },
-    { id: 'quote',         icon: <ClipboardListIcon className="w-4 h-4" />, label: 'Báo giá tự động' },
-    { id: 'fbComment',     icon: <MessageIcon className="w-4 h-4" />, label: 'Trả lời comment FB' },
-    { id: 'appearance',    icon: <PaletteIcon className="w-4 h-4" />, label: 'Giao diện' },
-    { id: 'notifications', icon: <BellIcon className="w-4 h-4" />, label: 'Thông báo' },
-    { id: 'accounts',      icon: <UserIcon className="w-4 h-4" />, label: 'Tài khoản', requiredPerm: 'settings_accounts' },
-    { id: 'proxy',         icon: <LockIcon className="w-4 h-4" />, label: 'Proxy' },
-    { id: 'security',      icon: <ShieldIcon className="w-4 h-4" />, label: 'Bảo mật' },
-    { id: 'webhooks',      icon: <LinkIcon className="w-4 h-4" />, label: 'Webhooks' },
-    { id: 'employees',     icon: <UsersIcon className="w-4 h-4" />, label: 'Nhân viên', requiredPerm: 'settings_employees' },
-    { id: 'workspace',     icon: <FolderIcon className="w-4 h-4" />, label: 'Workspace' },
-    { id: 'storage',       icon: <FolderIcon className="w-4 h-4" />, label: 'Lưu trữ' },
-    { id: 'introduction',  icon: <BookIcon className="w-4 h-4" />, label: 'Giới thiệu' },
-    { id: 'changelog',     icon: <ClipboardIcon className="w-4 h-4" />, label: 'Log phiên bản' },
-    { id: 'logs',          icon: <ClipboardListIcon className="w-4 h-4" />, label: 'Nhật ký' },
-  ];
-
   // Filter nav items by permission - employee/simulation mode may hide certain tabs
-  const { mode: empMode, permissions: empPermissions } = useEmployeeStore();
+  const { mode: empMode, permissions: empPermissions } = useEmployeeStore(useShallow(s => ({ mode: s.mode, permissions: s.permissions })));
   const hasSettingsPerm = (perm?: string) => {
     if (!perm) return true; // no permission required
     return useEmployeeStore.getState().hasPermission(perm);
   };
-  const visibleNavItems = NAV_ITEMS.filter(item => hasSettingsPerm(item.requiredPerm));
+  // Internet & Cloud (Cloudflare) is for the server only: employee machines do not see it.
+  const hideCloud = isEmployee || empMode === 'employee';
+  const isVisible = (item: NavItem) => hasSettingsPerm(item.requiredPerm) && (item.id !== 'cloud' || !hideCloud);
+  const visibleGroups = NAV_GROUPS
+    .map(group => ({ ...group, items: group.items.filter(isVisible) }))
+    .filter(group => group.items.length > 0);
+  const visibleNavItems = visibleGroups.flatMap(group => group.items);
+  // Red dot when the Cloudflare section needs attention (token / address / media / DB sync error, or just restored).
+  const cloudAlert = useCloudAlert(!hideCloud);
 
-  // Guard: nếu activeTab không còn trong visibleNavItems (do đổi workspace/quyền) → reset về tab đầu tiên
+  // Guard: if activeTab is no longer in visibleNavItems (after a workspace/permission change) → reset to the first tab
   useEffect(() => {
-    const isVisible = visibleNavItems.some(item => item.id === activeTab);
-    if (!isVisible && visibleNavItems.length > 0) {
+    const visible = visibleNavItems.some(item => item.id === activeTab);
+    if (!visible && visibleNavItems.length > 0) {
       setActiveTab(visibleNavItems[0].id);
     }
-  }, [empMode, empPermissions]);
+  }, [empMode, empPermissions, hideCloud]);
+
+  const dotFor = (id: SettingsTab): string | null => {
+    if ((SETTINGS_WATCHLIST as readonly string[]).includes(id) && !seenTabs.has(id)) return tr('Mới');
+    if (id === 'changelog' && unreadChangelog) return tr('Có bản cập nhật mới');
+    if (id === 'cloud' && cloudAlert.reasons.length > 0) return cloudAlert.reasons.join(' · ');
+    return null;
+  };
 
   return (
     <>
     <div className="flex h-full overflow-hidden">
-      {/* ─── Left sidebar ─── */}
-      <div className="w-44 flex-shrink-0 border-r border-gray-700 bg-gray-850 flex flex-col py-3 gap-0.5 overflow-y-auto">
-        <p className="px-4 pb-2 text-xs font-semibold text-gray-400 uppercase tracking-wider">Cài đặt</p>
-        {visibleNavItems.map((item, idx) => (
-          <React.Fragment key={item.id}>
-            <button onClick={() => setActiveTab(item.id)}
-              className={`flex items-center gap-2.5 w-full px-4 py-2.5 text-sm rounded-none transition-colors text-left ${
-                activeTab === item.id
-                  ? 'bg-blue-600/20 text-blue-400 border-r-2 border-blue-500'
-                  : 'text-gray-400 hover:bg-gray-700 hover:text-gray-200'
-              }`}>
-              <span className="text-base leading-none">{item.icon}</span>
-              <span className="font-medium">{item.label}</span>
-              {/* Chấm đỏ "mới" - chỉ hiện khi tab chưa được xem lần nào */}
-              {(SETTINGS_WATCHLIST as readonly string[]).includes(item.id) && !seenTabs.has(item.id) && (
-                <span className="ml-auto w-2 h-2 rounded-full bg-red-500 flex-shrink-0" />
-              )}
-              {/* Chấm đỏ cho changelog - hiện khi có bản cập nhật chưa đọc */}
-              {item.id === 'changelog' && unreadChangelog && (
-                <span className="ml-auto w-2 h-2 rounded-full bg-red-500 flex-shrink-0" />
-              )}
-            </button>
-          </React.Fragment>
+      {/* ─── Left menu ─── */}
+      <nav aria-label={tr('Cài đặt')} className="flex w-52 flex-shrink-0 flex-col overflow-y-auto border-r border-border bg-card pb-4 pt-4">
+        <p className="px-5 text-base font-semibold text-foreground">{tr('Cài đặt')}</p>
+        {visibleGroups.map(group => (
+          <div key={group.label} className="pt-4">
+            <p className="px-5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-subtle-foreground">{group.label}</p>
+            {group.items.map(item => {
+              const active = activeTab === item.id;
+              const dot = dotFor(item.id);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => { setActiveTab(item.id); setCloudSubtab(null); }}
+                  className={cn(
+                    'relative flex w-full items-center gap-2.5 px-5 py-2 text-left text-sm transition-colors',
+                    active ? 'bg-selected font-medium text-primary' : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                  )}
+                >
+                  {active && <span aria-hidden="true" className="absolute inset-y-1 left-0 w-[3px] rounded-r-full bg-primary" />}
+                  <span className="flex-shrink-0">{item.icon}</span>
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  {/* Red dot: new tab not yet seen / version log not yet read / Internet & Cloud needs attention */}
+                  {dot && <span className="h-2 w-2 flex-shrink-0 rounded-full bg-destructive" title={dot} aria-label={dot} />}
+                </button>
+              );
+            })}
+          </div>
         ))}
-      </div>
+      </nav>
 
-      {/* ─── Right content ─── */}
-      <div className="flex-1 overflow-y-auto pb-6 p-2 space-y-5">
-
+      {/* ─── Trang ─── */}
+      <main className="min-w-0 flex-1 overflow-y-auto">
+        {activeTab === 'appearance' && <AppearancePage />}
+        {activeTab === 'notifications' && <NotificationsPage />}
+        {activeTab === 'accounts' && <AccountSettings />}
+        {activeTab === 'storage' && (
+          <StoragePage
+            isEmployee={isEmployee}
+            storagePath={storagePath}
+            defaultStoragePath={defaultStoragePath}
+            actualDbPath={actualDbPath}
+            mediaCachePath={mediaCachePath}
+            mediaCacheSize={mediaCacheSize}
+            changing={changingStorage}
+            copyProgress={copyProgress}
+            copyTotal={copyTotal}
+            onChangeFolder={handleChangeStorageFolder}
+            onReset={handleResetStoragePath}
+          />
+        )}
+        {activeTab === 'conversation' && <ConversationSettings />}
+        {activeTab === 'security' && <LockScreenSettings />}
+        {activeTab === 'logs' && <LogViewer />}
+        {activeTab === 'proxy' && <ProxySettings />}
+        {activeTab === 'employees' && <EmployeeSettings />}
+        {activeTab === 'workspace' && <WorkspaceSettings />}
+        {/* Internet & Cloud (Cloudflare, server only) */}
+        {activeTab === 'cloud' && !hideCloud && <CloudSettings initialSubtab={cloudSubtab} />}
+        {activeTab === 'introduction' && <IntroductionSettings initialSubtab={introSubtab as any} />}
+        {activeTab === 'changelog' && <ChangelogSettings />}
         {activeTab === 'ai' && <GlobalAISettings />}
         {activeTab === 'quote' && <QuotePipelineSettings />}
         {activeTab === 'fbComment' && <FacebookCommentSettings />}
-
-        {/* ── Appearance ── */}
-        {activeTab === 'appearance' && (
-          <>
-            <h2 className="text-base font-semibold text-white flex items-center gap-2"><PaletteIcon className="w-4 h-4" /> Giao diện</h2>
-            <Section>
-              <div className="space-y-4">
-                <div>
-                  <p className="text-sm text-gray-200 font-medium mb-3">Chủ đề màu sắc</p>
-                  <div className="flex gap-3">
-                    {/* Dark theme option */}
-                    <button
-                      onClick={() => setTheme('dark')}
-                      className={`flex-1 flex flex-col items-center gap-2 p-4 rounded-xl border-2 transition-all ${
-                        theme === 'dark'
-                          ? 'border-blue-500 bg-blue-600/10'
-                          : 'border-gray-600 hover:border-gray-500'
-                      }`}
-                    >
-                      <div className="w-full h-14 rounded-lg bg-gray-900 border border-gray-700 flex items-end p-1.5 gap-1 overflow-hidden">
-                        <div className="w-6 h-10 rounded bg-gray-800 flex-shrink-0" />
-                        <div className="flex-1 flex flex-col gap-1">
-                          <div className="h-3 rounded bg-gray-700 w-3/4" />
-                          <div className="h-2 rounded bg-blue-600 w-1/2 self-end" />
-                          <div className="h-2 rounded bg-gray-700 w-2/3" />
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {theme === 'dark' && (
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" className="text-blue-400">
-                            <path d="M20 6L9 17l-5-5" stroke="currentColor" fill="none" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
-                          </svg>
-                        )}
-                        <span className={`text-xs font-medium ${theme === 'dark' ? 'text-blue-400' : 'text-gray-400'}`}><MinimizeIcon className="w-4 h-4 inline" /> Tối</span>
-                      </div>
-                    </button>
-
-                    {/* Light theme option */}
-                    <button
-                      onClick={() => setTheme('light')}
-                      className={`flex-1 flex flex-col items-center gap-2 p-4 rounded-xl border-2 transition-all ${
-                        theme === 'light'
-                          ? 'border-blue-500 bg-blue-600/10'
-                          : 'border-gray-600 hover:border-gray-500'
-                      }`}
-                    >
-                      <div className="w-full h-14 rounded-lg border border-stone-200 flex items-end p-1.5 gap-1 overflow-hidden" style={{ backgroundColor: '#f7f6f3' }}>
-                        <div className="w-6 h-10 rounded flex-shrink-0" style={{ backgroundColor: '#e8e4de' }} />
-                        <div className="flex-1 flex flex-col gap-1">
-                          <div className="h-3 rounded w-3/4" style={{ backgroundColor: '#e3dfd8' }} />
-                          <div className="h-2 rounded bg-blue-500 w-1/2 self-end" />
-                          <div className="h-2 rounded w-2/3" style={{ backgroundColor: '#e3dfd8' }} />
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        {theme === 'light' && (
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" className="text-blue-400">
-                            <path d="M20 6L9 17l-5-5" stroke="currentColor" fill="none" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
-                          </svg>
-                        )}
-                        <span className={`text-xs font-medium ${theme === 'light' ? 'text-blue-400' : 'text-gray-400'}`}><SunIcon className="w-4 h-4 inline" /> Sáng</span>
-                      </div>
-                    </button>
-                  </div>
-                </div>
-                <p className="text-xs text-gray-400 leading-relaxed">
-                  Thay đổi giao diện áp dụng ngay lập tức và được lưu tự động.
-                </p>
-              </div>
-            </Section>
-          </>
-        )}
-
-        {/* ── Notifications ── */}
-        {activeTab === 'notifications' && (
-          <>
-            <h2 className="text-base font-semibold text-white"><BellIcon className="w-4 h-4 inline" /> Cài đặt thông báo</h2>
-
-            {/* Account selector */}
-            <div className="mb-2">
-              <label className="text-sm text-gray-400 block mb-1">Áp dụng cho tài khoản</label>
-              <select
-                value={selectedNotifAccount}
-                onChange={e => setSelectedNotifAccount(e.target.value)}
-                className="w-full bg-gray-700 text-white rounded-lg p-2 text-sm border border-gray-600"
-              >
-                <option value="__global__"><GlobeIcon className="w-4 h-4 inline" /> Mặc định (tất cả tài khoản)</option>
-                {accounts.filter(a => isZalo(a.channel)).map(acc => (
-                  <option key={acc.zalo_id} value={acc.zalo_id}><SmartphoneIcon className="w-4 h-4 inline" /> {acc.full_name || acc.zalo_id}
-                  </option>
-                ))}
-                {accounts.filter(a => isFacebook(a.channel)).map(acc => (
-                  <option key={acc.zalo_id} value={acc.zalo_id}><BookIcon className="w-4 h-4 inline" /> {acc.full_name || acc.zalo_id}
-                  </option>
-                ))}
-                {accounts.filter(a => isTelegram(a.channel)).map(acc => (
-                  <option key={acc.zalo_id} value={acc.zalo_id}>✈️ {acc.full_name || acc.zalo_id}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <Section>
-              <div className="space-y-4">
-                {(() => {
-                  const isGlobal = selectedNotifAccount === '__global__';
-                  const settings = isGlobal
-                    ? notifSettings
-                    : getNotifSettingsForAccount(selectedNotifAccount);
-                  const saveSettings = isGlobal
-                    ? setNotifSettings
-                    : (partial: any) => setNotifSettingsForAccount(selectedNotifAccount, partial);
-
-                  return (
-                    <>
-                      <ToggleRow
-                        title="Thông báo màn hình"
-                        desc="Hiện popup ở góc màn hình khi có tin nhắn mới"
-                        value={settings.desktopEnabled}
-                        onChange={(v) => {
-                          if (v) requestNotificationPermission().then(granted => {
-                            if (!granted) { showNotification('Trình duyệt đã chặn thông báo. Vui lòng cấp quyền trong cài đặt.', 'warning'); return; }
-                            saveSettings({ desktopEnabled: true });
-                          });
-                          else saveSettings({ desktopEnabled: false });
-                        }}
-                      />
-                      <ToggleRow
-                        title="Âm thanh thông báo"
-                        desc="Phát tiếng khi nhận tin nhắn mới"
-                        value={settings.soundEnabled}
-                        onChange={(v) => saveSettings({ soundEnabled: v })}
-                      />
-                      {settings.soundEnabled && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between">
-                            <p className="text-sm text-gray-400">Âm lượng</p>
-                            <span className="text-xs text-gray-400">{Math.round(settings.volume * 100)}%</span>
-                          </div>
-                          <input type="range" min="0" max="100" step="5"
-                            value={Math.round(settings.volume * 100)}
-                            onChange={e => saveSettings({ volume: parseInt(e.target.value) / 100 })}
-                            className="w-full accent-blue-500" />
-                        </div>
-                      )}
-                      <div className="flex gap-2 pt-1">
-                        <button onClick={() => { if (settings.soundEnabled) playNotificationSound(settings.volume); else showNotification('Hãy bật âm thanh trước', 'info'); }}
-                          className="flex-1 py-1.5 text-xs bg-gray-700 hover:bg-gray-600 text-gray-300 rounded-lg transition-colors"><BellIcon className="w-4 h-4 inline" /> Test âm thanh
-                        </button>
-                        <button onClick={() => {
-                          requestNotificationPermission().then(granted => {
-                            if (!granted) { showNotification('Cần cấp quyền thông báo', 'warning'); return; }
-                            showDesktopNotification('Deplao', 'Đây là thông báo thử nghiệm 🎉');
-                          });
-                        }} className="flex-1 py-1.5 text-xs bg-gray-700 hover:bg-gray-600 text-gray-300 rounded-lg transition-colors">
-                          <MonitorIcon className="w-4 h-4 inline" /> Test popup
-                        </button>
-                      </div>
-                    </>
-                  );
-                })()}
-                <p className="text-xs text-gray-400 leading-relaxed">
-                  * Thông báo không hiện với những hội thoại đã tắt thông báo.<br />
-                  * <strong>Windows:</strong> Kiểm tra quyền trong Settings &gt; Notifications.<br />
-                  * <strong>macOS:</strong> Kiểm tra trong System Settings &gt; Notifications &gt; Deplao.<br />
-                  * Khi tắt notification ở cấp hệ điều hành, âm thanh cũng sẽ bị tắt theo.
-                </p>
-              </div>
-            </Section>
-          </>
-        )}
-
-        {/* ── Accounts ── */}
-        {activeTab === 'accounts' && <AccountSettings />}
-
-        {/* ── Storage ── */}
-        {activeTab === 'storage' && (
-          <>
-            <h2 className="text-base font-semibold text-white"><FolderIcon className="w-4 h-4 inline" /> Thư mục lưu trữ dữ liệu</h2>
-
-            {isEmployee ? (
-              // ── Employee mode: chỉ hiển thị cache local, không đổi được Boss storage ──
-              <>
-                <div className="bg-blue-900/20 border border-blue-500/40 rounded-xl p-4 space-y-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-lg"><SunIcon className="w-4 h-4" /></span>
-                    <p className="text-sm font-semibold text-blue-300">Chế độ Nhân viên</p>
-                  </div>
-                  <p className="text-xs text-blue-300/80 leading-relaxed">
-                    Dữ liệu chat, ảnh, file được lấy từ máy chủ (Boss) qua kết nối từ xa.
-                    Thư mục bên dưới là <strong>bộ nhớ đệm (cache) trên máy nhân viên</strong>,
-                    lưu tạm file media (ảnh, video, tài liệu) khi bạn xem để lần sau mở nhanh hơn — <strong>lưu trên ổ cứng, không phải RAM</strong>.
-                    Dữ liệu gốc được quản lý trên máy Boss.
-                  </p>
-                </div>
-                <Section>
-                  <div className="space-y-3">
-                    <div>
-                      <p className="text-xs text-gray-400 mb-1">📍 Cache media (máy nhân viên):</p>
-                      <div className="flex items-center gap-2">
-                        <code className="flex-1 text-xs bg-gray-700 text-green-300 px-2 py-1.5 rounded truncate block">{mediaCachePath || 'Đang tải...'}</code>
-                        {mediaCachePath && (
-                          <button onClick={() => ipc.file?.openPath(mediaCachePath)} className="text-xs text-blue-400 hover:text-blue-300 flex-shrink-0" title="Mở thư mục"><FolderIcon className="w-4 h-4" /></button>
-                        )}
-                      </div>
-                    </div>
-                    <div>
-                      <p className="text-xs text-gray-400 mb-1"><HardDriveIcon className="w-4 h-4 inline" /> Dung lượng cache:</p>
-                      <p className="text-sm text-gray-200 font-medium">
-                        {mediaCacheSize > 0
-                          ? mediaCacheSize > 1024 * 1024 * 1024
-                            ? `${(mediaCacheSize / 1024 / 1024 / 1024).toFixed(1)} GB`
-                            : `${(mediaCacheSize / 1024 / 1024).toFixed(1)} MB`
-                          : 'Đang tính...'}
-                      </p>
-                    </div>
-                    <p className="text-xs text-gray-400">
-                      Ảnh, video, file được tự động tải về cache khi bạn xem hoặc khi mở hội thoại.
-                      Cache tự động xóa file cũ nhất khi quá 2GB. Có thể xóa thủ công bằng cách mở thư mục cache bên trên.
-                    </p>
-                  </div>
-                </Section>
-              </>
-            ) : (
-              // ── Boss/Standalone mode ──
-              <>
-            {/* ── Khuyến nghị đổi ổ lưu trữ ── */}
-            <div className="bg-amber-900/20 border border-amber-500/40 rounded-xl p-4 space-y-2">
-              <div className="flex items-center gap-2">
-                <AlertIcon className="w-5 h-5 text-amber-400" />
-                <p className="text-sm font-semibold text-amber-300">Khuyến nghị: Đổi sang ổ khác (không dùng ổ C:)</p>
-              </div>
-              <ul className="space-y-1.5 pl-1">
-                {[
-                  { icon: <HardDriveIcon className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />, text: 'Ổ C: thường là ổ hệ thống, dung lượng trống ít - tin nhắn, ảnh, video sẽ tích lũy nhanh theo thời gian.' },
-                  { icon: <RefreshIcon className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />, text: 'Khi cài lại Windows, toàn bộ dữ liệu trên ổ C: bị xóa. Lưu ở ổ D:, E:... giúp bảo toàn lịch sử chat qua mọi lần cài lại.' },
-                  { icon: <LightningIcon className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />, text: 'Trên máy SSD đa ổ, tách DB sang ổ phụ giảm áp lực I/O cho ổ hệ thống, app chạy mượt hơn.' },
-                  { icon: <PackageIcon className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />, text: 'Dễ backup: chỉ cần copy một thư mục sang ổ ngoài / cloud là có toàn bộ dữ liệu.' },
-                  { icon: <LockIcon className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />, text: 'Tránh bị antivirus/Windows Update can thiệp nhầm vào dữ liệu app khi quét ổ C:.' },
-                ].map((item, i) => (
-                  <li key={i} className="flex items-start gap-2 text-xs text-amber-300/80">
-                    {item.icon}
-                    <span className="leading-relaxed">{item.text}</span>
-                  </li>
-                ))}
-              </ul>
-              <p className="text-xs text-amber-400 font-medium pt-1">
-                <ArrowRightIcon className="w-3 h-3 inline-block mr-0.5" /> Nhấn <strong>"Chọn thư mục khác"</strong> bên dưới để chuyển sang ổ D:, E:, hoặc ổ ngoài. Dữ liệu sẽ được sao chép tự động.
-              </p>
-            </div>
-            <Section>
-              <div className="space-y-3">
-                <div>
-                  <p className="text-xs text-gray-400 mb-1">Thư mục cấu hình:</p>
-                  <div className="flex items-center gap-2">
-                    <code className="flex-1 text-xs bg-gray-700 text-green-300 px-2 py-1.5 rounded truncate block">{storagePath || 'Đang tải...'}</code>
-                    <button onClick={() => ipc.file?.openPath(storagePath)} className="text-xs text-blue-400 hover:text-blue-300 flex-shrink-0" title="Mở thư mục"><FolderIcon className="w-4 h-4" /></button>
-                  </div>
-                </div>
-                {actualDbPath && (
-                  <div>
-                    <p className="text-xs text-gray-400 mb-1">File DB đang dùng:</p>
-                    <code className="w-full text-xs bg-gray-700 text-yellow-300 px-2 py-1.5 rounded truncate block">{actualDbPath}</code>
-                  </div>
-                )}
-                {/* Cảnh báo nếu DB thực tế khác với config (thường xảy ra sau khi cài lại) */}
-                {actualDbPath && storagePath && !actualDbPath.startsWith(storagePath) && (
-                  <div className="bg-red-900/40 border border-red-500/50 rounded-lg p-3">
-                    <p className="text-xs text-red-300 font-semibold mb-1"><AlertIcon className="w-4 h-4 inline" /> Phát hiện không khớp thư mục!</p>
-                    <p className="text-xs text-red-200 leading-relaxed">
-                      DB đang đọc từ vị trí khác với cấu hình. Điều này thường xảy ra khi nâng cấp Electron làm thay đổi <code>userData</code> path.<br/>
-                      Nhấn <strong>Chọn thư mục khác</strong> và trỏ lại đúng thư mục để khôi phục dữ liệu.
-                    </p>
-                  </div>
-                )}
-                <p className="text-xs text-gray-400">
-                  Dữ liệu tin nhắn, liên hệ và cài đặt được lưu trong thư mục này.
-                  Khi thay đổi, dữ liệu được sao chép sang vị trí mới và áp dụng ngay (không cần khởi động lại).
-                </p>
-                <div className="flex gap-2">
-                  <button onClick={handleChangeStorageFolder} disabled={changingStorage}
-                    className="btn-primary text-white text-sm flex-1 disabled:opacity-50">
-                    {changingStorage
-                      ? copyProgress > 0
-                        ? <><FolderIcon className="w-4 h-4 inline" /> {copyProgress.toLocaleString()}{copyTotal > 0 ? ` / ${copyTotal.toLocaleString()}` : ''} files…</>
-                        : 'Đang xử lý...'
-                      : <><FolderIcon className="w-4 h-4 inline" /> Chọn thư mục khác</>}
-                  </button>
-                  {storagePath && storagePath !== defaultStoragePath && (
-                    <button onClick={handleResetStoragePath} className="btn-secondary text-sm">Đặt lại mặc định</button>
-                  )}
-                </div>
-              </div>
-            </Section>
-            </>
-          )} {/* end ternary isEmployee */}
-          </>
-        )}
-
-        {/* ── Conversation ── */}
-        {activeTab === 'conversation' && <ConversationSettings />}
-
-        {/* ── Security ── */}
-        {activeTab === 'security' && <LockScreenSettings />}
-
-        {activeTab === 'logs' && <LogViewer />}
-
-        {/* ── Employees ── */}
-        {activeTab === 'proxy' && <ProxySettings />}
-        {activeTab === 'webhooks' && <TunnelSettings />}
-        {activeTab === 'employees' && <EmployeeSettings />}
-        {activeTab === 'workspace' && <WorkspaceSettings />}
-
-        {/* ── Introduction ── */}
-        {activeTab === 'introduction' && <IntroductionSettings initialSubtab={introSubtab as any} />}
-
-        {/* ── Changelog ── */}
-        {activeTab === 'changelog' && <ChangelogSettings />}
-
-      </div>
+      </main>
     </div>
 
-    {/* ── Modal chọn hành động khi thư mục đích có dữ liệu cũ ── */}
+    {/* ── Target folder already has data: use that data, or overwrite it with the current data ── */}
     {pendingFolder && (
-      <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4"
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
         onClick={() => !changingStorage && setPendingFolder(null)}>
-        <div className="bg-gray-800 border border-gray-600 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden"
+        <div role="dialog" aria-modal="true" aria-labelledby="storage-existing-title"
+          className="w-full max-w-md overflow-hidden rounded-2xl border border-border bg-popover shadow-2xl"
           onClick={e => e.stopPropagation()}>
-          {/* Header */}
-          <div className="px-5 pt-5 pb-3 border-b border-gray-700">
-            <div className="flex items-center gap-3 mb-1">
-              <FolderIcon className="w-6 h-6" />
-              <h3 className="text-base font-semibold text-white">Thư mục đã có dữ liệu</h3>
-            </div>
-            <p className="text-xs text-gray-400 break-word leading-relaxed mt-1">
-              <span className="font-mono text-green-300">{pendingFolder}</span>
-            </p>
-            <p className="text-xs text-gray-400 mt-2 leading-relaxed">
-              Thư mục này đã có file dữ liệu (<code className="text-yellow-300">deplao-tool.db</code>).
-              Bạn muốn làm gì?
-            </p>
+          <div className="border-b border-border px-5 pb-3 pt-5">
+            <h3 id="storage-existing-title" className="flex items-center gap-2 text-base font-semibold text-foreground">
+              {trx('<0/> Thư mục đã có dữ liệu', { 0: <FolderIcon className="h-5 w-5 text-primary" /> })}
+            </h3>
+            <PathText value={pendingFolder} className="mt-2" />
+            <p className="mt-2 text-xs text-muted-foreground">{tr('Ở đây đã có file dữ liệu Deplao. Bạn muốn làm gì?')}</p>
           </div>
 
-          {/* Options */}
-          <div className="p-4 space-y-3">
-            {/* Option A: Use existing data */}
+          <div className="space-y-2.5 p-4">
             <button
+              type="button"
               disabled={changingStorage}
               onClick={() => applyStorageChange(pendingFolder, true)}
-              className="w-full flex items-start gap-3 p-3.5 rounded-xl border-2 border-blue-500 bg-blue-500/10 hover:bg-blue-500/20 transition-colors text-left disabled:opacity-50"
+              className="flex w-full items-start gap-3 rounded-xl border-2 border-primary bg-primary/5 p-3.5 text-left transition-colors hover:bg-primary/10 disabled:opacity-50"
             >
-              <HardDriveIcon className="w-5 h-5 flex-shrink-0 mt-0.5" />
+              <HardDriveIcon className="mt-0.5 h-5 w-5 flex-shrink-0 text-primary" />
               <div className="min-w-0">
-                <p className="text-sm font-semibold text-blue-300">Dùng dữ liệu cũ tại đây</p>
-                <p className="text-xs text-gray-400 mt-0.5 leading-relaxed">
-                  Chuyển sang DB có sẵn trong thư mục này. Dữ liệu hiện tại giữ nguyên ở vị trí cũ, không bị xóa.
-                </p>
+                <p className="text-sm font-semibold text-foreground">{tr('Dùng dữ liệu có sẵn ở đây')}</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">{tr('Dữ liệu hiện tại vẫn giữ ở chỗ cũ, không bị xoá.')}</p>
               </div>
             </button>
 
-            {/* Option B: Copy current data */}
             <button
+              type="button"
               disabled={changingStorage}
               onClick={async () => {
                 const ok = await showConfirm({
-                  title: 'Ghi đè dữ liệu cũ?',
-                  message: `Dữ liệu hiện tại sẽ được sao chép vào:\n${pendingFolder}\n\nFile deplao-tool.db cũ tại đó sẽ bị GHI ĐÈ. Thao tác không thể hoàn tác.`,
-                  confirmText: 'Ghi đè',
+                  title: tr('Ghi đè dữ liệu cũ?'),
+                  message: tr('Dữ liệu hiện tại sẽ được sao chép vào:\n{{pendingFolder}}\n\nFile deplao-tool.db cũ tại đó sẽ bị GHI ĐÈ. Thao tác không thể hoàn tác.', { pendingFolder }),
+                  confirmText: tr('Ghi đè'),
                   variant: 'danger',
                 });
                 if (!ok) return;
                 await applyStorageChange(pendingFolder, false);
               }}
-              className="w-full flex items-start gap-3 p-3.5 rounded-xl border border-gray-600 hover:bg-gray-700 transition-colors text-left disabled:opacity-50"
+              className="flex w-full items-start gap-3 rounded-xl border border-border p-3.5 text-left transition-colors hover:bg-muted disabled:opacity-50"
             >
-              <span className="text-xl flex-shrink-0 mt-0.5"><ClipboardListIcon className="w-4 h-4" /></span>
+              <FolderIcon className="mt-0.5 h-5 w-5 flex-shrink-0 text-muted-foreground" />
               <div className="min-w-0">
-                <p className="text-sm font-semibold text-gray-200">Sao chép dữ liệu hiện tại vào đây</p>
-                <p className="text-xs text-gray-400 mt-0.5 leading-relaxed">
-                  Sao chép DB + toàn bộ ảnh, video, file đính kèm sang thư mục mới.{' '}
-                  <span className="text-red-400">Dữ liệu cũ tại đây sẽ bị ghi đè.</span>
+                <p className="text-sm font-semibold text-foreground">{tr('Chép dữ liệu hiện tại sang đây')}</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {trx('Chép cả ảnh, video, file. <0>Dữ liệu cũ ở đây sẽ bị ghi đè.</0>', { 0: <span className="text-destructive" /> })}
                 </p>
               </div>
             </button>
           </div>
 
-          {/* Footer */}
           <div className="px-4 pb-4">
-            {/* Progress khi đang copy media */}
             {changingStorage && (
-              <div className="mb-3 bg-gray-700/60 rounded-xl px-3 py-3">
+              <div className="mb-3 rounded-xl bg-muted px-3 py-3">
                 {copyProgress > 0 ? (
                   <>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <div className="flex items-center gap-1.5">
-                        <div className="w-3 h-3 border-2 border-blue-400 border-t-transparent rounded-full animate-spin flex-shrink-0" />
-                        <span className="text-xs text-blue-300 font-medium">Đang sao chép media...</span>
-                      </div>
-                      <span className="text-xs text-gray-300 font-mono tabular-nums">
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 font-medium text-primary">
+                        <span className="h-3 w-3 flex-shrink-0 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                        {tr('Đang chép ảnh, file...')}
+                      </span>
+                      <span className="font-mono tabular-nums text-foreground/80">
                         {copyProgress.toLocaleString()}
-                        {copyTotal > 0 && <span className="text-gray-400"> / {copyTotal.toLocaleString()}</span>}
+                        {copyTotal > 0 && <span className="text-muted-foreground"> / {copyTotal.toLocaleString()}</span>}
                       </span>
                     </div>
-                    {/* Progress bar */}
-                    <div className="w-full h-1.5 bg-gray-600 rounded-full overflow-hidden">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-accent">
                       <div
-                        className="h-full bg-blue-500 rounded-full transition-all duration-200"
+                        className="h-full rounded-full bg-primary transition-all duration-200"
                         style={{ width: copyTotal > 0 ? `${Math.min(100, (copyProgress / copyTotal) * 100).toFixed(1)}%` : '100%' }}
                       />
                     </div>
                     {copyTotal > 0 && (
-                      <p className="text-[11px] text-gray-400 mt-1">
-                        {((copyProgress / copyTotal) * 100).toFixed(0)}% - vui lòng không đóng ứng dụng
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        {trx('{{v1}}% - đừng đóng ứng dụng', { v1: ((copyProgress / copyTotal) * 100).toFixed(0) })}
                       </p>
                     )}
                   </>
                 ) : (
-                  <div className="flex items-center gap-2">
-                    <div className="w-3 h-3 border-2 border-blue-400 border-t-transparent rounded-full animate-spin flex-shrink-0" />
-                    <span className="text-xs text-gray-400">Đang chuẩn bị...</span>
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                    <span className="h-3 w-3 flex-shrink-0 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                    {tr('Đang chuẩn bị...')}
                   </div>
                 )}
               </div>
             )}
-            <button
-              disabled={changingStorage}
-              onClick={() => setPendingFolder(null)}
-              className="w-full py-2 text-sm text-gray-400 hover:text-gray-200 hover:bg-gray-700 rounded-xl transition-colors disabled:opacity-50"
-            >
-              {changingStorage ? (
-                copyProgress > 0
-                  ? `${copyProgress.toLocaleString()}${copyTotal > 0 ? ` / ${copyTotal.toLocaleString()}` : ''} files copied…`
-                  : 'Đang xử lý...'
-              ) : 'Hủy'}
-            </button>
+            <Button variant="ghost" className="w-full" disabled={changingStorage} onClick={() => setPendingFolder(null)}>
+              {changingStorage ? tr('Đang xử lý...') : tr('Huỷ')}
+            </Button>
           </div>
         </div>
       </div>
@@ -673,31 +439,351 @@ export default function Settings() {
   );
 }
 
-function Section({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="bg-gray-800 rounded-xl p-4">
-      {children}
-    </div>
-  );
-}
+// ─── Appearance ──────────────────────────────────────────────────────────────────────────
 
-function ToggleRow({ title, desc, value, onChange }: { title: string; desc?: string; value: boolean; onChange: (v: boolean) => void }) {
+/** Preview colors of each theme (fixed, so the "Tối" (Dark) card stays dark when the app is light, and vice versa). */
+const THEME_PREVIEW = {
+  dark: { bg: '#131518', panel: '#1c1f25', line: '#373f49', primary: '#2f7bff' },
+  light: { bg: '#eceef3', panel: '#ffffff', line: '#dde1e7', primary: '#1f6bf2' },
+} as const;
+
+function ThemeCard({ label, icon, preview, active, onSelect }: {
+  label: string;
+  icon: React.ReactNode;
+  preview: (typeof THEME_PREVIEW)[keyof typeof THEME_PREVIEW];
+  active: boolean;
+  onSelect: () => void;
+}) {
   return (
-    <div className="flex items-center justify-between gap-4">
-      <div className="flex-1">
-        <p className="text-sm text-gray-200 font-medium">{title}</p>
-        {desc && <p className="text-xs text-gray-400 mt-0.5">{desc}</p>}
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      onClick={onSelect}
+      className={cn(
+        'w-44 rounded-xl border-2 p-2 text-left transition-colors',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+        active ? 'border-primary' : 'border-border hover:border-border-strong',
+      )}
+    >
+      <div className="flex h-20 gap-1.5 overflow-hidden rounded-lg p-1.5" style={{ backgroundColor: preview.bg }}>
+        <div className="w-7 rounded-md" style={{ backgroundColor: preview.panel }} />
+        <div className="flex flex-1 flex-col justify-end gap-1.5 rounded-md p-1.5" style={{ backgroundColor: preview.panel }}>
+          <div className="h-2 w-3/4 rounded-full" style={{ backgroundColor: preview.line }} />
+          <div className="h-2 w-1/2 self-end rounded-full" style={{ backgroundColor: preview.primary }} />
+          <div className="h-2 w-2/3 rounded-full" style={{ backgroundColor: preview.line }} />
+        </div>
       </div>
-      <Toggle value={value} onChange={onChange} />
-    </div>
+      <div className="mt-2 flex items-center gap-1.5 px-1 text-sm">
+        <span className={active ? 'text-primary' : 'text-muted-foreground'}>{icon}</span>
+        <span className={cn('flex-1', active ? 'font-medium text-foreground' : 'text-muted-foreground')}>{label}</span>
+        {active && <CheckIcon className="h-4 w-4 text-primary" />}
+      </div>
+    </button>
   );
 }
 
-function Toggle({ value, onChange }: { value: boolean; onChange: (v: boolean) => void }) {
+function AppearancePage() {
+  const theme = useAppStore(s => s.theme);
+  const setTheme = useAppStore(s => s.setTheme);
+  const fontSizeScale = useAppStore(s => s.fontSizeScale);
+  const setFontSizeScale = useAppStore(s => s.setFontSizeScale);
+  const [showDesignSystem, setShowDesignSystem] = useState(false);
+  // Drag the font size slider: shows the number right away, applies on release (changing the font size redraws the whole app)
+  const [fontDraft, setFontDraft] = useState(fontSizeScale);
+  useEffect(() => { setFontDraft(fontSizeScale); }, [fontSizeScale]);
+  const commitFont = () => { if (fontDraft !== fontSizeScale) setFontSizeScale(fontDraft); };
+  const px = (scale: number) => Math.round(16 * scale);
+
+  // UI language picker: same list and order as the TopBar flag menu (Vietnamese, English, Chinese…; partly translated
+  // ones in dev builds). The list comes from main, with coverage taken from resources/locales/index.json.
+  const { current: currentLanguage, options: languageOptions, change: changeLanguage } = useUiLanguages();
+
   return (
-    <button onClick={() => onChange(!value)}
-      className={`relative w-11 h-6 rounded-full transition-colors flex-shrink-0 ${value ? 'bg-blue-600' : 'bg-gray-600'}`}>
-      <span className={`absolute top-0.5 left-0 w-5 h-5 bg-white rounded-full shadow transition-transform ${value ? 'translate-x-5' : 'translate-x-0.5'}`} />
-    </button>
+    <SettingsPage title={tr('Giao diện')} description={tr('Màu nền và cỡ chữ, áp dụng ngay.')}>
+      {languageOptions.length > 1 && (
+        <SettingsSection title={tr('Ngôn ngữ')}>
+          <SettingsRow
+            title={tr('Ngôn ngữ giao diện')}
+            description={tr('Đổi xong, giao diện tải lại.')}
+            control={
+              <Select
+                aria-label={tr('Ngôn ngữ giao diện')}
+                value={currentLanguage}
+                onChange={e => void changeLanguage(e.target.value)}
+                wrapperClassName="w-56"
+              >
+                {languageOptions.map(o => <option key={o.code} value={o.code}>{o.label}</option>)}
+              </Select>
+            }
+          />
+        </SettingsSection>
+      )}
+
+      <SettingsSection title={tr('Chủ đề')} flush bodyClassName="p-4">
+        <div role="radiogroup" aria-label={tr('Chủ đề')} className="flex flex-wrap gap-3">
+          <ThemeCard label={tr('Sáng')} icon={<SunIcon className="h-4 w-4" />} preview={THEME_PREVIEW.light}
+            active={theme === 'light'} onSelect={() => setTheme('light')} />
+          <ThemeCard label={tr('Tối')} icon={<MoonIcon className="h-4 w-4" />} preview={THEME_PREVIEW.dark}
+            active={theme === 'dark'} onSelect={() => setTheme('dark')} />
+        </div>
+      </SettingsSection>
+
+      <SettingsSection title={tr('Cỡ chữ')}>
+        <SettingsRow
+          title={`${px(fontDraft)} px`}
+          description={tr('Cỡ chữ của cả ứng dụng. Cũng chỉnh được ở thanh tiêu đề.')}
+          control={px(fontDraft) !== 16 && (
+            <Button variant="ghost" size="sm" onClick={() => { setFontDraft(1); setFontSizeScale(1); }}>{tr('Mặc định')}</Button>
+          )}
+        >
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-muted-foreground">A</span>
+            <input
+              type="range"
+              aria-label={tr('Cỡ chữ')}
+              min={FONT_SCALE_MIN}
+              max={FONT_SCALE_MAX}
+              step={FONT_SCALE_STEP}
+              value={fontDraft}
+              onChange={e => setFontDraft(Number(e.target.value))}
+              onMouseUp={commitFont}
+              onTouchEnd={commitFont}
+              onKeyUp={commitFont}
+              onBlur={commitFont}
+              className="w-64 accent-primary"
+            />
+            <span className="text-base text-muted-foreground">A</span>
+          </div>
+        </SettingsRow>
+      </SettingsSection>
+
+      <SettingsSection>
+        <SettingsRow
+          title={tr('Bộ giao diện')}
+          description={tr('Màu và các thành phần giao diện dùng chung (cho người phát triển).')}
+          control={<Button variant="outline" size="sm" onClick={() => setShowDesignSystem(v => !v)}>{showDesignSystem ? tr('Ẩn') : tr('Xem')}</Button>}
+        >
+          {showDesignSystem ? <DesignSystemPage /> : undefined}
+        </SettingsRow>
+      </SettingsSection>
+    </SettingsPage>
+  );
+}
+
+// ─── Notifications ──────────────────────────────────────────────────────────────────────────
+
+function NotificationsPage() {
+  const accounts = useAccountStore(s => s.accounts);
+  const {
+    showNotification, notifSettings, setNotifSettings, notifSettingsOverrides, getNotifSettingsForAccount,
+    setNotifSettingsForAccount, resetNotifSettingsForAccount,
+  } = useAppStore(useShallow(s => ({
+    showNotification: s.showNotification, notifSettings: s.notifSettings, setNotifSettings: s.setNotifSettings,
+    notifSettingsOverrides: s.notifSettingsOverrides, getNotifSettingsForAccount: s.getNotifSettingsForAccount,
+    setNotifSettingsForAccount: s.setNotifSettingsForAccount, resetNotifSettingsForAccount: s.resetNotifSettingsForAccount,
+  })));
+  const [selectedNotifAccount, setSelectedNotifAccount] = useState<string>('__global__');
+
+  const isGlobal = selectedNotifAccount === '__global__';
+  const settings = isGlobal ? notifSettings : getNotifSettingsForAccount(selectedNotifAccount);
+  const saveSettings = isGlobal
+    ? setNotifSettings
+    : (partial: any) => setNotifSettingsForAccount(selectedNotifAccount, partial);
+  const hasOverride = !isGlobal && !!notifSettingsOverrides[selectedNotifAccount];
+
+
+  return (
+    <SettingsPage title={tr('Thông báo')} description={tr('Cách Deplao báo tin nhắn mới. Lưu riêng trên máy này.')}>
+      <SettingsSection
+        title={tr('Popup và âm thanh')}
+        footer={tr('Hội thoại đã tắt thông báo sẽ không báo. Không thấy popup? Bật thông báo cho Deplao trong cài đặt Windows / macOS.')}
+        action={(
+          <AccountSelect
+            aria-label={tr('Áp dụng cho tài khoản')}
+            accounts={accounts}
+            value={isGlobal ? null : selectedNotifAccount}
+            onChange={id => setSelectedNotifAccount(id ?? '__global__')}
+            allLabel={tr('Tất cả tài khoản (mặc định)')}
+            allDetail={tr('Cài đặt chung cho mọi tài khoản')}
+            note={acc => (notifSettingsOverrides[acc.zalo_id] ? tr('riêng') : null)}
+            size="sm"
+            align="end"
+            triggerClassName="w-64"
+          />
+        )}
+      >
+        {!isGlobal && (
+          <div className="flex flex-wrap items-center gap-2 py-2.5 text-xs text-muted-foreground">
+            {hasOverride ? (
+              <>
+                <span>{tr('Tài khoản này đang dùng cài đặt riêng.')}</span>
+                <Button variant="link" size="sm" className="text-xs" onClick={() => resetNotifSettingsForAccount(selectedNotifAccount)}>
+                  {tr('Dùng mặc định')}
+                </Button>
+              </>
+            ) : (
+              <span>{tr('Đang theo mặc định. Đổi bên dưới để đặt riêng cho tài khoản này.')}</span>
+            )}
+          </div>
+        )}
+        <SettingsRow
+          title={tr('Popup trên màn hình')}
+          description={tr('Hiện ở góc màn hình khi có tin mới.')}
+          control={(
+            <Switch
+              aria-label={tr('Popup trên màn hình')}
+              checked={settings.desktopEnabled}
+              onCheckedChange={(v) => {
+                if (v) requestNotificationPermission().then(granted => {
+                  if (!granted) { showNotification(tr('Máy đang chặn thông báo của Deplao. Hãy cho phép trong cài đặt hệ thống.'), 'warning'); return; }
+                  saveSettings({ desktopEnabled: true });
+                });
+                else saveSettings({ desktopEnabled: false });
+              }}
+            />
+          )}
+        />
+        <SettingsRow
+          title={tr('Âm thanh')}
+          description={tr('Phát tiếng khi có tin mới.')}
+          control={<Switch aria-label={tr('Âm thanh thông báo')} checked={settings.soundEnabled} onCheckedChange={(v) => saveSettings({ soundEnabled: v })} />}
+        >
+          {settings.soundEnabled ? (
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-muted-foreground">{tr('Âm lượng')}</span>
+              <input type="range" min="0" max="100" step="5" aria-label={tr('Âm lượng')}
+                value={Math.round(settings.volume * 100)}
+                onChange={e => saveSettings({ volume: parseInt(e.target.value) / 100 })}
+                className="w-56 accent-primary" />
+              <span className="w-9 text-right text-xs tabular-nums text-muted-foreground">{Math.round(settings.volume * 100)}%</span>
+            </div>
+          ) : undefined}
+        </SettingsRow>
+        <SettingsRow
+          title={tr('Thử thông báo')}
+          control={(
+            <>
+              <Button variant="outline" size="sm"
+                onClick={() => { if (settings.soundEnabled) playNotificationSound(settings.volume); else showNotification(tr('Hãy bật âm thanh trước'), 'info'); }}>
+                {tr('Âm thanh')}
+              </Button>
+              <Button variant="outline" size="sm"
+                onClick={() => {
+                  requestNotificationPermission().then(granted => {
+                    if (!granted) { showNotification(tr('Cần cấp quyền thông báo'), 'warning'); return; }
+                    showDesktopNotification('Deplao', tr('Đây là thông báo thử nghiệm 🎉'));
+                  });
+                }}>
+                {tr('Popup')}
+              </Button>
+            </>
+          )}
+        />
+      </SettingsSection>
+
+      <SettingsSection title={tr('Thông báo trong app')} description={tr('Thẻ tin nhắn mới ở góc trên bên phải khi đang dùng app.')} flush bodyClassName="p-2">
+        <InAppNotifySettings />
+      </SettingsSection>
+
+      {/* Start with the computer: after a restart you do not need to open Deplao yourself (saved per machine) */}
+      <AutoLaunchSettings />
+    </SettingsPage>
+  );
+}
+
+// ─── Storage ────────────────────────────────────────────────────────────────────────────
+
+function formatBytes(bytes: number): string {
+  return bytes > 1024 * 1024 * 1024
+    ? `${(bytes / 1024 / 1024 / 1024).toFixed(1)} GB`
+    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function StoragePage({
+  isEmployee, storagePath, defaultStoragePath, actualDbPath, mediaCachePath, mediaCacheSize, changing, copyProgress, copyTotal,
+  onChangeFolder, onReset,
+}: {
+  isEmployee: boolean;
+  storagePath: string;
+  defaultStoragePath: string;
+  actualDbPath: string;
+  mediaCachePath: string;
+  mediaCacheSize: number;
+  changing: boolean;
+  copyProgress: number;
+  copyTotal: number;
+  onChangeFolder: () => void;
+  onReset: () => void;
+}) {
+  if (isEmployee) {
+    // Employee machine: cache only, the original data is managed by the server
+    return (
+      <SettingsPage title={tr('Lưu trữ')} description={tr('Máy nhân viên: dữ liệu gốc nằm trên máy chủ.')}>
+        <SettingsSection title={tr('Bộ nhớ đệm trên máy này')} description={tr('Ảnh, video, file đã xem được giữ lại để lần sau mở nhanh. Tự dọn khi quá 2 GB.')}>
+          <SettingsRow
+            title={tr('Thư mục')}
+            control={mediaCachePath ? (
+              <Button variant="outline" size="sm" onClick={() => ipc.file?.openPath(mediaCachePath)} leftIcon={<FolderIcon className="h-4 w-4" />}>{tr('Mở')}</Button>
+            ) : undefined}
+          >
+            <PathText value={mediaCachePath || tr('Đang tải...')} />
+          </SettingsRow>
+          <SettingsRow
+            title={tr('Dung lượng')}
+            control={<span className="text-sm font-medium text-foreground">{mediaCacheSize > 0 ? formatBytes(mediaCacheSize) : tr('Đang tính...')}</span>}
+          />
+        </SettingsSection>
+      </SettingsPage>
+    );
+  }
+
+  // Drive C: (Windows): fills up easily, lost when Windows is reinstalled → suggest moving (no prompt if already on another drive)
+  const onSystemDrive = /^c:[\\/]/i.test(storagePath);
+  const mismatch = !!actualDbPath && !!storagePath && !actualDbPath.startsWith(storagePath);
+  const progressText = copyProgress > 0
+    ? `${copyProgress.toLocaleString()}${copyTotal > 0 ? ` / ${copyTotal.toLocaleString()}` : ''} file…`
+    : tr('Đang xử lý...');
+
+  return (
+    <SettingsPage title={tr('Lưu trữ')} description={tr('Nơi lưu tin nhắn, danh bạ, ảnh và file trên máy này.')}>
+      {onSystemDrive && (
+        <Notice tone="warning" title={tr('Nên chuyển dữ liệu khỏi ổ C:')}>
+          <p>{tr('Ổ C: hay đầy và bị xoá khi cài lại Windows. Chuyển sang ổ D:, E: hoặc ổ ngoài, dữ liệu tự chép sang.')}</p>
+        </Notice>
+      )}
+      {mismatch && (
+        <Notice tone="destructive" title={tr('Dữ liệu đang đọc ở thư mục khác')}>
+          <p>{tr('Thường do cập nhật app. Bấm "Chọn thư mục khác" và trỏ lại đúng thư mục chứa dữ liệu.')}</p>
+        </Notice>
+      )}
+
+      <SettingsSection title={tr('Thư mục dữ liệu')} description={tr('Đổi thư mục thì dữ liệu tự chép sang và dùng ngay, không cần mở lại app.')}>
+        <SettingsRow
+          title={tr('Thư mục')}
+          control={(
+            <>
+              {storagePath && storagePath !== defaultStoragePath && (
+                <Button variant="ghost" size="sm" onClick={onReset} disabled={changing}>{tr('Đặt lại mặc định')}</Button>
+              )}
+              {storagePath && (
+                <Button variant="outline" size="sm" onClick={() => ipc.file?.openPath(storagePath)} leftIcon={<FolderIcon className="h-4 w-4" />}>{tr('Mở')}</Button>
+              )}
+              <Button size="sm" onClick={onChangeFolder} disabled={changing}>
+                {changing ? progressText : tr('Chọn thư mục khác')}
+              </Button>
+            </>
+          )}
+        >
+          <PathText value={storagePath || tr('Đang tải...')} />
+          {actualDbPath && (
+            <p className="mt-1.5 truncate text-xs text-muted-foreground" title={actualDbPath}>{trx('File dữ liệu: {{actualDbPath}}', { actualDbPath })}</p>
+          )}
+        </SettingsRow>
+      </SettingsSection>
+
+      {/* Cloud media (Cloudflare R2 / Google Drive), server only, app builds with the Cloudflare module */}
+      <CloudMediaSummary />
+    </SettingsPage>
   );
 }

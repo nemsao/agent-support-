@@ -1,4 +1,4 @@
-import ZaloLoginHelper from "../../utils/ZaloLoginHelper";
+import ZaloLoginHelper from "../../utils/zalo/ZaloLoginHelper";
 
 export default class LoginService {
     private loginHelper: ZaloLoginHelper;
@@ -29,10 +29,6 @@ export default class LoginService {
 
     public async loginCookies(imei: any, cookies: any, userAgent: any, proxyId?: number | null) {
         return await this.loginHelper.loginCookies(imei, cookies, userAgent, proxyId);
-    }
-
-    public async requestOldMessages(auth: any) {
-        return await this.loginHelper.requestOldMessages(auth);
     }
 
     public async disconnectUser(zaloId: string): Promise<void> {

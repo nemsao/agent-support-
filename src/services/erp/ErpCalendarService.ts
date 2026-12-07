@@ -6,6 +6,10 @@ import type {
   ErpCalendarEvent, CreateCalendarEventInput, ConflictResult,
 } from '../../models/erp';
 import ErpNotificationService from './ErpNotificationService';
+import { erpReminderLeadText, normalizeErpReminderMinutes } from '../../shared/erp/erpReminderText';
+import { erpTimeRangeText, erpWhenText } from '../../shared/erp/erpNotifyText';
+import { erpPersonName } from './erpPeople';
+import { tr } from '../../shared/i18n';
 
 export default class ErpCalendarService {
   private static instance: ErpCalendarService;
@@ -111,24 +115,18 @@ export default class ErpCalendarService {
       this.db().run(
         `INSERT INTO erp_calendar_events
           (id, title, description, type, start_at, end_at, all_day, location, color,
-           organizer_id, linked_task_id, linked_contact_id, created_at, updated_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           organizer_id, linked_task_id, linked_contact_id, linked_account_id, linked_msg_id, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         [
           id, input.title, input.description ?? '', input.type ?? 'meeting',
           input.start_at, normalizedEndAt, input.all_day ?? 0,
           input.location ?? '', input.color ?? '',
           organizerId, input.linked_task_id ?? null, input.linked_contact_id ?? null,
+          input.linked_account_id ?? null, input.linked_msg_id ?? null,
           now, now,
         ]
       );
-      if (input.reminders?.length) {
-        for (const r of input.reminders) {
-          this.db().run(
-            `INSERT INTO erp_event_reminders (event_id, minutes_before, channel, triggered) VALUES (?,?,?,0)`,
-            [id, r.minutes_before, r.channel]
-          );
-        }
-      }
+      if (input.reminders?.length) this._insertReminders(id, input.reminders, input.start_at, now);
       if (input.attendees?.length) {
         for (const empId of input.attendees) {
           if (!empId) continue;
@@ -141,15 +139,20 @@ export default class ErpCalendarService {
     });
     const event = this.getEvent(id)!;
     this.scheduleEventReminders(event);
-    // Notify attendees
+    // Notify attendees: "09:00 - 10:30 31/10 · Phòng A · Mời bởi Lan" (Room A, invited by Lan)
     if (input.attendees?.length) {
+      const inviteBody = [
+        erpTimeRangeText(input.start_at, normalizedEndAt, !!input.all_day, now),
+        input.location,
+        tr('Mời bởi {{v1}}', { v1: erpPersonName(organizerId) }),
+      ].filter(Boolean).join(' · ');
       for (const empId of input.attendees) {
         if (empId && empId !== organizerId) {
           try {
             ErpNotificationService.getInstance().notify(
               empId, 'event_invited',
-              `Mời tham dự: ${input.title}`,
-              `${new Date(input.start_at).toLocaleString()}${normalizedEndAt > input.start_at ? ` → ${new Date(normalizedEndAt).toLocaleString()}` : ''}${input.location ? ` - ${input.location}` : ''}`,
+              tr('Mời tham dự: {{title}}', { title: input.title }),
+              inviteBody,
               `erp://event/${id}`,
               { eventId: id, channels: ['toast', 'zalo'] }
             );
@@ -164,7 +167,7 @@ export default class ErpCalendarService {
   updateEvent(id: string, patch: Partial<CreateCalendarEventInput>): ErpCalendarEvent {
     const now = Date.now();
     const existing = this.getEvent(id);
-    if (!existing) throw new Error('Không tìm thấy sự kiện');
+    if (!existing) throw new Error(tr('Không tìm thấy sự kiện'));
     const normalizedEndAt = patch.start_at !== undefined || patch.end_at !== undefined
       ? this._normalizeEnd(patch.start_at ?? existing.start_at, patch.end_at ?? existing.end_at)
       : undefined;
@@ -177,10 +180,27 @@ export default class ErpCalendarService {
       }
       if ((patch as any)[key] !== undefined && key !== 'end_at') { fields.push(`${key} = ?`); vals.push((patch as any)[key]); }
     }
-    if (fields.length) {
-      fields.push('updated_at = ?'); vals.push(now); vals.push(id);
-      this.db().run(`UPDATE erp_calendar_events SET ${fields.join(', ')} WHERE id = ?`, vals);
-    }
+    const startAt = patch.start_at ?? existing.start_at;
+    const startChanged = patch.start_at !== undefined && patch.start_at !== existing.start_at;
+    const replaceReminders = Array.isArray(patch.reminders);
+    if (replaceReminders || startChanged) this.cancelReminders(id);
+    this.db().transaction(() => {
+      if (fields.length) {
+        fields.push('updated_at = ?'); vals.push(now); vals.push(id);
+        this.db().run(`UPDATE erp_calendar_events SET ${fields.join(', ')} WHERE id = ?`, vals);
+      }
+      if (replaceReminders) {
+        // Edit the reminders (Calendar page): replace the whole list; reminders already passed (already sent, or added after the time had passed) are not sent again
+        this.db().run(`DELETE FROM erp_event_reminders WHERE event_id = ?`, [id]);
+        this._insertReminders(id, patch.reminders!, startAt, now);
+      } else if (startChanged) {
+        // Time moved: reminders still ahead are sent again at the new time
+        this.db().run(
+          `UPDATE erp_event_reminders SET triggered = CASE WHEN ? - minutes_before * 60000 <= ? THEN 1 ELSE 0 END WHERE event_id = ?`,
+          [startAt, now, id],
+        );
+      }
+    });
     const event = this.getEvent(id)!;
     this.scheduleEventReminders(event);
     EventBroadcaster.emit('erp:event:calendarEventUpdated', { eventId: id, event, visibleEmployeeIds: this.getVisibleEmployeeIdsForEvent(event) });
@@ -189,7 +209,7 @@ export default class ErpCalendarService {
 
   updateEventForEmployee(id: string, patch: Partial<CreateCalendarEventInput>, employeeId: string): ErpCalendarEvent {
     const existing = this.getEvent(id);
-    if (!existing || !this.isEventOrganizer(existing, employeeId)) throw new Error('Bạn không có quyền sửa sự kiện này');
+    if (!existing || !this.isEventOrganizer(existing, employeeId)) throw new Error(tr('Bạn không có quyền sửa sự kiện này'));
     return this.updateEvent(id, patch);
   }
 
@@ -207,7 +227,7 @@ export default class ErpCalendarService {
 
   deleteEventForEmployee(id: string, employeeId: string): void {
     const existing = this.getEvent(id);
-    if (!existing || !this.isEventOrganizer(existing, employeeId)) throw new Error('Bạn không có quyền xóa sự kiện này');
+    if (!existing || !this.isEventOrganizer(existing, employeeId)) throw new Error(tr('Bạn không có quyền xóa sự kiện này'));
     this.deleteEvent(id);
   }
 
@@ -235,7 +255,7 @@ export default class ErpCalendarService {
   respondToEvent(eventId: string, employeeId: string, status: 'accepted' | 'declined' | 'tentative'): void {
     const event = this.getEvent(eventId);
     if (!this.canAccessEvent(event, employeeId)) {
-      throw new Error('Bạn không có quyền phản hồi sự kiện này');
+      throw new Error(tr('Bạn không có quyền phản hồi sự kiện này'));
     }
     const now = Date.now();
     this.db().run(
@@ -276,6 +296,25 @@ export default class ErpCalendarService {
     }
   }
 
+  /**
+   * Writes the reminder marks (drops duplicates / odd values). A mark already past at write time counts as sent: an event created or moved right before its start does not fire "10 phút nữa tới lịch hẹn" (10 minutes until the event)
+   * (the creator has just seen the event), and an event written again for a past day does not show "Đã lỡ lịch" (Missed event).
+   */
+  private _insertReminders(
+    eventId: string,
+    reminders: NonNullable<CreateCalendarEventInput['reminders']>,
+    startAt: number,
+    now: number,
+  ): void {
+    for (const minutes of normalizeErpReminderMinutes(reminders)) {
+      const channel = reminders.find(r => Math.round(Number(r?.minutes_before)) === minutes)?.channel || 'toast';
+      this.db().run(
+        `INSERT INTO erp_event_reminders (event_id, minutes_before, channel, triggered) VALUES (?,?,?,?)`,
+        [eventId, minutes, channel, startAt - minutes * 60_000 <= now ? 1 : 0]
+      );
+    }
+  }
+
   private _fireReminder(reminderId: number, event: ErpCalendarEvent, minutesBefore: number): void {
     try {
       // Atomic: only fire if still un-triggered (survives app restart race).
@@ -284,15 +323,49 @@ export default class ErpCalendarService {
         [reminderId],
       );
       if (!changed.length) return; // already fired
+      const now = Date.now();
+      // Latest version (the invitee just declined, the title changed…): the timer keeps the version from when it was scheduled
+      const current = this.getEvent(event.id) ?? event;
+      // A reminder before the event that has already started (the machine was off at the mark, opened late): skipped, the on-time reminder already happened
+      if (minutesBefore > 0 && current.start_at <= now) return;
       EventBroadcaster.emit('erp:event:reminder', {
-        event,
-        title: `Nhắc nhở: ${event.title}`,
-        body: `Sự kiện bắt đầu sau ${minutesBefore} phút`,
+        event: current,
+        // On time (0): a popup like the Zalo appointment reminder (App.tsx); before the time: a bell on the title bar
+        minutesBefore,
+        title: tr('Nhắc nhở: {{title}}', { title: current.title }),
+        body: minutesBefore > 0 ? tr('Sự kiện bắt đầu sau {{minutesBefore}} phút', { minutesBefore }) : tr('Sự kiện bắt đầu bây giờ'),
       });
+      if (minutesBefore > 0) this._notifyUpcoming(current, minutesBefore, now);
     } catch (err: any) {
       Logger.error(`[ErpCalendarService] Reminder trigger error: ${err.message}`);
     }
     this.reminderTimers.delete(reminderId);
+  }
+
+  /**
+   * Reminder before the event: a normal notification in the bell (ERP inbox, read = already read) for the organiser + the invitees who have not declined.
+   * The text uses the real time left (the machine just reopened, a catch-up reminder via cron: "9 phút nữa tới lịch hẹn" (9 minutes until the event)).
+   */
+  private _notifyUpcoming(event: ErpCalendarEvent, minutesBefore: number, now: number): void {
+    const recipients = new Set<string>(
+      [event.organizer_id, ...(event.attendees ?? []).filter(a => a.status !== 'declined').map(a => a.employee_id)]
+        .filter((id): id is string => !!id),
+    );
+    const title = erpReminderLeadText(event.start_at - now);
+    const body = [event.title, erpWhenText(event.start_at, !!event.all_day, now), event.location].filter(Boolean).join(' · ');
+    for (const recipient of recipients) {
+      try {
+        ErpNotificationService.getInstance().notify(recipient, 'event_reminder', title, body, `erp://event/${event.id}`, {
+          eventId: event.id,
+          startAt: event.start_at,
+          minutesBefore,
+          linked_account_id: event.linked_account_id ?? null,
+          linked_contact_id: event.linked_contact_id ?? null,
+          linked_msg_id: event.linked_msg_id ?? null,
+          channels: ['toast'],
+        });
+      } catch (err: any) { Logger.warn(`[ErpCalendarService] notify reminder: ${err.message}`); }
+    }
   }
 
   /** Load and schedule all upcoming reminders on app start + kick off safety-net cron. */
@@ -322,12 +395,23 @@ export default class ErpCalendarService {
         JOIN erp_calendar_events e ON e.id = r.event_id
         WHERE r.triggered = 0 AND (e.start_at - r.minutes_before * 60000) <= ?
       `, [now]);
+      // Several reminders before the event come due at once (the machine just opened, the event was moved close to its time): only report the mark closest to the event time
+      const nearestAdvance = new Map<string, number>();
       for (const row of due) {
-        const evt: ErpCalendarEvent = {
+        if (row.minutes_before > 0) nearestAdvance.set(row.event_id, Math.min(nearestAdvance.get(row.event_id) ?? Infinity, row.minutes_before));
+      }
+      for (const row of due) {
+        if (row.minutes_before > 0 && row.minutes_before !== nearestAdvance.get(row.event_id)) {
+          this.db().run(`UPDATE erp_event_reminders SET triggered = 1 WHERE id = ?`, [row.reminder_id]);
+          continue;
+        }
+        // Full event (with attendees): the relay sends the reminder to the organiser + the attendees (relayAudience);
+        // before, the build from the SQL row had no attendees → a cron reminder reached only the organiser
+        const evt: ErpCalendarEvent = this.getEvent(row.event_id) ?? ({
           ...row,
           id: row.event_id,
           reminders: [],
-        } as any;
+        } as any);
         this._fireReminder(row.reminder_id, evt, row.minutes_before);
       }
     } catch (err: any) {

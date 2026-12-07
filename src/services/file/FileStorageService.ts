@@ -3,23 +3,43 @@ import * as path from 'path';
 import axios from 'axios';
 import { app } from 'electron';
 import Logger from '../../utils/Logger';
+import { toZaloJpgUrl } from '../../utils/zalo/zaloImageUrl';
+import { bossAuthHeaders } from '../http/bossSessionAuth';
+import { toSafeFileName } from './safeFileName';
+import { writeMediaFile } from './writeMediaFile';
+import { getUiRemoteWorkspace, inUiRemoteScope } from '../database/dbScope';
 
 class FileStorageService {
     private static baseDir: string = '';
+    /** Media folder of the remote workspace that has been created (not checked again on each call). */
+    private static ensuredRemoteDirs = new Set<string>();
 
     /**
-     * Resolve thư mục media gốc dựa theo workspace hiện tại.
+     * Resolve the root media folder based on the current workspace.
      * - Default workspace: dbFolder/media/
      * - Additional workspaces: dbFolder/workspace-{id}/media/
-     * Gọi lần đầu sẽ đọc config, sau đó cache vào static field.
+     * The first call reads the config, then caches it in a static field.
+     *
+     * By execution flow (dbScope): commands from the UI showing a remote workspace → that workspace's media; everything else (Zalo,
+     * Telegram, Facebook… running in the background) → the media of the local workspace that is running, whichever workspace the UI is showing.
      */
     public static getBaseDir(): string {
+        if (inUiRemoteScope()) {
+            const remoteDir = getUiRemoteWorkspace()?.mediaDir;
+            if (remoteDir) {
+                if (!this.ensuredRemoteDirs.has(remoteDir)) {
+                    if (!fs.existsSync(remoteDir)) fs.mkdirSync(remoteDir, { recursive: true });
+                    this.ensuredRemoteDirs.add(remoteDir);
+                }
+                return remoteDir;
+            }
+        }
         if (!this.baseDir) {
             // Try workspace-aware resolution first
             try {
-                const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+                const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
                 const wm = WorkspaceManager.getInstance();
-                this.baseDir = wm.getActiveMediaPath();
+                this.baseDir = wm.resolveMediaPath(wm.getRuntimeWorkspace());
             } catch {
                 // Fallback: legacy resolution
                 const userDataPath = app.getPath('userData');
@@ -47,11 +67,21 @@ class FileStorageService {
     }
 
     /**
-     * Reset cache khi người dùng thay đổi storage path (gọi sau khi lưu config mới).
+     * Reset the cache when the user changes the storage path (called after saving the new config).
      */
     public static resetBaseDir(): void {
         this.baseDir = '';
         Logger.log('[FileStorageService] Base dir cache cleared, will re-resolve on next access');
+    }
+
+    /**
+     * Store media to R2 (Cloudflare): reports the file that was just written for backup (it is only queued; sync off → does nothing).
+     * Lazy require: does not pull the Cloudflare module in when this file loads; errors never affect saving the file.
+     */
+    private static noteCloudMediaWrite(absPath: string): void {
+        try {
+            require('../cloudflare/media').cloudMedia.noteFileWritten(absPath);
+        } catch { /* R2 feature not ready yet → skip */ }
     }
 
     /**
@@ -101,9 +131,9 @@ class FileStorageService {
     }
 
     /**
-     * Kiểm tra tính hợp lệ của file ảnh trên đĩa.
-     * Đọc ~20 bytes đầu/cuối file - rất nhanh, không decode ảnh.
-     * @returns `{ valid: true }` nếu file hợp lệ, `{ valid: false, reason }` nếu lỗi.
+     * Check the validity of an image file on disk.
+     * Reads ~20 bytes at the start and end of the file: very fast, does not decode the image.
+     * @returns `{ valid: true }` if the file is valid, `{ valid: false, reason }` if there is an error.
      */
     public static validateImageFile(filePath: string): { valid: boolean; reason?: string } {
         try {
@@ -112,90 +142,117 @@ class FileStorageService {
             const stat = fs.statSync(filePath);
             if (stat.size === 0) return { valid: false, reason: 'empty' };
 
-            // Đọc 12 bytes đầu để check magic bytes
+            // First 12 bytes (magic bytes) + last 12 bytes (end marker), one file open
             const headBuf = Buffer.alloc(12);
+            const tailBuf = Buffer.alloc(12);
             const fd = fs.openSync(filePath, 'r');
             let bytesRead = 0;
+            let tailBytesRead = 0;
             try {
                 bytesRead = fs.readSync(fd, headBuf, 0, 12, 0);
+                tailBytesRead = fs.readSync(fd, tailBuf, 0, 12, Math.max(0, stat.size - 12));
             } finally {
                 fs.closeSync(fd);
             }
-            if (bytesRead < 2) return { valid: false, reason: 'not_image_content' };
-
-            // Detect HTML error page (CDN trả 200 nhưng nội dung là HTML)
-            const headStr = headBuf.slice(0, Math.min(bytesRead, 6)).toString('ascii').toLowerCase();
-            if (headStr.startsWith('<html') || headStr.startsWith('<!doc')) {
-                return { valid: false, reason: 'not_image_content' };
-            }
-
-            // Check magic bytes cho các định dạng ảnh phổ biến
-            const isJpeg = headBuf[0] === 0xFF && headBuf[1] === 0xD8 && headBuf[2] === 0xFF;
-            const isPng = headBuf[0] === 0x89 && headBuf[1] === 0x50 && headBuf[2] === 0x4E && headBuf[3] === 0x47;
-            const isGif = headBuf.slice(0, 6).toString('ascii') === 'GIF87a'
-                       || headBuf.slice(0, 6).toString('ascii') === 'GIF89a';
-            const isWebP = headBuf.slice(0, 4).toString('ascii') === 'RIFF'
-                        && headBuf.slice(8, 12).toString('ascii') === 'WEBP';
-            const isBmp = headBuf[0] === 0x42 && headBuf[1] === 0x4D;
-            const isTiff = (headBuf[0] === 0x49 && headBuf[1] === 0x49 && headBuf[2] === 0x2A && headBuf[3] === 0x00)
-                        || (headBuf[0] === 0x4D && headBuf[1] === 0x4D && headBuf[2] === 0x00 && headBuf[3] === 0x2A);
-            // SVG is text, so it has no binary magic bytes. SVG media is
-            // common in Zalo attachments and must not be deleted as corrupt.
-            const isSvg = path.extname(filePath).toLowerCase() === '.svg'
-                        && headBuf.slice(0, bytesRead).toString('utf8').toLowerCase().includes('<svg');
-            // AVIF/HEIF: ftyp box at offset 4
-            const isAvif = bytesRead >= 8
-                        && headBuf[4] === 0x66 && headBuf[5] === 0x74
-                        && headBuf[6] === 0x79 && headBuf[7] === 0x70;
-
-            if (!isJpeg && !isPng && !isGif && !isWebP && !isBmp && !isTiff && !isAvif && !isSvg) {
-                return { valid: false, reason: 'not_image_content' };
-            }
-
-            // Tier 3: Kiểm tra end marker (bắt file bị cắt cụt)
-            if (stat.size >= 2) {
-                const tailBuf = Buffer.alloc(12);
-                const fdTail = fs.openSync(filePath, 'r');
-                try {
-                    const readFrom = Math.max(0, stat.size - 12);
-                    const tailBytesRead = fs.readSync(fdTail, tailBuf, 0, 12, readFrom);
-
-                    if (isJpeg) {
-                        // JPEG phải kết thúc bằng FF D9
-                        if (tailBytesRead >= 2) {
-                            const last = tailBuf[tailBytesRead - 2];
-                            const last2 = tailBuf[tailBytesRead - 1];
-                            if (last !== 0xFF || last2 !== 0xD9) {
-                                return { valid: false, reason: 'truncated' };
-                            }
-                        }
-                    } else if (isPng) {
-                        // PNG phải có IEND chunk ở cuối cùng
-                        // Cấu trúc 12 bytes cuối: [len:4][type:4][crc:4]
-                        //   len=0x00000000, type="IEND", crc=CRC32("IEND")
-                        // Cần check 8 bytes cuối: type("IEND") + CRC
-                        if (tailBytesRead >= 8) {
-                            const iendSig = Buffer.from([0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
-                            const tailSlice = tailBuf.slice(tailBytesRead - 8);
-                            if (!tailSlice.equals(iendSig)) {
-                                return { valid: false, reason: 'truncated' };
-                            }
-                        }
-                    }
-                } finally {
-                    fs.closeSync(fdTail);
-                }
-            }
-
-            return { valid: true };
+            return this.checkImageBytes(filePath, stat.size, headBuf, bytesRead, tailBuf, tailBytesRead);
         } catch {
-            // Nếu không đọc được file → coi như invalid
+            // If the file cannot be read → treat it as invalid
             return { valid: false, reason: 'read_error' };
         }
     }
 
     /**
-     * Lấy đường dẫn thư mục media cho một tài khoản
+     * validateImageFile with async I/O: bulk checks (file:validateLocalImages when opening a conversation) do not block
+     * main. The sync version opens and reads each file on the main thread, so every other IPC (including loading messages) has to wait.
+     */
+    public static async validateImageFileAsync(filePath: string): Promise<{ valid: boolean; reason?: string }> {
+        let handle: fs.promises.FileHandle;
+        try {
+            handle = await fs.promises.open(filePath, 'r');
+        } catch (err: any) {
+            return { valid: false, reason: err?.code === 'ENOENT' ? 'not_found' : 'read_error' };
+        }
+        try {
+            const { size } = await handle.stat();
+            if (size === 0) return { valid: false, reason: 'empty' };
+            const headBuf = Buffer.alloc(12);
+            const tailBuf = Buffer.alloc(12);
+            const { bytesRead } = await handle.read(headBuf, 0, 12, 0);
+            const { bytesRead: tailBytesRead } = await handle.read(tailBuf, 0, 12, Math.max(0, size - 12));
+            return this.checkImageBytes(filePath, size, headBuf, bytesRead, tailBuf, tailBytesRead);
+        } catch {
+            return { valid: false, reason: 'read_error' };
+        } finally {
+            await handle.close().catch(() => {});
+        }
+    }
+
+    /** The content-check part of validateImageFile / validateImageFileAsync (the first 12 bytes + last 12 bytes have already been read). */
+    private static checkImageBytes(
+        filePath: string, size: number, headBuf: Buffer, bytesRead: number, tailBuf: Buffer, tailBytesRead: number,
+    ): { valid: boolean; reason?: string } {
+        if (bytesRead < 2) return { valid: false, reason: 'not_image_content' };
+
+        // Detect an HTML error page (the CDN returns 200 but the content is HTML)
+        const headStr = headBuf.slice(0, Math.min(bytesRead, 6)).toString('ascii').toLowerCase();
+        if (headStr.startsWith('<html') || headStr.startsWith('<!doc')) {
+            return { valid: false, reason: 'not_image_content' };
+        }
+
+        // Check the magic bytes for the common image formats
+        const isJpeg = headBuf[0] === 0xFF && headBuf[1] === 0xD8 && headBuf[2] === 0xFF;
+        const isPng = headBuf[0] === 0x89 && headBuf[1] === 0x50 && headBuf[2] === 0x4E && headBuf[3] === 0x47;
+        const isGif = headBuf.slice(0, 6).toString('ascii') === 'GIF87a'
+                   || headBuf.slice(0, 6).toString('ascii') === 'GIF89a';
+        const isWebP = headBuf.slice(0, 4).toString('ascii') === 'RIFF'
+                    && headBuf.slice(8, 12).toString('ascii') === 'WEBP';
+        const isBmp = headBuf[0] === 0x42 && headBuf[1] === 0x4D;
+        const isTiff = (headBuf[0] === 0x49 && headBuf[1] === 0x49 && headBuf[2] === 0x2A && headBuf[3] === 0x00)
+                    || (headBuf[0] === 0x4D && headBuf[1] === 0x4D && headBuf[2] === 0x00 && headBuf[3] === 0x2A);
+        // SVG is text, so it has no binary magic bytes. SVG media is
+        // common in Zalo attachments and must not be deleted as corrupt.
+        const isSvg = path.extname(filePath).toLowerCase() === '.svg'
+                    && headBuf.slice(0, bytesRead).toString('utf8').toLowerCase().includes('<svg');
+        // AVIF/HEIF: ftyp box at offset 4
+        const isAvif = bytesRead >= 8
+                    && headBuf[4] === 0x66 && headBuf[5] === 0x74
+                    && headBuf[6] === 0x79 && headBuf[7] === 0x70;
+
+        if (!isJpeg && !isPng && !isGif && !isWebP && !isBmp && !isTiff && !isAvif && !isSvg) {
+            return { valid: false, reason: 'not_image_content' };
+        }
+
+        // Tier 3: check the end marker (catches truncated files)
+        if (size >= 2) {
+            if (isJpeg) {
+                // A JPEG must end with FF D9
+                if (tailBytesRead >= 2) {
+                    const last = tailBuf[tailBytesRead - 2];
+                    const last2 = tailBuf[tailBytesRead - 1];
+                    if (last !== 0xFF || last2 !== 0xD9) {
+                        return { valid: false, reason: 'truncated' };
+                    }
+                }
+            } else if (isPng) {
+                // A PNG must have an IEND chunk at the very end
+                // Structure of the last 12 bytes: [len:4][type:4][crc:4]
+                //   len=0x00000000, type="IEND", crc=CRC32("IEND")
+                // Need to check the last 8 bytes: type ("IEND") + CRC
+                if (tailBytesRead >= 8) {
+                    const iendSig = Buffer.from([0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
+                    const tailSlice = tailBuf.slice(tailBytesRead - 8);
+                    if (!tailSlice.equals(iendSig)) {
+                        return { valid: false, reason: 'truncated' };
+                    }
+                }
+            }
+        }
+
+        return { valid: true };
+    }
+
+    /**
+     * Get the media folder path for one account
      */
     public static getAccountDir(zaloId: string): string {
         const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
@@ -214,7 +271,12 @@ class FileStorageService {
         return dir;
     }
 
-    public static saveTaskAttachment(taskId: string, sourcePath: string, preferredName?: string): { filePath: string; fileName: string; size: number } {
+    /**
+     * A file attached to a task. A file already under the storage folder is linked where it is; anything else is copied
+     * into the task's folder. `copy` copies in every case: for a file that will not stay where it is (an API upload that
+     * expires, a plugin's temporary file).
+     */
+    public static saveTaskAttachment(taskId: string, sourcePath: string, preferredName?: string, opts: { copy?: boolean } = {}): { filePath: string; fileName: string; size: number } {
         if (!sourcePath) return { filePath: '', fileName: preferredName || '', size: 0 };
 
         const resolvedSource = this.resolveAbsolutePath(sourcePath);
@@ -227,7 +289,7 @@ class FileStorageService {
         }
 
         const relativeExisting = this.toRelativePath(resolvedSource);
-        if (relativeExisting !== resolvedSource) {
+        if (!opts.copy && relativeExisting !== resolvedSource) {
             const stat = fs.statSync(resolvedSource);
             return {
                 filePath: relativeExisting,
@@ -252,6 +314,7 @@ class FileStorageService {
 
         if (path.resolve(candidatePath) !== path.resolve(resolvedSource)) {
             fs.copyFileSync(resolvedSource, candidatePath);
+            this.noteCloudMediaWrite(candidatePath);
         }
 
         const stat = fs.statSync(candidatePath);
@@ -272,9 +335,10 @@ class FileStorageService {
     }
 
     /**
-     * Download và lưu file đính kèm với tên file đúng (không dùng img_ prefix)
-     * @param cookiesJson - cookies JSON string từ auth (tough-cookie SerializedCookieJar)
-     * @param userAgent   - User-Agent string của account
+     * Download and save an attachment with the correct file name (no img_ prefix)
+     * @param cookiesJson - cookies JSON string from auth (tough-cookie SerializedCookieJar)
+     * @param userAgent   - the account's User-Agent string
+     * @param subDir      - a dedicated subfolder (e.g. by msgId): keeps the original file name without picking up a file with the same name from another message
      */
     public static async downloadFile(
         zaloId: string,
@@ -282,19 +346,22 @@ class FileStorageService {
         filename: string,
         cookiesJson?: string,
         userAgent?: string,
+        subDir?: string,
     ): Promise<string> {
         try {
-            const dir = this.getAccountDir(zaloId);
+            const accountDir = this.getAccountDir(zaloId);
+            const dir = subDir ? path.join(accountDir, subDir.replace(/[^\w.-]/g, '_')) : accountDir;
+            if (subDir) await fs.promises.mkdir(dir, { recursive: true });
             // Sanitize filename: remove illegal chars, trailing dots/spaces (Windows rejects "file.")
             const safeFilename = filename.replace(/[/\\?%*:|"<>]/g, '_').replace(/[. ]+$/, '').trim() || `file_${Date.now()}`;
             const localPath = path.join(dir, safeFilename);
 
-            if (fs.existsSync(localPath)) {
-                try {
-                    if (fs.statSync(localPath).size > 0) return this.toRelativePath(localPath);
-                } catch {}
+            // Async I/O (a busy disk does not block main): see writeMediaFile
+            const existing = await fs.promises.stat(localPath).catch(() => null);
+            if (existing) {
+                if (existing.size > 0) return this.toRelativePath(localPath);
                 Logger.warn(`[FileStorageService] Corrupted file (empty): ${safeFilename}, will re-download`);
-                try { fs.unlinkSync(localPath); } catch {}
+                await fs.promises.unlink(localPath).catch(() => {});
                 // Fall through to download
             }
 
@@ -302,6 +369,8 @@ class FileStorageService {
                 'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
                 // Facebook CDN can require facebook.com Referer (403 without it)
                 'Referer': cookiesJson ? 'https://www.facebook.com/' : 'https://chat.zalo.me/',
+                // Boss's files (the employee machine) need the employee session token; other URLs get nothing attached
+                ...bossAuthHeaders(url),
             };
             if (cookiesJson) {
                 const cookieHeader = this.buildCookieHeader(cookiesJson);
@@ -313,7 +382,8 @@ class FileStorageService {
                 timeout: 60000,
                 headers,
             });
-            fs.writeFileSync(localPath, Buffer.from(response.data));
+            await writeMediaFile(localPath, Buffer.from(response.data));
+            this.noteCloudMediaWrite(localPath);
             Logger.log(`[FileStorageService] Saved file: ${safeFilename}`);
             return this.toRelativePath(localPath);
         } catch (error: any) {
@@ -328,9 +398,9 @@ class FileStorageService {
     }
 
     /**
-     * Chuyển đổi cookies JSON (tough-cookie SerializedCookieJar) sang header Cookie string
+     * Convert the cookies JSON (tough-cookie SerializedCookieJar) to a Cookie header string
      */
-    private static buildCookieHeader(cookiesJson: string): string {
+    public static buildCookieHeader(cookiesJson: string): string {
         try {
             const jar = typeof cookiesJson === 'string' ? JSON.parse(cookiesJson) : cookiesJson;
             // tough-cookie SerializedCookieJar format: { cookies: [{key, value, ...}] }
@@ -347,9 +417,9 @@ class FileStorageService {
     }
 
     /**
-     * Download và lưu ảnh từ URL
-     * @param cookiesJson - cookies JSON string từ auth (tough-cookie SerializedCookieJar)
-     * @param userAgent   - User-Agent string của account
+     * Download and save an image from a URL
+     * @param cookiesJson - cookies JSON string from auth (tough-cookie SerializedCookieJar)
+     * @param userAgent   - the account's User-Agent string
      */
     public static async downloadImage(
         zaloId: string,
@@ -360,22 +430,27 @@ class FileStorageService {
         referer?: string,
     ): Promise<string> {
         try {
+            // Zalo's JPEG XL images → download the JPG version (Chromium cannot display JXL)
+            imageUrl = toZaloJpgUrl(imageUrl);
             const dir = this.getAccountDir(zaloId);
             const ext = this.getExtFromUrl(imageUrl) || '.jpg';
-            const fname = filename || `img_${Date.now()}${ext}`;
+            // The name passed in by the caller must only be a file name (no folder, no "..")
+            const fname = filename ? toSafeFileName(filename, `img_${Date.now()}${ext}`, { decodeUri: false }) : `img_${Date.now()}${ext}`;
             const localPath = path.join(dir, fname);
 
-            if (fs.existsSync(localPath)) {
-                const v = this.validateImageFile(localPath);
-                if (v.valid) return this.toRelativePath(localPath);
-                Logger.warn(`[FileStorageService] Corrupted image (${v.reason}): ${fname}, will re-download`);
-                try { fs.unlinkSync(localPath); } catch {}
+            const existing = await this.validateImageFileAsync(localPath);
+            if (existing.valid) return this.toRelativePath(localPath);
+            if (existing.reason !== 'not_found') {
+                Logger.warn(`[FileStorageService] Corrupted image (${existing.reason}): ${fname}, will re-download`);
+                await fs.promises.unlink(localPath).catch(() => {});
                 // Fall through to download
             }
 
             const headers: Record<string, string> = {
                 'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
                 'Referer': referer || 'https://chat.zalo.me/',
+                // Boss's images (the employee machine saved them from MediaViewer) need the employee session token
+                ...bossAuthHeaders(imageUrl),
             };
             if (cookiesJson) {
                 const cookieHeader = this.buildCookieHeader(cookiesJson);
@@ -388,7 +463,8 @@ class FileStorageService {
                 headers,
             });
 
-            fs.writeFileSync(localPath, Buffer.from(response.data));
+            await writeMediaFile(localPath, Buffer.from(response.data));
+            this.noteCloudMediaWrite(localPath);
             Logger.log(`[FileStorageService] Saved image: ${fname}`);
             // Store as relative path (folder-agnostic - resolves via local-media:// handler)
             return this.toRelativePath(localPath);
@@ -404,7 +480,7 @@ class FileStorageService {
     }
 
     /**
-     * Download tất cả attachments của một message
+     * Download all attachments of a message
      */
     public static async downloadAttachments(zaloId: string, attachments: any[]): Promise<Record<string, string>> {
         const localPaths: Record<string, string> = {};
@@ -425,17 +501,18 @@ class FileStorageService {
     }
 
     /**
-     * Lưu file từ buffer
+     * Save a file from a buffer
      */
     public static async saveBuffer(zaloId: string, buffer: Buffer, filename: string): Promise<string> {
         const dir = this.getAccountDir(zaloId);
-        const localPath = path.join(dir, filename);
-        fs.writeFileSync(localPath, buffer);
+        const localPath = path.join(dir, toSafeFileName(filename, `file_${Date.now()}`, { decodeUri: false }));
+        await writeMediaFile(localPath, buffer);
+        this.noteCloudMediaWrite(localPath);
         return localPath;
     }
 
     /**
-     * Lấy extension từ URL
+     * Get the extension from the URL
      */
     private static getExtFromUrl(url: string): string {
         try {
@@ -449,7 +526,7 @@ class FileStorageService {
     }
 
     /**
-     * Lấy danh sách file trong thư mục của account
+     * Get the list of files in the account's folder
      */
     public static getAccountFiles(zaloId: string): string[] {
         const baseDir = path.join(this.getBaseDir(), zaloId);
@@ -468,7 +545,7 @@ class FileStorageService {
     }
 
     /**
-     * Download video từ URL, lưu với đúng extension
+     * Download a video from a URL, saving it with the correct extension
      */
     public static async downloadVideo(
         zaloId: string,
@@ -476,30 +553,32 @@ class FileStorageService {
         filename?: string,
         cookiesJson?: string,
         userAgent?: string,
+        /** Progress (bytes received, total; 0 when the server does not report it) → the progress ring on the video bubble (media/mediaProgress). */
+        onProgress?: (received: number, total: number) => void,
     ): Promise<string> {
         try {
             const dir = this.getAccountDir(zaloId);
-            // Xác định extension: cố gắng lấy từ URL, fallback mp4
+            // Determine the extension: try the URL first, fall back to mp4
             const urlPath = (() => { try { return new URL(videoUrl).pathname; } catch { return videoUrl; } })();
             const urlExt = path.extname(urlPath) || '';
             const ext = ['.mp4', '.avi', '.mov', '.mkv', '.webm', '.m4v', '.3gp'].includes(urlExt.toLowerCase())
                 ? urlExt.toLowerCase() : '.mp4';
-            const fname = filename || `vid_${Date.now()}${ext}`;
+            const fname = filename ? toSafeFileName(filename, `vid_${Date.now()}${ext}`, { decodeUri: false }) : `vid_${Date.now()}${ext}`;
             const localPath = path.join(dir, fname);
 
-            if (fs.existsSync(localPath)) {
-                try {
-                    const stat = fs.statSync(localPath);
-                    if (stat.size > 0) return this.toRelativePath(localPath);
-                } catch {}
+            const existing = await fs.promises.stat(localPath).catch(() => null);
+            if (existing) {
+                if (existing.size > 0) return this.toRelativePath(localPath);
                 Logger.warn(`[FileStorageService] Corrupted video (empty): ${fname}, will re-download`);
-                try { fs.unlinkSync(localPath); } catch {}
+                await fs.promises.unlink(localPath).catch(() => {});
                 // Fall through to download
             }
 
             const headers: Record<string, string> = {
                 'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
                 'Referer': 'https://chat.zalo.me/',
+                // Boss's videos (the employee machine) need the employee session token
+                ...bossAuthHeaders(videoUrl),
             };
             if (cookiesJson) {
                 const cookieHeader = this.buildCookieHeader(cookiesJson);
@@ -511,8 +590,14 @@ class FileStorageService {
                 timeout: 120000,
                 headers,
                 maxContentLength: 200 * 1024 * 1024, // 200MB max
+                ...(onProgress ? {
+                    onDownloadProgress: (event: { loaded?: number; total?: number }) => {
+                        try { onProgress(Number(event.loaded) || 0, Number(event.total) || 0); } catch {}
+                    },
+                } : {}),
             });
-            fs.writeFileSync(localPath, Buffer.from(response.data));
+            await writeMediaFile(localPath, Buffer.from(response.data));
+            this.noteCloudMediaWrite(localPath);
             Logger.log(`[FileStorageService] Saved video: ${fname}`);
             // Store as relative path (folder-agnostic)
             return this.toRelativePath(localPath);
@@ -528,7 +613,7 @@ class FileStorageService {
     }
 
     /**
-     * Xoá toàn bộ thư mục media của một tài khoản (bao gồm tất cả file con).
+     * Delete the entire media folder of one account (including all its child files).
      */
     public static deleteAccountMedia(zaloId: string): void {
         const accountDir = path.join(this.getBaseDir(), zaloId);
@@ -545,11 +630,17 @@ class FileStorageService {
     }
 
     /**
-     * Xoá các thư mục ngày cũ hơn `olderThanDays` ngày trong thư mục media của tài khoản.
-     * Cấu trúc: {baseDir}/{zaloId}/{YYYY-MM-DD}/files
-     * @returns số lượng thư mục ngày đã xoá
+     * Delete the day folders older than `olderThanDays` days in the account's media folder.
+     * Structure: {baseDir}/{zaloId}/{YYYY-MM-DD}/files
+     * @returns number of day folders deleted
      */
     public static cleanupOldMedia(zaloId: string, olderThanDays: number): number {
+        // Media is stored to R2, AND "free up disk space" is on, AND the account is within the storage scope: only delete files that are verified
+        // on R2 (runs in the background, HEAD before deleting). Files not yet backed up are kept, instead of deleting the whole day folder as before. Returns 0
+        // because nothing is deleted at this point. Otherwise (R2 off, files kept on the machine: the default, or the account is out of scope) → clean up as before.
+        try {
+            if (require('../cloudflare/media').evictOldAccountMedia(zaloId, olderThanDays)) return 0;
+        } catch { /* R2 module error → clean up as before */ }
         const accountDir = path.join(this.getBaseDir(), zaloId);
         if (!fs.existsSync(accountDir)) return 0;
 
@@ -564,7 +655,7 @@ class FileStorageService {
                     const stat = fs.statSync(fullPath);
                     if (!stat.isDirectory()) continue;
 
-                    // Tên thư mục theo format YYYY-MM-DD
+                    // Folder name in the YYYY-MM-DD format
                     const dirDate = new Date(entry + 'T00:00:00');
                     if (isNaN(dirDate.getTime())) continue;
 
@@ -588,7 +679,7 @@ class FileStorageService {
     }
 
     /**
-     * Xóa file local
+     * Delete a local file
      */
     public static deleteFile(filePath: string): void {
         try {

@@ -1,6 +1,19 @@
 import { create } from 'zustand';
 import ipc from '@/lib/ipc';
+import DataAccessor from '@/lib/data/DataAccessor';
+import { useEmployeeStore } from '@/store/employee/employeeStore';
 import type { CreateCalendarEventInput, ErpCalendarEvent } from '../../../models/erp';
+import { withErpDeniedNotice } from './erpStoreHelpers';
+import { tr } from '../../../shared/i18n';
+
+function isEmployee(): boolean {
+  try { return useEmployeeStore.getState().mode === 'employee'; } catch { return false; }
+}
+
+/** The event in the response: IPC `{ success, event }`, REST (employee) `{ success, data: { event } }`. */
+function eventOf(res: any): ErpCalendarEvent | null {
+  return res?.event ?? res?.data?.event ?? null;
+}
 
 interface ErpCalendarState {
   events: ErpCalendarEvent[];
@@ -23,31 +36,46 @@ export const useErpCalendarStore = create<ErpCalendarState>((set, get) => ({
   error: null,
   currentRange: null,
 
+  // Employee: the calendar lives in the owner's machine DB (REST via DataAccessor); IPC on the employee machine reads / writes the local DB (empty, does not
+  // reach the owner's machine, does not emit erp:event to others). Read error → keep the calendar currently shown.
   loadEvents: async (from, to, organizerId) => {
     set({ loading: true, currentRange: { from, to } });
-    const res = await ipc.erp?.calendarListEvents({ from, to, organizerId });
-    if (res?.success) set({ events: res.events, loading: false });
-    else set({ error: res?.error, loading: false });
+    const res: any = isEmployee()
+      ? await DataAccessor.erpCalendarEvents({ from, to, organizerId })
+      : await ipc.erp?.calendarListEvents({ from, to, organizerId });
+    const events = res?.events ?? res?.data?.events;
+    if (res?.success && Array.isArray(events)) set({ events, loading: false, error: null });
+    else set({ error: res?.error || tr('Không tải được lịch'), loading: false });
   },
 
+  // Write command denied for lack of permission (the owner's machine checks the employee's ERP permission) → ERP permission dialog, same as ipc.erp
   createEvent: async (input) => {
-    const res = await ipc.erp?.calendarCreate({ input });
-    if (res?.success && res.event) {
-      set(s => ({ events: reconcileEventForRange(s.events, res.event, s.currentRange) }));
-      return res.event;
+    const res: any = withErpDeniedNotice(isEmployee()
+      ? await DataAccessor.erpCalendarCreate(input)
+      : await ipc.erp?.calendarCreate({ input }));
+    const event = res?.success ? eventOf(res) : null;
+    if (event) {
+      set(s => ({ events: reconcileEventForRange(s.events, event, s.currentRange) }));
+      return event;
     }
     return null;
   },
 
   updateEvent: async (id, patch) => {
-    const res = await ipc.erp?.calendarUpdate({ id, patch });
-    if (res?.success && res.event) {
-      set(s => ({ events: reconcileEventForRange(s.events, res.event, s.currentRange) }));
+    const res: any = withErpDeniedNotice(isEmployee()
+      ? await DataAccessor.erpCalendarUpdate(id, patch)
+      : await ipc.erp?.calendarUpdate({ id, patch }));
+    const event = res?.success ? eventOf(res) : null;
+    if (event) {
+      set(s => ({ events: reconcileEventForRange(s.events, event, s.currentRange) }));
     }
   },
 
   deleteEvent: async (id) => {
-    await ipc.erp?.calendarDelete({ id });
+    const res: any = withErpDeniedNotice(isEmployee()
+      ? await DataAccessor.erpCalendarDelete(id)
+      : await ipc.erp?.calendarDelete({ id }));
+    if (res && res.success === false) return; // Owner's machine refused / connection lost: keep the event
     set(s => ({ events: s.events.filter(e => e.id !== id) }));
   },
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
-import type { AIChatRecipientRequest } from '../../models/aiChatTools';
+import type { AIChatRecipientRequest } from '../../models/ai/aiChatTools';
 
 /** Stage a client-side tool. No message is sent until the popup is submitted. */
 export function createChatZaloTools(

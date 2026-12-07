@@ -7,6 +7,8 @@ import type {
   ErpNoteShare, NoteSharePermission, NoteShareScope,
 } from '../../models/erp';
 import ErpNotificationService from './ErpNotificationService';
+import { erpPersonName } from './erpPeople';
+import { tr } from '../../shared/i18n';
 
 export default class ErpNoteService {
   private static instance: ErpNoteService;
@@ -43,7 +45,7 @@ export default class ErpNoteService {
 
   renameFolderForEmployee(id: number, name: string, employeeId: string): void {
     const folder = this.db().queryOne<ErpNoteFolder>(`SELECT * FROM erp_note_folders WHERE id = ?`, [id]);
-    if (!folder || folder.owner_id !== employeeId) throw new Error('Bạn không có quyền sửa thư mục này');
+    if (!folder || folder.owner_id !== employeeId) throw new Error(tr('Bạn không có quyền sửa thư mục này'));
     this.renameFolder(id, name);
   }
 
@@ -55,7 +57,7 @@ export default class ErpNoteService {
 
   deleteFolderForEmployee(id: number, employeeId: string): void {
     const folder = this.db().queryOne<ErpNoteFolder>(`SELECT * FROM erp_note_folders WHERE id = ?`, [id]);
-    if (!folder || folder.owner_id !== employeeId) throw new Error('Bạn không có quyền xóa thư mục này');
+    if (!folder || folder.owner_id !== employeeId) throw new Error(tr('Bạn không có quyền xóa thư mục này'));
     this.deleteFolder(id);
   }
 
@@ -166,13 +168,23 @@ export default class ErpNoteService {
 
     const note = this.getNote(id)!;
     EventBroadcaster.emit('erp:event:noteUpdated', { noteId: id, note, editorId, visibleEmployeeIds: this.getVisibleEmployeeIdsForNote(note) });
+    if (patch.share_scope !== undefined && patch.share_scope !== existing.share_scope) {
+      // Scope changed: people who LOSE the view right (e.g. workspace → private) do not receive noteUpdated (which has the content); they get
+      // noteShared (no content), which both the old and new viewers receive, so each machine reloads the list by permission
+      this.emitNoteAudienceChanged(existing, note.share_scope, this.listShares(id), editorId, this.getVisibleEmployeeIdsForNote(existing));
+    }
     return note;
   }
 
   updateNoteForEmployee(id: string, patch: UpdateNoteInput, editorId: string): ErpNote {
     const permission = this.getNotePermission(id, editorId);
     if (!permission || (permission !== 'owner' && permission !== 'edit')) {
-      throw new Error('Bạn không có quyền sửa note này');
+      throw new Error(tr('Bạn không có quyền sửa note này'));
+    }
+    if (patch.share_scope !== undefined) {
+      // Only the author can change the sharing scope (as with shareNote): before, someone with edit rights on a shared note could open it to the whole workspace
+      if (permission !== 'owner') throw new Error(tr('Chỉ người tạo mới có thể đổi phạm vi chia sẻ note'));
+      if (!['private', 'workspace', 'custom'].includes(String(patch.share_scope))) throw new Error(tr('share_scope: không hợp lệ'));
     }
     return this.updateNote(id, patch, editorId);
   }
@@ -190,12 +202,18 @@ export default class ErpNoteService {
       this.db().run(`DELETE FROM erp_note_shares WHERE note_id = ?`, [id]);
       this.db().run(`DELETE FROM erp_notes WHERE id = ?`, [id]);
     });
-    EventBroadcaster.emit('erp:event:noteDeleted', { noteId: id, visibleEmployeeIds });
+    // scope: a workspace-scope note (empty visibleEmployeeIds = everyone) → the relay sends it to every employee; before, the payload
+    // with no scope → only the Boss receives it; employees still see the deleted note
+    EventBroadcaster.emit('erp:event:noteDeleted', {
+      noteId: id,
+      visibleEmployeeIds,
+      ...(note ? { scope: note.share_scope, authorId: note.author_id } : {}),
+    });
   }
 
   deleteNoteForEmployee(id: string, actorId: string): void {
     const permission = this.getNotePermission(id, actorId);
-    if (permission !== 'owner') throw new Error('Bạn không có quyền xóa note này');
+    if (permission !== 'owner') throw new Error(tr('Bạn không có quyền xóa note này'));
     this.deleteNote(id);
   }
 
@@ -219,12 +237,23 @@ export default class ErpNoteService {
   ): void {
     const now = Date.now();
     const note = this.db().queryOne<ErpNote>(`SELECT * FROM erp_notes WHERE id = ?`, [noteId]);
-    if (!note) throw new Error('Không tìm thấy ghi chú');
-    if (note.author_id !== actorId) throw new Error('Chỉ người tạo mới có thể chia sẻ note');
+    if (!note) throw new Error(tr('Không tìm thấy ghi chú'));
+    if (note.author_id !== actorId) throw new Error(tr('Chỉ người tạo mới có thể chia sẻ note'));
+    // Normalise: the permission is only 'read' / 'edit' (before, the string sent was stored as is: 'owner' for someone given sharing rights
+    // could delete the note), deduplicate, drop the author themselves
+    const nextShares = new Map<string, NoteSharePermission>();
+    for (const s of Array.isArray(shares) ? shares : []) {
+      const employeeId = typeof s?.employeeId === 'string' ? s.employeeId.trim() : '';
+      if (!employeeId || employeeId === note.author_id) continue;
+      nextShares.set(employeeId, s.permission === 'edit' ? 'edit' : 'read');
+    }
+    const cleanShares = [...nextShares].map(([employeeId, permission]) => ({ employeeId, permission }));
+    const previousShares = this.listShares(noteId);
+    const previousPermission = new Map<string, string>(previousShares.map(share => [share.employee_id, share.permission] as [string, string]));
+    const previousVisible = this.getVisibleEmployeeIdsForNote(note);
     this.db().transaction(() => {
       this.db().run(`DELETE FROM erp_note_shares WHERE note_id = ?`, [noteId]);
-      for (const s of shares) {
-        if (!s.employeeId) continue;
+      for (const s of cleanShares) {
         this.db().run(
           `INSERT OR REPLACE INTO erp_note_shares (note_id, employee_id, permission) VALUES (?,?,?)`,
           [noteId, s.employeeId, s.permission]
@@ -235,26 +264,44 @@ export default class ErpNoteService {
         [scope, now, noteId]
       );
     });
-    // Notify recipients
-    for (const s of shares) {
-      if (s.employeeId && s.employeeId !== actorId) {
-        try {
-          ErpNotificationService.getInstance().notify(
-            s.employeeId, 'note_shared',
-            `Ghi chú được chia sẻ: ${note.title}`,
-            `Bởi ${actorId} - quyền: ${s.permission}`,
-            `erp://note/${noteId}`,
-            { noteId, permission: s.permission, channels: ['toast'] }
-          );
-        } catch (err: any) { Logger.warn(`[ErpNoteService] share notify: ${err.message}`); }
-      }
+    // Notify NEW recipients (or a permission change); saving the sharing setting does not resend to people who were already shared with
+    for (const s of cleanShares) {
+      if (s.employeeId === actorId || previousPermission.get(s.employeeId) === s.permission) continue;
+      try {
+        ErpNotificationService.getInstance().notify(
+          s.employeeId, 'note_shared',
+          tr('Ghi chú được chia sẻ: {{title}}', { title: note.title }),
+          tr('Bởi {{v1}} · {{v2}}', { v1: erpPersonName(actorId), v2: s.permission === 'edit' ? tr('Được sửa') : tr('Chỉ xem') }),
+          `erp://note/${noteId}`,
+          { noteId, permission: s.permission, channels: ['toast'] }
+        );
+      } catch (err: any) { Logger.warn(`[ErpNoteService] share notify: ${err.message}`); }
     }
+    this.emitNoteAudienceChanged(
+      note, scope, cleanShares.map(s => ({ employee_id: s.employeeId, permission: s.permission })), actorId, previousVisible,
+    );
+  }
+
+  /**
+   * erp:event:noteShared (carries no note content): both OLD and NEW viewers receive it to reload the list by permission,
+   * people who were just un-shared / a narrowed scope drop the note from their list. `previousScope` = 'workspace' → the relay sends it to every
+   * employee (relayAudience). Before, only the current viewers received it → people who lost the permission still saw the note until they reloaded.
+   */
+  private emitNoteAudienceChanged(
+    before: ErpNote,
+    scope: NoteShareScope,
+    shares: Array<{ employee_id: string; permission?: string }>,
+    actorId: string,
+    previousVisible: string[],
+  ): void {
+    const nextVisible = this.getVisibleEmployeeIdsForNote({ ...before, share_scope: scope });
     EventBroadcaster.emit('erp:event:noteShared', {
-      noteId,
+      noteId: before.id,
       scope,
-      shares,
-      authorId: actorId,
-      visibleEmployeeIds: this.getVisibleEmployeeIdsForNote({ ...note, share_scope: scope }),
+      previousScope: before.share_scope,
+      shares: shares.map(share => ({ employeeId: share.employee_id, permission: share.permission })),
+      authorId: before.author_id || actorId,
+      visibleEmployeeIds: Array.from(new Set([...previousVisible, ...nextVisible])),
     });
   }
 
@@ -290,6 +337,22 @@ export default class ErpNoteService {
     this.db().run(`DELETE FROM erp_note_tag_map WHERE note_id = ? AND tag_id = ?`, [noteId, tagId]);
   }
 
+  /** Adding / removing tags needs the edit right on the note (author / shared with edit rights); before, it was checked against any note id. */
+  addTagToNoteForEmployee(noteId: string, tagId: number, employeeId: string): void {
+    this.requireNoteEdit(noteId, employeeId);
+    this.addTagToNote(noteId, tagId);
+  }
+
+  removeTagFromNoteForEmployee(noteId: string, tagId: number, employeeId: string): void {
+    this.requireNoteEdit(noteId, employeeId);
+    this.removeTagFromNote(noteId, tagId);
+  }
+
+  private requireNoteEdit(noteId: string, employeeId: string): void {
+    const permission = this.getNotePermission(noteId, employeeId);
+    if (permission !== 'owner' && permission !== 'edit') throw new Error(tr('Bạn không có quyền sửa note này'));
+  }
+
   // ─── Versions ─────────────────────────────────────────────────────────────
 
   listVersions(noteId: string): ErpNoteVersion[] {
@@ -315,7 +378,7 @@ export default class ErpNoteService {
     if (!version) throw new Error('Version not found');
     const permission = this.getNotePermission(version.note_id, editorId);
     if (!permission || (permission !== 'owner' && permission !== 'edit')) {
-      throw new Error('Bạn không có quyền khôi phục phiên bản của note này');
+      throw new Error(tr('Bạn không có quyền khôi phục phiên bản của note này'));
     }
     return this.restoreVersion(versionId, editorId);
   }

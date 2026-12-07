@@ -1,8 +1,15 @@
+/**
+ * BulkImportGroupsModal — LOCAL-ONLY build.
+ * Member counting uses the local Zalo API (getGroupLinkInfo, paginated) instead of the deplaoapp.com scan, and imported
+ * groups + members are saved to the local DB instead of being submitted to the cloud shared-group library.
+ */
 import React, { useState, useCallback, useRef } from 'react';
 import ipc, { buildZaloAuth } from '@/lib/ipc';
-import { useAccountStore } from '@/store/accountStore';
+import { useAccountStore } from '@/store/accounts/accountStore';
 import DataAccessor from '@/lib/data/DataAccessor';
-import { DEFAULT_CATEGORIES, type SharedGroupCategory } from '@/lib/backendService';
+import { DEFAULT_CATEGORIES, type SharedGroupCategory } from '@/lib/crm/backendService';
+import { tr, appLocale } from '../../../../shared/i18n';
+import { trx } from '@/lib/i18n/trx';
 
 // ─── Icons ──────────────────────────────────────────────────────────────────
 
@@ -34,11 +41,11 @@ const CloseIcon = (
 // ─── Category Mapping ────────────────────────────────────────────────────────
 
 const CATEGORY_MAP: Record<string, number> = {
-  // 3 nhóm mới
+  // 3 new groups
   'game sạch': 18, 'game bẩn': 18, 'game': 18,
   'crypto coin trade': 19, 'crypto': 19, 'coin': 19, 'trade': 19,
   'tạp hóa': 20,
-  // Map vào category có sẵn
+  // Map into an existing category
   'thời trang': 8, 'mẹ và bé': 11, 'bđs': 2, 'bất động sản': 2,
   'làm đẹp': 9, 'nước hoa': 9, 'gia dụng': 12, 'nội thất': 12,
   'đồ chơi': 99, 'maketing. mmo': 4, 'marketing': 4, 'mmo': 4,
@@ -171,7 +178,7 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
     const colLinhVuc = findCol('lĩnh vực', 'linh vuc');
 
     if (!colLink) {
-      alert('Không tìm thấy cột "Link Nhóm Zalo" trong CSV');
+      alert(tr('Không tìm thấy cột "Link Nhóm Zalo" trong CSV'));
       return;
     }
 
@@ -184,7 +191,7 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
         csvName: colTen ? row[colTen] || '' : '',
         lineVuc: colLinhVuc ? row[colLinhVuc] || '' : '',
         status: (groupId ? 'pending' : 'skipped') as 'pending' | 'skipped',
-        error: groupId ? undefined : 'Link không hợp lệ',
+        error: groupId ? undefined : tr('Link không hợp lệ'),
       };
     }).filter(g => g.groupId); // Only keep valid groups
 
@@ -196,7 +203,7 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
   const handleStartImport = useCallback(async () => {
     const acc = useAccountStore.getState().getActiveAccount();
     if (!acc) {
-      alert('Không tìm thấy tài khoản Zalo đang đăng nhập');
+      alert(tr('Không tìm thấy tài khoản Zalo đang đăng nhập'));
       return;
     }
 
@@ -210,14 +217,14 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
 
     for (let i = 0; i < groups.length; i++) {
       const group = groups[i];
-      setProgress({ current: i + 1, total: groups.length, phase: `Đang tra cứu: ${group.csvName || group.groupId}` });
+      setProgress({ current: i + 1, total: groups.length, phase: tr('Đang tra cứu: {{v1}}', { v1: group.csvName || group.groupId }) });
 
       // Flow (local-only): Join nhóm → getGroupLinkInfo phân trang → Lưu vào DB local
       try {
         const linkUrl = group.link.startsWith('http') ? group.link : `https://zalo.me/g/${group.groupId}`;
 
-        // Step 1: Join nhóm (để có quyền truy cập)
-        setProgress({ current: i + 1, total: groups.length, phase: `Đang tham gia: ${group.csvName || group.groupId}` });
+        // Step 1: Join the group (to get access)
+        setProgress({ current: i + 1, total: groups.length, phase: tr('Đang tham gia: {{v1}}', { v1: group.csvName || group.groupId }) });
         let joinedGroupId = '';
 
         try {
@@ -228,12 +235,12 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
             group.avatar = joinRes.response.fullAvt || joinRes.response.avt || '';
           }
         } catch (joinErr: any) {
-          // Có thể đã là thành viên hoặc nhóm không tồn tại → tiếp tục
+          // Might already be a member, or the group does not exist → continue
           console.log(`[BulkImport] Join error for ${group.groupId}:`, joinErr.message);
         }
 
         // Step 2: LOCAL — getGroupLinkInfo phân trang để lấy thành viên (thay cloud scan)
-        setProgress({ current: i + 1, total: groups.length, phase: `Đang quét: ${group.csvName || group.groupId}` });
+        setProgress({ current: i + 1, total: groups.length, phase: tr('Đang quét: {{v1}}', { v1: group.csvName || group.groupId }) });
 
         let numericGroupId = joinedGroupId || '';
         let groupName = '';
@@ -301,14 +308,14 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
         // Filter by min members
         if (memberCount < minMembers) {
           group.status = 'skipped';
-          group.error = memberCount > 0 ? `Chỉ có ${memberCount} thành viên (< ${minMembers})` : 'Không lấy được số thành viên';
+          group.error = memberCount > 0 ? tr('Chỉ có {{memberCount}} thành viên (< {{minMembers}})', { memberCount, minMembers }) : tr('Không lấy được số thành viên');
           skippedCount++;
         } else {
           // Lưu local vào DB (thay submit cloud)
           try {
             if (!/^\d+$/.test(finalGroupId)) {
               group.status = 'error';
-              group.error = `group_id "${finalGroupId}" không hợp lệ (phải là số)`;
+              group.error = tr('group_id "{{finalGroupId}}" không hợp lệ (phải là số)', { finalGroupId });
               errorCount++;
             } else {
               // Save group contact
@@ -341,7 +348,7 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
 
       // Update state for re-render
       setGroups([...groups]);
-      await sleep(30000); // Rate limit 30s giữa mỗi nhóm để tránh bị chặn
+      await sleep(30000); // 30 s rate limit between groups to avoid being blocked
     }
 
     setResult({ success: successCount, error: errorCount, skipped: skippedCount });
@@ -353,11 +360,11 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
   // ── Render ────────────────────────────────────────────────────────────────
   return (
     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={onClose}>
-      <div className="bg-gray-800 border border-gray-600 rounded-2xl w-full max-w-[640px] max-h-[85vh] shadow-2xl flex flex-col overflow-hidden"
+      <div className="bg-card border border-input rounded-2xl w-full max-w-[640px] max-h-[85vh] shadow-2xl flex flex-col overflow-hidden"
         onClick={e => e.stopPropagation()}>
 
         {/* Header */}
-        <div className="flex items-center gap-3 px-6 py-4 border-b border-gray-700 flex-shrink-0">
+        <div className="flex items-center gap-3 px-6 py-4 border-b border-border flex-shrink-0">
           <div className="w-10 h-10 rounded-xl bg-blue-500/15 border border-blue-500/30 flex items-center justify-center flex-shrink-0">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" strokeWidth="2.5">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
@@ -365,15 +372,15 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
             </svg>
           </div>
           <div className="flex-1">
-            <h3 className="font-semibold text-white text-sm">Nhập hàng loạt nhóm Zalo</h3>
-            <p className="text-xs text-gray-400 mt-0.5">
-              {step === 'upload' && 'Chọn file CSV chứa danh sách nhóm'}
-              {step === 'preview' && `${groups.length} nhóm hợp lệ sẽ được xử lý`}
-              {step === 'importing' && `Đang xử lý ${progress.current}/${progress.total}...`}
-              {step === 'result' && 'Hoàn tất'}
+            <h3 className="font-semibold text-foreground text-sm">{tr('Nhập hàng loạt nhóm Zalo')}</h3>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              {step === 'upload' && tr('Chọn file CSV chứa danh sách nhóm')}
+              {step === 'preview' && tr('{{count}} nhóm hợp lệ sẽ được xử lý', { count: groups.length })}
+              {step === 'importing' && tr('Đang xử lý {{current}}/{{total}}...', { current: progress.current, total: progress.total })}
+              {step === 'result' && tr('Hoàn tất')}
             </p>
           </div>
-          <button onClick={onClose} className="text-gray-500 hover:text-gray-300 transition-colors p-1">
+          <button onClick={onClose} className="text-subtle-foreground hover:text-foreground/80 transition-colors p-1">
             {CloseIcon}
           </button>
         </div>
@@ -386,11 +393,11 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
             <div className="space-y-4">
               <div
                 onClick={() => fileInputRef.current?.click()}
-                className="border-2 border-dashed border-gray-600 hover:border-blue-500 rounded-xl p-8 text-center cursor-pointer transition-colors"
+                className="border-2 border-dashed border-input hover:border-blue-500 rounded-xl p-8 text-center cursor-pointer transition-colors"
               >
-                <div className="text-gray-400 mb-3">{UploadIcon}</div>
-                <p className="text-sm text-gray-300 font-medium">Chọn file CSV</p>
-                <p className="text-xs text-gray-500 mt-1">hoặc kéo thả file vào đây</p>
+                <div className="text-muted-foreground mb-3">{UploadIcon}</div>
+                <p className="text-sm text-foreground/80 font-medium">{tr('Chọn file CSV')}</p>
+                <p className="text-xs text-subtle-foreground mt-1">{tr('hoặc kéo thả file vào đây')}</p>
               </div>
               <input
                 ref={fileInputRef}
@@ -400,11 +407,11 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
                 className="hidden"
               />
 
-              <div className="text-xs text-gray-500 space-y-1">
-                <p className="font-medium text-gray-400">CSV cần có cột:</p>
-                <p>• <span className="text-gray-300">Link Nhóm Zalo</span> (bắt buộc) — https://zalo.me/g/xxx</p>
-                <p>• <span className="text-gray-300">Tên Nhóm Zalo</span> (tùy chọn)</p>
-                <p>• <span className="text-gray-300">Lĩnh Vực</span> (tùy chọn) — để map category</p>
+              <div className="text-xs text-subtle-foreground space-y-1">
+                <p className="font-medium text-muted-foreground">{tr('CSV cần có cột:')}</p>
+                <p>{trx('• <0>Link Nhóm Zalo</0> (bắt buộc) — https://zalo.me/g/xxx', { 0: <span className="text-foreground/80" /> })}</p>
+                <p>{trx('• <0>Tên Nhóm Zalo</0> (tùy chọn)', { 0: <span className="text-foreground/80" /> })}</p>
+                <p>{trx('• <0>Lĩnh Vực</0> (tùy chọn) — để map category', { 0: <span className="text-foreground/80" /> })}</p>
               </div>
             </div>
           )}
@@ -414,46 +421,46 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
             <div className="space-y-4">
               {/* Stats */}
               <div className="flex gap-3 text-xs">
-                <div className="flex-1 bg-gray-700/50 rounded-lg p-3 text-center">
-                  <p className="text-lg font-bold text-white">{groups.length}</p>
-                  <p className="text-gray-400">Nhóm hợp lệ</p>
+                <div className="flex-1 bg-muted/50 rounded-lg p-3 text-center">
+                  <p className="text-lg font-bold text-foreground">{groups.length}</p>
+                  <p className="text-muted-foreground">{tr('Nhóm hợp lệ')}</p>
                 </div>
-                <div className="flex-1 bg-gray-700/50 rounded-lg p-3 text-center">
-                  <p className="text-lg font-bold text-gray-500">{minMembers}</p>
-                  <p className="text-gray-400">Tối thiểu TV</p>
+                <div className="flex-1 bg-muted/50 rounded-lg p-3 text-center">
+                  <p className="text-lg font-bold text-subtle-foreground">{minMembers}</p>
+                  <p className="text-muted-foreground">{tr('Tối thiểu TV')}</p>
                 </div>
               </div>
 
               {/* Min members input */}
               <div className="flex items-center gap-2">
-                <label className="text-xs text-gray-400 whitespace-nowrap">Tối thiểu thành viên:</label>
+                <label className="text-xs text-muted-foreground whitespace-nowrap">{tr('Tối thiểu thành viên:')}</label>
                 <input
                   type="number"
                   value={minMembers}
                   onChange={e => setMinMembers(parseInt(e.target.value) || 0)}
-                  className="w-20 bg-gray-700 border border-gray-600 rounded-lg px-2 py-1.5 text-xs text-white text-center focus:outline-none focus:border-blue-500"
+                  className="w-20 bg-muted border border-input rounded-lg px-2 py-1.5 text-xs text-foreground text-center focus:outline-none focus:border-blue-500"
                 />
               </div>
 
               {/* Group list preview */}
-              <div className="max-h-[300px] overflow-y-auto border border-gray-700 rounded-xl">
+              <div className="max-h-[300px] overflow-y-auto border border-border rounded-xl">
                 {groups.slice(0, 20).map((g, i) => (
-                  <div key={i} className="flex items-center gap-2 px-3 py-2 border-b border-gray-700/50 last:border-0">
-                    <span className="text-xs text-gray-500 w-6 text-right">{i + 1}</span>
+                  <div key={i} className="flex items-center gap-2 px-3 py-2 border-b border-border/50 last:border-0">
+                    <span className="text-xs text-subtle-foreground w-6 text-right">{i + 1}</span>
                     <div className="flex-1 min-w-0">
-                      <p className="text-xs text-white truncate">{g.csvName || g.groupId}</p>
-                      <p className="text-[10px] text-gray-500 truncate">{g.link}</p>
+                      <p className="text-xs text-foreground truncate">{g.csvName || g.groupId}</p>
+                      <p className="text-[10px] text-subtle-foreground truncate">{g.link}</p>
                     </div>
                     {g.lineVuc && (
-                      <span className="text-[10px] bg-gray-700 text-gray-400 px-1.5 py-0.5 rounded flex-shrink-0">
+                      <span className="text-[10px] bg-muted text-muted-foreground px-1.5 py-0.5 rounded flex-shrink-0">
                         {g.lineVuc}
                       </span>
                     )}
                   </div>
                 ))}
                 {groups.length > 20 && (
-                  <div className="px-3 py-2 text-center text-xs text-gray-500">
-                    ... và {groups.length - 20} nhóm nữa
+                  <div className="px-3 py-2 text-center text-xs text-subtle-foreground">
+                    {trx('... và {{v1}} nhóm nữa', { v1: groups.length - 20 })}
                   </div>
                 )}
               </div>
@@ -464,7 +471,7 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
           {step === 'importing' && (
             <div className="space-y-4">
               {/* Progress bar */}
-              <div className="w-full bg-gray-700 rounded-full h-2.5">
+              <div className="w-full bg-muted rounded-full h-2.5">
                 <div
                   className="bg-blue-500 h-2.5 rounded-full transition-all duration-300"
                   style={{ width: `${(progress.current / progress.total) * 100}%` }}
@@ -472,10 +479,10 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
               </div>
 
               <div className="text-center">
-                <p className="text-sm text-white font-medium">
+                <p className="text-sm text-foreground font-medium">
                   {progress.current}/{progress.total}
                 </p>
-                <p className="text-xs text-gray-400 mt-1">{progress.phase}</p>
+                <p className="text-xs text-muted-foreground mt-1">{progress.phase}</p>
               </div>
 
               {/* Live results */}
@@ -485,13 +492,13 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
                     {g.status === 'success' && <span className="text-green-400">✅</span>}
                     {g.status === 'error' && <span className="text-red-400">❌</span>}
                     {g.status === 'skipped' && <span className="text-yellow-400">⏭️</span>}
-                    <span className="text-gray-300 truncate flex-1">
+                    <span className="text-foreground/80 truncate flex-1">
                       {g.resolvedName || g.csvName || g.groupId}
                     </span>
                     {g.memberCount !== undefined && (
-                      <span className="text-gray-500">{g.memberCount.toLocaleString('vi-VN')} TV</span>
+                      <span className="text-subtle-foreground">{trx('{{v1}} TV', { v1: g.memberCount.toLocaleString(appLocale()) })}</span>
                     )}
-                    {g.error && <span className="text-gray-500 text-[10px] truncate max-w-[150px]">{g.error}</span>}
+                    {g.error && <span className="text-subtle-foreground text-[10px] truncate max-w-[150px]">{g.error}</span>}
                   </div>
                 ))}
               </div>
@@ -506,42 +513,42 @@ export default function BulkImportGroupsModal({ pageId, onClose, onImported }: B
                   {CheckIcon}
                 </div>
                 <div>
-                  <p className="text-sm text-green-400 font-semibold">Hoàn tất!</p>
+                  <p className="text-sm text-green-400 font-semibold">{tr('Hoàn tất!')}</p>
                 </div>
               </div>
 
               <div className="grid grid-cols-3 gap-3 text-center text-xs">
                 <div className="bg-green-500/10 rounded-lg p-3">
                   <p className="text-lg font-bold text-green-400">{result.success}</p>
-                  <p className="text-gray-400">Thành công</p>
+                  <p className="text-muted-foreground">{tr('Thành công')}</p>
                 </div>
                 <div className="bg-red-500/10 rounded-lg p-3">
                   <p className="text-lg font-bold text-red-400">{result.error}</p>
-                  <p className="text-gray-400">Lỗi</p>
+                  <p className="text-muted-foreground">{tr('Lỗi')}</p>
                 </div>
                 <div className="bg-yellow-500/10 rounded-lg p-3">
                   <p className="text-lg font-bold text-yellow-400">{result.skipped}</p>
-                  <p className="text-gray-400">Bỏ qua</p>
+                  <p className="text-muted-foreground">{tr('Bỏ qua')}</p>
                 </div>
               </div>
 
-              <p className="text-xs text-gray-400 text-center">
-                Nhóm đã import sẽ có trạng thái "chờ duyệt" trên admin.
+              <p className="text-xs text-muted-foreground text-center">
+                {tr('Nhóm và thành viên đã được lưu vào dữ liệu trên máy.')}
               </p>
             </div>
           )}
         </div>
 
         {/* Actions */}
-        <div className="flex gap-2 px-6 py-4 border-t border-gray-700 flex-shrink-0">
+        <div className="flex gap-2 px-6 py-4 border-t border-border flex-shrink-0">
           <button onClick={onClose}
-            className="flex-1 py-2.5 rounded-xl bg-gray-700 text-gray-300 text-sm hover:bg-gray-600 transition-colors">
-            {step === 'result' ? 'Đóng' : 'Hủy'}
+            className="flex-1 py-2.5 rounded-xl bg-muted text-foreground/80 text-sm hover:bg-accent transition-colors">
+            {step === 'result' ? tr('Đóng') : tr('Hủy')}
           </button>
           {step === 'preview' && (
             <button onClick={handleStartImport}
               className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2">
-              🚀 Bắt đầu nhập ({groups.length} nhóm)
+              {trx('🚀 Bắt đầu nhập ({{count}} nhóm)', { count: groups.length })}
             </button>
           )}
         </div>

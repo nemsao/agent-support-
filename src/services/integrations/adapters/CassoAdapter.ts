@@ -1,15 +1,32 @@
 import axios from 'axios';
 import { IntegrationAdapter, TestResult } from '../IntegrationAdapter';
+import {
+  ParsedPayment, WebhookAuthResult, WebhookCapableAdapter, WebhookRequest, parseCassoPayload, parseWebhookBody,
+  verifyCassoWebhook,
+} from '../paymentWebhook';
+import { tr } from '../../../shared/i18n';
 
 /**
  * Casso payment webhook adapter.
  * Credentials required: apiKey
- * Optional: secretKey (for webhook signature validation)
- * Docs: https://casso.vn/docs
+ * Optional: secretKey = the "Key bảo mật" (security key) of the Webhook V2 integration (or the old Webhook). With a key → webhooks must have a valid signature.
+ * Docs: https://developer.casso.vn
  */
-export class CassoAdapter extends IntegrationAdapter {
+export class CassoAdapter extends IntegrationAdapter implements WebhookCapableAdapter {
   readonly type = 'casso';
   readonly name = 'Casso';
+
+  hasWebhookSecret(): boolean {
+    return !!String(this.config.credentials.secretKey || '').trim();
+  }
+
+  verifyWebhook(req: WebhookRequest): WebhookAuthResult {
+    return verifyCassoWebhook(req, this.config.credentials.secretKey);
+  }
+
+  parseWebhook(body: any): ParsedPayment[] {
+    return parseCassoPayload(body);
+  }
 
   private getHeaders() {
     return { Authorization: `apikey ${this.config.credentials.apiKey}` };
@@ -22,9 +39,9 @@ export class CassoAdapter extends IntegrationAdapter {
         timeout: 10000,
       });
       const name = res.data?.data?.fullname || res.data?.data?.business_name || 'Casso';
-      return { success: true, message: `Kết nối Casso thành công - tài khoản: ${name}` };
+      return { success: true, message: tr('Kết nối Casso thành công - tài khoản: {{name}}', { name }) };
     } catch (e: any) {
-      return { success: false, message: `Lỗi kết nối Casso: ${e.response?.data?.error || e.message}` };
+      return { success: false, message: tr('Lỗi kết nối Casso: {{v1}}', { v1: e.response?.data?.error || e.message }) };
     }
   }
 
@@ -53,22 +70,16 @@ export class CassoAdapter extends IntegrationAdapter {
       }
 
       case 'handleWebhook': {
-        // Validate HMAC signature if secretKey is configured
-        const { secretKey } = this.config.credentials;
-        if (secretKey && params.signature) {
-          const crypto = require('crypto');
-          const computed = crypto.createHmac('sha256', secretKey)
-            .update(JSON.stringify(params.body)).digest('hex');
-          if (computed !== params.signature) {
-            throw new Error('Webhook signature không hợp lệ');
-          }
-        }
-        const records: any[] = params.body?.data || (params.body ? [params.body] : []);
-        return { valid: true, transactions: records };
+        // Same as the webhook server: params.headers + params.rawBody (the original body string); if a key is set, a valid signature is required.
+        const rawBody = Buffer.from(typeof params.rawBody === 'string' ? params.rawBody : JSON.stringify(params.body ?? {}), 'utf8');
+        const body = parseWebhookBody(rawBody);
+        const auth = this.verifyWebhook({ headers: params.headers || {}, rawBody, body });
+        if (auth.ok === false) throw new Error(tr('Webhook Casso không hợp lệ: {{message}}', { message: auth.message }));
+        return { valid: true, verified: auth.method !== 'none', transactions: this.parseWebhook(body).map(p => p.raw) };
       }
 
       default:
-        throw new Error(`Casso không hỗ trợ action: ${action}`);
+        throw new Error(tr('Casso không hỗ trợ action: {{action}}', { action }));
     }
   }
 }

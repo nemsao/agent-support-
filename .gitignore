@@ -10,10 +10,16 @@ agents/
 .env.local
 .env.production
 *.log
+data/*
 .DS_Store
 tmp/
-docs/
+docs/*
+!docs/fbchat-v*-vendor-manifest.json
+scripts/*
 .vscode/
-
-# Cloned mautrix/meta fork (see src/bridge-e2ee/go.mod)
-src/bridge-e2ee/meta/
+src/__tests__/*
+src/.tmp-go-build-cache/*
+.gitmodules
+examples
+CLAUDE.md
+ds-preview.html

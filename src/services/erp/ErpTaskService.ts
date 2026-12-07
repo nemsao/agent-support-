@@ -1,3 +1,4 @@
+import * as path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import DatabaseService from '../database/DatabaseService';
 import EventBroadcaster from '../event/EventBroadcaster';
@@ -9,6 +10,9 @@ import type {
   ErpTaskPriority, ErpTaskStatus, ErpChecklistItem, ErpComment, TaskInboxFilter, TaskAttachmentInput,
 } from '../../models/erp';
 import ErpNotificationService from './ErpNotificationService';
+import { erpPersonName } from './erpPeople';
+import { erpWhenText } from '../../shared/erp/erpNotifyText';
+import { tr } from '../../shared/i18n';
 
 export default class ErpTaskService {
   private static instance: ErpTaskService;
@@ -188,6 +192,25 @@ export default class ErpTaskService {
     };
   }
 
+  /** Current assignee (checks the right to assign when it changes). */
+  getTaskAssignees(taskId: string): string[] {
+    return this.db().query<{ employee_id: string }>(
+      `SELECT employee_id FROM erp_task_assignees WHERE task_id = ?`, [taskId]
+    ).map(r => String(r.employee_id)).filter(Boolean);
+  }
+
+  /** Task creator (undefined = no task). */
+  getTaskReporterId(taskId: string): string | undefined {
+    const row = this.db().queryOne<{ reporter_id: string | null }>(`SELECT reporter_id FROM erp_tasks WHERE id = ?`, [taskId]);
+    return row ? String(row.reporter_id ?? '') : undefined;
+  }
+
+  /** Comment author (undefined = no comment). */
+  getCommentAuthorId(commentId: number): string | undefined {
+    const row = this.db().queryOne<{ author_id: string | null }>(`SELECT author_id FROM erp_task_comments WHERE id = ?`, [commentId]);
+    return row ? String(row.author_id ?? '') : undefined;
+  }
+
   // ─── Watchers (Phase 2) ───────────────────────────────────────────────────
 
   addWatcher(taskId: string, employeeId: string): void {
@@ -208,13 +231,13 @@ export default class ErpTaskService {
   // ─── Dependencies (Phase 2) ───────────────────────────────────────────────
 
   addDependency(taskId: string, dependsOnId: string, type: 'FS' | 'SS' | 'FF' | 'SF' = 'FS'): void {
-    if (taskId === dependsOnId) throw new Error('Task không thể phụ thuộc chính nó');
+    if (taskId === dependsOnId) throw new Error(tr('Task không thể phụ thuộc chính nó'));
     // Acyclic check: BFS from dependsOnId, fail if we reach taskId
     const visited = new Set<string>();
     const queue = [dependsOnId];
     while (queue.length) {
       const cur = queue.shift()!;
-      if (cur === taskId) throw new Error('Phụ thuộc tạo vòng lặp');
+      if (cur === taskId) throw new Error(tr('Phụ thuộc tạo vòng lặp'));
       if (visited.has(cur)) continue;
       visited.add(cur);
       const next = this.db().query<any>(
@@ -249,7 +272,7 @@ export default class ErpTaskService {
     );
     if (blockers.length) {
       const titles = blockers.map(b => b.title).slice(0, 3).join(', ');
-      throw new Error(`Task bị chặn bởi: ${titles}${blockers.length > 3 ? '…' : ''}`);
+      throw new Error(tr('Task bị chặn bởi: {{titles}}{{v1}}', { titles, v1: blockers.length > 3 ? '…' : '' }));
     }
   }
 
@@ -289,23 +312,31 @@ export default class ErpTaskService {
     EventBroadcaster.emit('erp:event:taskCreated', { task });
 
     // Notify only explicit assignees (not auto-self-assigned reporter).
-    if (input.assignees?.length) {
-      for (const empId of input.assignees) {
-        if (empId && empId !== reporterId) {
-          try {
-            ErpNotificationService.getInstance().notify(
-              empId, 'task_assigned',
-              `Bạn được giao task: ${input.title}`,
-              `Được giao bởi ${reporterId}`,
-              `erp://task/${id}`,
-            );
-          } catch (err: any) {
-            Logger.warn(`[ErpTaskService] notify assignee ${empId} failed: ${err.message}`);
-          }
-        }
+    this._notifyAssigned(id, input.title, input.due_date, input.assignees ?? [], new Set(), reporterId);
+    return task;
+  }
+
+  /**
+   * Notify the NEW assignees (task created, assignee changed): skip the assigner and the people already assigned before.
+   * "Giao bởi Lan · Hạn: 17:00 31/10" (Assigned by Lan · Due: 17:00 31/10). Before, it only notified when the task was created (re-assigning notified nobody) and printed the assigner's id.
+   */
+  private _notifyAssigned(
+    taskId: string, title: string, dueDate: number | null | undefined, employeeIds: string[],
+    previous: ReadonlySet<string>, actorId: string,
+  ): void {
+    const fresh = Array.from(new Set(employeeIds.filter(Boolean))).filter(empId => empId !== actorId && !previous.has(empId));
+    if (!fresh.length) return;
+    const body = [
+      tr('Giao bởi {{v1}}', { v1: erpPersonName(actorId) }),
+      dueDate ? tr('Hạn: {{v1}}', { v1: erpWhenText(Number(dueDate), false, Date.now()) }) : '',
+    ].filter(Boolean).join(' · ');
+    for (const empId of fresh) {
+      try {
+        ErpNotificationService.getInstance().notify(empId, 'task_assigned', tr('Bạn được giao task: {{title}}', { title }), body, `erp://task/${taskId}`);
+      } catch (err: any) {
+        Logger.warn(`[ErpTaskService] notify assignee ${empId} failed: ${err.message}`);
       }
     }
-    return task;
   }
 
   updateTask(id: string, patch: UpdateTaskInput, actorId: string): ErpTask {
@@ -332,6 +363,9 @@ export default class ErpTaskService {
     if (patch.status === 'done') {
       this._assertDependenciesSatisfied(id);
     }
+
+    // Assignee before the change: only notify the newly assigned people
+    const previousAssignees = patch.assignees !== undefined ? new Set(this.getTaskAssignees(id)) : null;
 
     this.db().transaction(() => {
       if (fields.length) {
@@ -377,11 +411,15 @@ export default class ErpTaskService {
     }
 
     EventBroadcaster.emit('erp:event:taskUpdated', { taskId: id, patch, actorId, task });
+    if (previousAssignees) {
+      this._notifyAssigned(id, task.title ?? '(Task)', task.due_date, patch.assignees ?? [], previousAssignees, actorId);
+    }
     return task;
   }
 
   assignTask(id: string, employeeIds: string[], actorId: string): void {
     const now = Date.now();
+    const previousAssignees = new Set(this.getTaskAssignees(id));
     this.db().transaction(() => {
       this.db().run(`DELETE FROM erp_task_assignees WHERE task_id = ?`, [id]);
       this._assignTask(id, employeeIds, now);
@@ -389,6 +427,7 @@ export default class ErpTaskService {
     });
     const task = this._getTaskLite(id);
     EventBroadcaster.emit('erp:event:taskUpdated', { taskId: id, patch: { assignees: employeeIds }, actorId, task });
+    this._notifyAssigned(id, task?.title ?? '(Task)', task?.due_date, employeeIds, previousAssignees, actorId);
   }
 
   deleteTask(id: string): void {
@@ -404,7 +443,7 @@ export default class ErpTaskService {
       this.db().run(`DELETE FROM erp_tasks WHERE id = ?`, [id]);
     });
     for (const attachment of existingAttachments) {
-      FileStorageService.deleteManagedTaskAttachment(attachment.file_path);
+      this._deleteOwnedAttachmentFile(id, attachment.file_path);
     }
     EventBroadcaster.emit('erp:event:taskDeleted', { taskId: id });
   }
@@ -490,7 +529,7 @@ export default class ErpTaskService {
       condition = `AND t.status != 'cancelled'`;
     }
 
-    // Boss/admin: xem tất cả tasks, không filter theo nhân viên
+    // Boss/admin: see all tasks, no filter by employee
     if (viewAll) {
       return this.db().query<any>(`
         SELECT t.*,
@@ -502,7 +541,7 @@ export default class ErpTaskService {
       `, params).map(row => this._inflateTaskRow(row));
     }
 
-    // Employee: chỉ xem task mình liên quan (assignee/watcher/reporter)
+    // Employee: only see tasks they are involved in (assignee / watcher / reporter)
     return this.db().query<any>(`
       SELECT t.*,
         (SELECT GROUP_CONCAT(employee_id) FROM erp_task_assignees WHERE task_id = t.id) as assignees_raw,
@@ -554,7 +593,7 @@ export default class ErpTaskService {
 
     const keptPaths = new Set<string>();
     for (const item of normalized) {
-      const stored = FileStorageService.saveTaskAttachment(taskId, item.file_path, item.file_name);
+      const stored = FileStorageService.saveTaskAttachment(taskId, item.file_path, item.file_name, { copy: item.copy === true });
       if (!stored.filePath) continue;
       keptPaths.add(stored.filePath);
       this.db().run(
@@ -565,8 +604,26 @@ export default class ErpTaskService {
 
     for (const attachment of existingAttachments) {
       if (!keptPaths.has(attachment.file_path)) {
-        FileStorageService.deleteManagedTaskAttachment(attachment.file_path);
+        this._deleteOwnedAttachmentFile(taskId, attachment.file_path);
       }
+    }
+  }
+
+  /**
+   * Deletes the file when an attachment is removed / the task is deleted: ONLY files inside the task folder (media/erp/tasks/<id>, where
+   * saveTaskAttachment copies the file). An attachment that points to another media file (a chat image, a file an employee uploaded to the Boss…)
+   * only has its link removed: before, every file in the media folder was deleted → files of other places were lost.
+   */
+  private _deleteOwnedAttachmentFile(taskId: string, filePath: string): void {
+    try {
+      const abs = FileStorageService.resolveAbsolutePath(filePath);
+      if (!abs) return;
+      const taskDir = path.join(FileStorageService.getBaseDir(), 'erp', 'tasks', taskId);
+      const rel = path.relative(taskDir, abs);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return;
+      FileStorageService.deleteManagedTaskAttachment(filePath);
+    } catch (err: any) {
+      Logger.warn(`[ErpTaskService] bỏ qua xoá tệp đính kèm: ${err.message}`);
     }
   }
 

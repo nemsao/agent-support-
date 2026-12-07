@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import ipc from '@/lib/ipc';
-import { useAccountStore } from '@/store/accountStore';
-import { useAppStore } from '@/store/appStore';
+import { useAccountStore } from '@/store/accounts/accountStore';
+import { useAppStore } from '@/store/app/appStore';
 import { showConfirm } from '../common/ConfirmDialog';
 import { CheckIcon, FileTextIcon, RefreshIcon } from '../common/icons';
-import AIQuoteRecipientsModal from '../integration/AIQuoteRecipientsModal';
+import AIQuoteRecipientsModal from '../integration/ai/AIQuoteRecipientsModal';
 
 const STATUS_LABEL: Record<string, { label: string; cls: string }> = {
   checking_stock:    { label: 'Đang kiểm kho',  cls: 'bg-blue-900/40 text-blue-300' },

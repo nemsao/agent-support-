@@ -17,6 +17,22 @@
 import * as http from 'http';
 import Logger from '../../utils/Logger';
 import TunnelService from '../tunnel/TunnelService';
+import { tr } from '../../shared/i18n';
+
+/**
+ * Automatic Cloudflare (cloud-settings tunnel.mode = 'cloudflare_auto'): the workflow webhook address is the 'workflow' service
+ * of the shared fixed tunnel; the server on port 9889 keeps running as before. Lazy load: other mode / load error → null = unchanged.
+ */
+type CloudTunnelApi = typeof import('../cloudflare/tunnel');
+
+function cloudTunnelIfAuto(): CloudTunnelApi | null {
+  try {
+    const mod: CloudTunnelApi = require('../cloudflare/tunnel');
+    return mod.isCloudTunnelAuto() ? mod : null;
+  } catch {
+    return null;
+  }
+}
 
 // Lazy import to avoid circular dependency at module load time
 let WorkflowEngineService: any = null;
@@ -116,8 +132,10 @@ class WebhookGatewayService {
 
   public async startTunnel(): Promise<{ success: boolean; tunnelUrl?: string; error?: string }> {
     if (!this.running) {
-      return { success: false, error: 'Gateway server chưa được bật' };
+      return { success: false, error: tr('Gateway server chưa được bật') };
     }
+    const cloud = cloudTunnelIfAuto();
+    if (cloud) return this.startCloudTunnel(cloud);
     try {
       const url = await TunnelService.start(this.port, 'Webhook Gateway');
       this.tunnelActive = true;
@@ -136,7 +154,36 @@ class WebhookGatewayService {
     }
   }
 
-  public async stopTunnel(): Promise<{ success: boolean }> {
+  /** Automatic Cloudflare: enables the 'workflow' service (changes the ingress of the shared tunnel, does not restart cloudflared). */
+  private async startCloudTunnel(cloud: CloudTunnelApi): Promise<{ success: boolean; tunnelUrl?: string; error?: string }> {
+    try {
+      await cloud.cloudTunnel.setServiceEnabled('workflow', true);
+      const address = cloud.cloudTunnel.addressOf('workflow');
+      const url = address.state === 'active' ? address.url : null;
+      if (!url) return { success: false, error: address.error || tr('Địa chỉ Cloudflare chưa kết nối xong — đang tự thử lại') };
+      // A fixed address already exists → the old tunnel of this port (Quick Tunnel…) is no longer used
+      if (this.tunnelActive || TunnelService.getState(this.port)) {
+        void TunnelService.stop(this.port).catch(() => {});
+        this.tunnelActive = false;
+        this.tunnelUrl = null;
+      }
+      Logger.log(`[WebhookGateway] 🌐 Cloudflare tự động: ${url}`);
+      return { success: true, tunnelUrl: url };
+    } catch (err: any) {
+      Logger.error(`[WebhookGateway] Cloudflare tunnel error: ${err.message}`);
+      return { success: false, error: err.message };
+    }
+  }
+
+  public async stopTunnel(): Promise<{ success: boolean; error?: string }> {
+    const cloud = cloudTunnelIfAuto();
+    if (cloud) {
+      try {
+        await cloud.cloudTunnel.setServiceEnabled('workflow', false);
+      } catch (err: any) {
+        return { success: false, error: err.message };
+      }
+    }
     await TunnelService.stop(this.port);
     this.tunnelActive = false;
     this.tunnelUrl = null;
@@ -144,6 +191,13 @@ class WebhookGatewayService {
   }
 
   public getStatus(): { running: boolean; port: number; tunnelActive: boolean; tunnelUrl: string | null } {
+    const cloud = cloudTunnelIfAuto();
+    if (cloud) {
+      // Base address of the 'workflow' service (the caller appends /api/workflow/webhook/<token>)
+      const address = cloud.cloudTunnel.addressOf('workflow');
+      const url = address.state === 'active' ? address.url : null;
+      return { running: this.running, port: this.port, tunnelActive: !!url, tunnelUrl: url };
+    }
     return {
       running: this.running,
       port: this.port,
@@ -298,7 +352,8 @@ class WebhookGatewayService {
   }
 
   public getWebhookUrl(): string | null {
-    return this.tunnelUrl ? `${this.tunnelUrl}/api/workflow/webhook` : null;
+    const tunnelUrl = this.getStatus().tunnelUrl;
+    return tunnelUrl ? `${tunnelUrl}/api/workflow/webhook` : null;
   }
 }
 

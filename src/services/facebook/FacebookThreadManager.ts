@@ -4,14 +4,34 @@
  * Qun l threads: ly danh sch, thay i tn/emoji/nickname
  */
 
+import { templateFromStoryAttachment } from '../../shared/facebook/facebookTemplate';
 import axios from 'axios';
 import {
   FBSessionData, FBThread, FBThreadDataResult, FBMessageRequest
 } from './FacebookTypes';
 import { buildFormData, buildPostConfig, parseFBResponse, rateLimitDelay } from './FacebookUtils';
+import { assertFacebookMutationSuccess, parseFacebookResponse } from './FacebookGraphQLResult';
 import Logger from '../../utils/Logger';
+import { tr } from '../../shared/i18n';
 
 const GRAPHQL_BATCH_URL = 'https://www.facebook.com/api/graphqlbatch/';
+
+/** Attachment kind from the GraphQL __typename (previously every attachment was stored as `file`). */
+function graphQLBlobType(typename: unknown): string {
+  switch (String(typename || '')) {
+    case 'MessageImage':
+    case 'MessagePhoto':
+      return 'image';
+    case 'MessageAnimatedImage':
+      return 'gif';
+    case 'MessageVideo':
+      return 'video';
+    case 'MessageAudio':
+      return 'audio';
+    default:
+      return 'file';
+  }
+}
 const GRAPHQL_URL = 'https://www.facebook.com/webgraphql/mutation/';
 
 // Doc IDs t Facebook (tm t Python source)
@@ -86,6 +106,57 @@ export async function getThreadList(dataFB: FBSessionData, tags: string[] = ['IN
 }
 
 /**
+ * One page of the conversation list (same query as getThreadList, `before` = the marker of the last conversation on the previous page).
+ * getThreadList only fetches the 50 most recent conversations; time-range sync must keep going until the range is covered.
+ * Returns the activity time (ms) of each conversation and the marker of the next page (null = end).
+ */
+export async function getThreadListPage(
+  dataFB: FBSessionData,
+  accountId: string,
+  before: number | null,
+  limit: number = 50,
+  httpsAgent?: any,
+  tags: string[] = ['INBOX'],
+): Promise<{ threads: Array<FBThread & { lastActivityMs: number }>; nextBefore: number | null; error?: string }> {
+  const form = buildFormData(dataFB, { requireGraphql: false });
+  form['queries'] = JSON.stringify({
+    o0: {
+      doc_id: THREAD_LIST_DOC_ID,
+      query_params: { limit, before, tags, includeDeliveryReceipts: false, includeSeqID: false },
+    },
+  });
+  const config = buildPostConfig(GRAPHQL_BATCH_URL, form, dataFB.cookieFacebook, undefined, httpsAgent);
+  const response = await axios.post(config.url, config.data, {
+    headers: config.headers,
+    timeout: config.timeout,
+    ...(httpsAgent ? { httpsAgent } : {}),
+  });
+  let responseText = response.data as string;
+  if (typeof responseText === 'string') responseText = responseText.replace(/^for\s*\(;;\);/, '').trim();
+  const dataGet = String(responseText).split('{"successful_results"')[0];
+  let parsed: any;
+  try {
+    parsed = JSON.parse(dataGet);
+  } catch (err: any) {
+    return { threads: [], nextBefore: null, error: tr('Không đọc được danh sách hội thoại: {{message}}', { message: err.message }) };
+  }
+  if (parsed?.o0?.error) {
+    const err = parsed.o0.error;
+    return { threads: [], nextBefore: null, error: String(err.summary || err.description || err.message || 'GraphQL error') };
+  }
+  const nodes: any[] = parsed?.o0?.data?.viewer?.message_threads?.nodes || [];
+  const activityById = new Map<string, number>();
+  for (const node of nodes) {
+    const id = String(node?.thread_key?.thread_fbid || node?.thread_key?.other_user_id || '');
+    if (id) activityById.set(id, Number(node?.updated_time_precise) || 0);
+  }
+  const threads = parseThreadNodes(dataGet, accountId, dataFB.FacebookID)
+    .map(thread => ({ ...thread, lastActivityMs: activityById.get(String(thread.id)) || 0 }));
+  const oldest = nodes.length ? Number(nodes[nodes.length - 1]?.updated_time_precise) || 0 : 0;
+  return { threads, nextBefore: nodes.length >= limit && oldest > 0 ? oldest - 1 : null };
+}
+
+/**
  * Ly last_seq_id cn thit khi ng MQTT listener
  */
 export async function getLastSeqId(dataFB: FBSessionData, httpsAgent?: any): Promise<string> {
@@ -109,7 +180,13 @@ export function parseThreadNodes(dataGet: string, accountId: string, fbUserId?: 
       const threadId = node?.thread_key?.thread_fbid || node?.thread_key?.other_user_id;
       const isGroup = !!node?.thread_key?.thread_fbid;
       const participants = node?.all_participants?.edges || [];
-      const selfId = fbUserId || accountId;
+      const selfId = String(fbUserId || accountId);
+      const actorId = (edge: any) => String(edge?.node?.messaging_actor?.id || '');
+      const actorAvatar = (actor: any) => actor?.big_image_src?.uri
+        || actor?.profile_picture?.uri
+        || actor?.profile_picture_url
+        || actor?.image?.uri
+        || '';
 
       let threadName = node.name || '';
       let avatarUrl = '';
@@ -119,34 +196,43 @@ export function parseThreadNodes(dataGet: string, accountId: string, fbUserId?: 
         if (!threadName) {
           const otherNames = participants
             .map((e: any) => e?.node?.messaging_actor)
-            .filter((a: any) => a?.id && a.id !== selfId)
+            .filter((a: any) => a?.id && String(a.id) !== selfId)
             .map((a: any) => a?.name || '')
             .filter(Boolean)
             .slice(0, 4);
-          threadName = otherNames.length > 0 ? otherNames.join(', ') : 'Nhm khng tn';
+          threadName = otherNames.length > 0 ? otherNames.join(', ') : tr('Nhóm không tên');
         }
         // Group avatar: use thread image_src if available, else first participant avatar
         avatarUrl = node?.image?.uri || '';
         if (!avatarUrl && participants.length > 0) {
-          const firstOther = participants.find((e: any) => e?.node?.messaging_actor?.id !== selfId);
-          avatarUrl = firstOther?.node?.messaging_actor?.big_image_src?.uri
-            || firstOther?.node?.messaging_actor?.profile_picture?.uri || '';
+          const firstOther = participants.find((e: any) => actorId(e) && actorId(e) !== selfId);
+          avatarUrl = actorAvatar(firstOther?.node?.messaging_actor);
         }
       } else {
         // 1:1: extract name + avatar from the other participant
-        const otherUser = node?.thread_key?.other_user_id;
+        const otherUser = String(node?.thread_key?.other_user_id || '');
         const other = participants.find((e: any) => {
-          const id = e?.node?.messaging_actor?.id;
+          const id = actorId(e);
           return id && id === otherUser && id !== selfId;
         }) || participants.find((e: any) => {
-          const id = e?.node?.messaging_actor?.id;
+          const id = actorId(e);
           return id && id !== selfId;
-        }) || participants[0];
+        });
         const actor = other?.node?.messaging_actor;
-        threadName = actor?.name || '';
-        avatarUrl = actor?.big_image_src?.uri || actor?.profile_picture?.uri || '';
+        threadName = actor?.name || node?.name || '';
+        // The thread image is Facebook's canonical image for a Page thread;
+        // keep it as fallback when participant data is partial.
+        avatarUrl = actorAvatar(actor) || node?.image?.uri || '';
       }
-      if (!threadName) threadName = 'Khng c tn';
+      if (!threadName) threadName = tr('Không có tên');
+      // The persisted inbox query returns this as `unread_count` on current
+      // Messenger responses. Keep the camelCase fallback for older payloads;
+      // a missing field deliberately remains zero rather than reusing a stale
+      // local badge from a previous process start.
+      const rawUnreadCount = Number(node?.unread_count ?? node?.unreadCount ?? 0);
+      const unreadCount = Number.isFinite(rawUnreadCount) && rawUnreadCount > 0
+        ? Math.floor(rawUnreadCount)
+        : 0;
 
       return {
         id: String(threadId || ''),
@@ -156,10 +242,12 @@ export function parseThreadNodes(dataGet: string, accountId: string, fbUserId?: 
         emoji: node?.customization_info?.emoji || undefined,
         participant_count: participants.length,
         last_message_preview: node?.last_message?.nodes?.[0]?.snippet || undefined,
+        // Milliseconds like every other source (bridge, realtime): seconds here sorted these conversations below all others
+        // and showed 1970 dates
         last_message_at: node?.updated_time_precise
-          ? Math.floor(parseInt(node.updated_time_precise) / 1000)
+          ? parseInt(node.updated_time_precise, 10) || undefined
           : undefined,
-        unread_count: 0,
+        unread_count: unreadCount,
         is_muted: false,
         metadata: avatarUrl ? { avatar_url: avatarUrl } : undefined,
       } as FBThread;
@@ -235,7 +323,7 @@ export async function changeThreadName(
 
   try {
     const formBody = new URLSearchParams(form).toString();
-    await axios.post(GRAPHQL_URL, formBody, {
+    const response = await axios.post(GRAPHQL_URL, formBody, {
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Cookie': dataFB.cookieFacebook,
@@ -244,7 +332,9 @@ export async function changeThreadName(
         'Referer': 'https://www.facebook.com/',
       },
       timeout: 15000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
+    assertFacebookMutationSuccess('changeThreadName', parseFacebookResponse(response.data as string));
     return true;
   } catch (err: any) {
     Logger.error(`[FacebookThreadManager] changeThreadName error: ${err.message}`);
@@ -270,7 +360,7 @@ export async function changeThreadEmoji(
 
   try {
     const formBody = new URLSearchParams(form).toString();
-    await axios.post(GRAPHQL_URL, formBody, {
+    const response = await axios.post(GRAPHQL_URL, formBody, {
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Cookie': dataFB.cookieFacebook,
@@ -279,7 +369,9 @@ export async function changeThreadEmoji(
         'Referer': 'https://www.facebook.com/',
       },
       timeout: 15000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
+    assertFacebookMutationSuccess('changeThreadEmoji', parseFacebookResponse(response.data as string));
     return true;
   } catch (err: any) {
     Logger.error(`[FacebookThreadManager] changeThreadEmoji error: ${err.message}`);
@@ -308,7 +400,7 @@ export async function changeNickname(
 
   try {
     const formBody = new URLSearchParams(form).toString();
-    await axios.post(GRAPHQL_URL, formBody, {
+    const response = await axios.post(GRAPHQL_URL, formBody, {
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Cookie': dataFB.cookieFacebook,
@@ -317,7 +409,9 @@ export async function changeNickname(
         'Referer': 'https://www.facebook.com/',
       },
       timeout: 15000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
+    assertFacebookMutationSuccess('changeNickname', parseFacebookResponse(response.data as string));
     return true;
   } catch (err: any) {
     Logger.error(`[FacebookThreadManager] changeNickname error: ${err.message}`);
@@ -401,20 +495,43 @@ export async function fetchThreadMessages(
         repliedNode?.message_sender?.id || repliedNode?.sender_id ||
         repliedNode?.messageMetadata?.actorFbId || undefined;
 
+      // System messages (group renamed, member added…): the text is in the snippet
+      const isAdmin = /AdminText/i.test(String(node.__typename || ''));
+      const bodyText = typeof node.body === 'string' ? node.body : node.body?.text;
+      // Page template / share / product card messages: extensible_attachment (previously skipped → empty message)
+      const template = node.extensible_attachment ? templateFromStoryAttachment(node.extensible_attachment) : null;
+      const sticker = node.sticker;
       return {
         id: node.message_id || node.id,
-        body: node.body?.text || node.body || null,
+        body: bodyText || (isAdmin ? node.snippet : null) || null,
+        isAdmin,
         timestampMs: parseInt(node.timestamp_precise || node.timestamp || '0'),
         senderId: node.message_sender?.id || node.sender_id || '',
         senderName: node.message_sender?.name || node.sender_name || '',
-        attachments: (node.blob_attachments || []).map((a: any) => ({
-          id: a.attachment_fbid || a.id,
-          type: a.__typename?.replace('Message', '').toLowerCase() || 'file',
-          url: a.large_preview?.uri || a.url || a.preview?.uri || null,
-          name: a.filename || a.name,
-          fileSize: a.filesize,
-          mimeType: a.content_type,
-        })),
+        attachments: [
+          ...(node.blob_attachments || []).map((a: any) => {
+            const blobType = graphQLBlobType(a.__typename);
+            const url = (blobType === 'video' || blobType === 'audio' ? a.playable_url : null)
+              || (blobType === 'gif' ? a.animated_image?.uri : null)
+              || a.large_preview?.uri || a.url || a.preview?.uri || null;
+            // An animated image given as a .gif file is drawn as an image (the 'gif' kind plays in <video>, which cannot open .gif)
+            const type = blobType === 'gif' && url && !/\.(mp4|webm)(\?|$)/i.test(url) ? 'image' : blobType;
+            return {
+              id: a.attachment_fbid || a.id,
+              type,
+              url,
+              name: a.filename || a.name,
+              fileSize: a.filesize,
+              mimeType: a.content_type,
+            };
+          }),
+          ...(sticker ? [{
+            id: sticker.id,
+            type: 'sticker',
+            url: sticker.url || sticker.preview_image?.uri || sticker.image?.uri || null,
+          }] : []),
+          ...(template ? [{ ...template, id: node.extensible_attachment?.legacy_attachment_id }] : []),
+        ],
         reactions: (node.reactions?.nodes || []).map((r: any) => ({
           userId: r.user?.id || '',
           emoji: r.reaction || '',
@@ -448,8 +565,9 @@ export async function addGroupAdmin(
   dataFB: FBSessionData,
   threadId: string,
   userId: string,
+  httpsAgent?: any,
 ): Promise<{ success: boolean; error?: string }> {
-  return changeGroupAdminStatus(dataFB, threadId, userId, true);
+  return changeGroupAdminStatus(dataFB, threadId, userId, true, httpsAgent);
 }
 
 /**
@@ -459,8 +577,9 @@ export async function removeGroupAdmin(
   dataFB: FBSessionData,
   threadId: string,
   userId: string,
+  httpsAgent?: any,
 ): Promise<{ success: boolean; error?: string }> {
-  return changeGroupAdminStatus(dataFB, threadId, userId, false);
+  return changeGroupAdminStatus(dataFB, threadId, userId, false, httpsAgent);
 }
 
 async function changeGroupAdminStatus(
@@ -468,6 +587,7 @@ async function changeGroupAdminStatus(
   threadId: string,
   userId: string,
   add: boolean,
+  httpsAgent?: any,
 ): Promise<{ success: boolean; error?: string }> {
   await rateLimitDelay();
 
@@ -489,7 +609,7 @@ async function changeGroupAdminStatus(
 
   try {
     const formBody = new URLSearchParams(form).toString();
-    await axios.post(GRAPHQL_URL, formBody, {
+    const response = await axios.post(GRAPHQL_URL, formBody, {
       headers: {
         'Host': 'www.facebook.com',
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -499,7 +619,9 @@ async function changeGroupAdminStatus(
         'Cookie': dataFB.cookieFacebook,
       },
       timeout: 30000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
+    assertFacebookMutationSuccess(add ? 'addGroupAdmin' : 'removeGroupAdmin', parseFacebookResponse(response.data as string));
     return { success: true };
   } catch (err: any) {
     Logger.error(`[FacebookThreadManager] changeGroupAdmin error: ${err.message}`);
@@ -536,7 +658,7 @@ export async function changeApprovalMode(
 
   try {
     const formBody = new URLSearchParams(form).toString();
-    await axios.post(GRAPHQL_URL, formBody, {
+    const response = await axios.post(GRAPHQL_URL, formBody, {
       headers: {
         'Host': 'www.facebook.com',
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -546,7 +668,9 @@ export async function changeApprovalMode(
         'Cookie': dataFB.cookieFacebook,
       },
       timeout: 30000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
+    assertFacebookMutationSuccess('changeApprovalMode', parseFacebookResponse(response.data as string));
     return { success: true };
   } catch (err: any) {
     Logger.error(`[FacebookThreadManager] changeApprovalMode error: ${err.message}`);
@@ -583,7 +707,7 @@ export async function approvePendingMember(
 
   try {
     const formBody = new URLSearchParams(form).toString();
-    await axios.post(GRAPHQL_URL, formBody, {
+    const response = await axios.post(GRAPHQL_URL, formBody, {
       headers: {
         'Host': 'www.facebook.com',
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -593,7 +717,9 @@ export async function approvePendingMember(
         'Cookie': dataFB.cookieFacebook,
       },
       timeout: 30000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
+    assertFacebookMutationSuccess('approvePendingMember', parseFacebookResponse(response.data as string));
     return { success: true };
   } catch (err: any) {
     Logger.error(`[FacebookThreadManager] approvePendingMember error: ${err.message}`);
@@ -636,9 +762,11 @@ export async function getGroupLink(
         'Cookie': dataFB.cookieFacebook,
       },
       timeout: 30000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
 
-    const parsed = parseFBResponse(response.data as string);
+    const parsed = parseFacebookResponse(response.data as string);
+    assertFacebookMutationSuccess('getGroupLink', parsed);
     const link = parsed?.data?.node?.group?.group_invite_link?.url
       || parsed?.data?.group?.invite_link;
     return { success: true, link: link ? String(link) : undefined };
@@ -676,7 +804,7 @@ export async function setGroupLink(
 
   try {
     const formBody = new URLSearchParams(form).toString();
-    await axios.post(GRAPHQL_URL, formBody, {
+    const response = await axios.post(GRAPHQL_URL, formBody, {
       headers: {
         'Host': 'www.facebook.com',
         'Content-Type': 'application/x-www-form-urlencoded',
@@ -686,7 +814,9 @@ export async function setGroupLink(
         'Cookie': dataFB.cookieFacebook,
       },
       timeout: 30000,
+      ...(httpsAgent ? { httpsAgent } : {}),
     });
+    assertFacebookMutationSuccess('setGroupLink', parseFacebookResponse(response.data as string));
     return { success: true };
   } catch (err: any) {
     Logger.error(`[FacebookThreadManager] setGroupLink error: ${err.message}`);

@@ -1,14 +1,367 @@
 // Typed wrappers quanh window.electronAPI
-// Dùng trong React components thay vì gọi trực tiếp
+// Used in React components instead of calling directly
 
-import { useAppStore } from '../store/appStore';
-import type { TelegramForumTopicContext } from '../../models/telegram';
-import type { AIChatRecipientRequest } from '../../models/aiChatTools';
+import type { FbHistorySyncStatus } from '../../shared/facebook/facebookHistorySync';
+import type { FacebookPersonResult } from '../../shared/facebook/facebookPeople';
+import type { ErpZaloNotifySettings, ErpZaloNotifyStatus } from '../../shared/erp/erpZaloNotify';
+import type { PosWebhookListResponse } from '../../shared/integrations/posWebhookTopics';
+import { useAppStore } from '../store/app/appStore';
+import type { TelegramForumTopicContext } from '../../models/telegram/telegram';
+import type { ContactsInfoRefreshResult } from '../../models/chat/contact';
+import type {
+  TelegramCallHistoryItem, TelegramChatSettings, TelegramContactItem, TelegramCreateChannelResult, TelegramMissingInvitee,
+} from '../../shared/telegram/telegramQuickModel';
+import type { TelegramCoveredStickerSet, TelegramStickerFileKind, TelegramStickerItem, TelegramStickerSetInfo } from '../../shared/telegram/telegramStickers';
+import type { UrlAuthInfo } from '../../shared/telegram/telegramMiniApp';
+import type { CampaignEngagementResponse, OutreachStats } from '../../shared/analytics/messageEngagement';
+import type { CampaignCloneParams, CampaignCloneResponse } from '../../shared/crm/campaignCopy';
+import type { PluginAiModelOption, PluginAiProviderInfo, PluginAiStatus } from '../../shared/ai/pluginAiProvider';
+import type {
+  EmployeeCredentialsEvent,
+  EmployeeResyncEvent,
+  WorkspaceConnectionStatusEvent,
+} from '../../shared/employee/employeeConnection';
+import type {
+  BossAddressInfo,
+  BossProbeEvidence,
+  BossProbeVerdict,
+  EmployeeBossUrlChangedPayload,
+  RelayTunnelStatus,
+} from '../../shared/cloud/tunnelAddress';
+import type {
+  CloudflareIpc,
+  CloudChangedPayload,
+  RestoreProgress,
+  R2CleanupProgress,
+  CLOUD_CHANGED_EVENT,
+  CLOUD_CLEANUP_PROGRESS_EVENT,
+  CLOUD_RESTORE_PROGRESS_EVENT,
+} from '../../shared/cloud/cloudContracts';
+import { tr } from '../../shared/i18n';
+import type { AIChatRecipientRequest } from '../../models/ai/aiChatTools';
 
+export type { EmployeeCredentialsEvent, EmployeeResyncEvent, WorkspaceConnectionStatusEvent };
+export type { EmployeeBossUrlChangedPayload, RelayTunnelStatus };
+
+/** relay:probeBossAddress: probes the owner's machine address (DNS + GET /api/health, sends no token). */
+export interface BossAddressProbeResponse {
+  success: boolean;
+  url?: string;
+  info?: BossAddressInfo;
+  verdict?: BossProbeVerdict;
+  /** Reason message in Vietnamese (describeBossProbe). */
+  reason?: string;
+  evidence?: BossProbeEvidence;
+  elapsedMs?: number;
+  error?: string;
+}
+
+/** Session status of "Đồng bộ tin nhắn từ điện thoại" (matches MobileSyncStatus in the main process). */
+export type MobileSyncStage =
+  | 'idle' | 'requesting' | 'waiting_confirm' | 'waiting_backup' | 'mobile_idle'
+  | 'downloading' | 'decrypting' | 'resolving_ids' | 'importing'
+  | 'completed' | 'failed' | 'cancelled';
+
+/** Sync time range (TimeStamp ms); null = no limit on that side. */
+export interface MobileSyncRange {
+  fromTs: number | null;
+  toTs: number | null;
+}
+
+export interface MobileSyncStatus {
+  zaloId: string;
+  stage: MobileSyncStage;
+  progress: number;
+  message: string;
+  pcName?: string;
+  range?: MobileSyncRange;
+  error?: string;
+  stats?: {
+    conversations: number;
+    conversationsResolved: number;
+    conversationsUnresolved: number;
+    messagesRead: number;
+    messagesImported: number;
+    messagesSkipped: number;
+    /** Messages that are in the backup but outside the selected time range. */
+    messagesOutOfRange?: number;
+    durationMs: number;
+  };
+  startedAt?: number;
+  updatedAt: number;
+}
+
+export interface NativeLoginIpcField {
+  id: string;
+  name: string;
+  description?: string;
+  type: string;
+  default_value?: string;
+  pattern?: string;
+  min_length?: number;
+  max_length?: number;
+  options?: string[];
+}
+
+export interface NativeLoginIpcStep {
+  type: string;
+  step_id: string;
+  instructions: string;
+  user_input?: {
+    fields: NativeLoginIpcField[];
+    attachments?: Array<{ content?: string; info?: { mimetype?: string } }>;
+    /** "Thử cách khác" (Try another way) is available (backMessengerLiteLogin). */
+    can_cancel?: boolean;
+  };
+  display_and_wait?: { type?: string; data?: string; can_cancel?: boolean };
+  /** Verification page (Google reCAPTCHA) run by runMessengerLiteWebStep. */
+  cookies?: { url: string };
+}
+
+export interface NativeLoginIpcResult {
+  success: boolean;
+  sessionId?: string;
+  step?: NativeLoginIpcStep;
+  /** The approval on another device is still pending: wait again. */
+  waiting?: boolean;
+  /** The wait was interrupted by "Thử cách khác" (Try another way) or cancel. */
+  cancelled?: boolean;
+  account?: any;
+  facebookId?: string;
+  name?: string;
+  expired?: boolean;
+  error?: string;
+}
+
+
+// ─── Public API & Plugin (Tools → Apps, API & Webhook) ─────────────────────
+export interface ApiScopeInfo { id: string; group: string; label: string }
+export interface ApiScopePreset { label: string; scopes: string[] }
+export interface ApiKeyRecord {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: string[];
+  account_ids: string[] | null;
+  allowed_ips: string[] | null;
+  rate_limit_per_min: number;
+  erp_role: 'owner' | 'admin' | 'manager' | 'member' | 'guest';
+  plugin_id: string | null;
+  note: string;
+  created_by: string;
+  created_at: number;
+  last_used_at: number | null;
+  last_used_ip: string | null;
+  expires_at: number | null;
+  revoked_at: number | null;
+}
+export interface ApiKeyCreateInput {
+  name: string;
+  scopes: string[];
+  accountIds?: string[] | null;
+  allowedIps?: string[] | null;
+  rateLimitPerMin?: number;
+  erpRole?: ApiKeyRecord['erp_role'];
+  note?: string;
+  expiresAt?: number | null;
+}
+export interface ApiWebhookRecord {
+  id: string;
+  key_id: string | null;
+  owner: string;
+  name: string;
+  url: string;
+  events: string[];
+  account_ids: string[] | null;
+  active: boolean;
+  allow_private: boolean;
+  consecutive_failures: number;
+  disabled_reason: string | null;
+  last_delivery_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+export interface ApiWebhookDelivery {
+  id: string;
+  event_seq: number;
+  event_type: string;
+  attempt: number;
+  status: 'pending' | 'delivered' | 'failed';
+  response_status: number | null;
+  response_body: string | null;
+  error: string | null;
+  next_retry_at: number | null;
+  created_at: number;
+  delivered_at: number | null;
+}
+export interface ApiRequestLogRow {
+  id: number;
+  principal_id: string;
+  method: string;
+  route: string;
+  status: number;
+  took_ms: number;
+  ip: string;
+  request_id: string;
+  error_code: string | null;
+  created_at: number;
+}
+export interface ApiStatusResult {
+  success: boolean;
+  error?: string;
+  server?: { running: boolean; port: number; localIPs: string[]; tunnelActive: boolean; tunnelUrl: string | null; connectedEmployees: number };
+  platform?: {
+    enabled: boolean;
+    initialized: boolean;
+    routes: number;
+    ipc: { active: number; queued: number; limit: number };
+    metrics: { requests_per_min: number; p95_ms: number; errors_5xx: number; window_sec: number };
+    blocked_ips: string[];
+    events: { capturing: boolean; listeners: number; sockets: number };
+  };
+  settings?: Record<string, string>;
+  defaults?: Record<string, string>;
+  scopes?: ApiScopeInfo[];
+  presets?: Record<string, ApiScopePreset>;
+  employeeMachine?: boolean;
+}
+type ApiResult<T = {}> = Promise<{ success: boolean; error?: string; code?: string } & Partial<T>>;
+export interface ApiIpc {
+  status: () => Promise<ApiStatusResult>;
+  startServer: (port?: number) => ApiResult<{ port: number }>;
+  stopServer: () => ApiResult;
+  setSetting: (key: string, value: string) => ApiResult<{ settings: Record<string, string> }>;
+  listKeys: (includeRevoked?: boolean) => ApiResult<{ keys: ApiKeyRecord[] }>;
+  createKey: (input: ApiKeyCreateInput) => ApiResult<{ key: string; record: ApiKeyRecord }>;
+  updateKey: (id: string, patch: Partial<ApiKeyCreateInput>) => ApiResult<{ record: ApiKeyRecord }>;
+  revokeKey: (id: string) => ApiResult;
+  revokeAllKeys: () => ApiResult<{ count: number }>;
+  purgeKey: (id: string) => ApiResult;
+  keyUsage: (id: string, hours?: number) => ApiResult<{ usage: { total: number; errors: number; last_at: number | null; by_status: Record<string, number> } }>;
+  listLogs: (limit?: number, principalId?: string) => ApiResult<{ logs: ApiRequestLogRow[] }>;
+  /** Open /docs in the browser (also starts the API server). hash: the section to open, e.g. '#guide/plugins'. */
+  openDocs: (hash?: string) => ApiResult<{ started: boolean; port: number }>;
+  listWebhooks: () => ApiResult<{ webhooks: ApiWebhookRecord[] }>;
+  createWebhook: (input: { name?: string; url: string; events?: string[]; accountIds?: string[] | null }) => ApiResult<{ webhook: ApiWebhookRecord; secret: string }>;
+  updateWebhook: (id: string, patch: { name?: string; url?: string; events?: string[]; accountIds?: string[] | null; active?: boolean }) => ApiResult<{ webhook: ApiWebhookRecord }>;
+  deleteWebhook: (id: string) => ApiResult;
+  testWebhook: (id: string) => ApiResult<{ result: { ok: boolean; status: number | null; body: string; error: string | null; took_ms: number } }>;
+  webhookDeliveries: (id: string, status?: string, limit?: number) => ApiResult<{ deliveries: ApiWebhookDelivery[] }>;
+  retryDelivery: (deliveryId: string) => ApiResult;
+  eventTypes: () => ApiResult<{ types: Array<{ type: string; description: string; ephemeral?: boolean; global?: boolean }> }>;
+}
+
+// ─── Plugin ──────────────────────────────────────────────────────────────────
+export interface PluginPermissionInfo { id: string; label: string; group: string; risky: boolean }
+export interface PluginSettingsField {
+  type: 'string' | 'number' | 'integer' | 'boolean';
+  title?: string;
+  description?: string;
+  default?: any;
+  enum?: Array<string | number>;
+  minimum?: number;
+  maximum?: number;
+  maxLength?: number;
+  'x-secret'?: boolean;
+  'x-multiline'?: boolean;
+}
+export interface PluginSettingsSchema { properties: Record<string, PluginSettingsField>; required?: string[] }
+export interface PluginManifestInfo {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  author?: string;
+  homepage?: string;
+  icon?: string;
+  runtime: 'web' | 'local' | 'remote';
+  permissions: string[];
+  remote?: { baseUrl: string };
+  contributes?: Record<string, any>;
+}
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  runtime: 'web' | 'local' | 'remote';
+  source_type: 'zip' | 'dev';
+  install_path: string;
+  manifest: PluginManifestInfo;
+  granted_permissions: string[];
+  account_ids: string[] | null;
+  status: 'enabled' | 'disabled' | 'invalid' | 'disabled_crash';
+  status_reason: string | null;
+  installed_at: number;
+  updated_at: number;
+  running: boolean;
+  stats: {
+    running: boolean; pid?: number; restarts: number; startedAt?: number; memoryMb?: number; lastError?: string;
+    remote?: { baseUrl: string; connected: boolean | null; lastOkAt?: number; calls: number };
+  } | null;
+  permissions: PluginPermissionInfo[];
+  /** Icon (data URL) from manifest.icon, null if none. */
+  icon: string | null;
+}
+export interface PluginInstallPreview {
+  token: string;
+  source: 'zip' | 'dev';
+  manifest: PluginManifestInfo;
+  permissions: PluginPermissionInfo[];
+  readme: string | null;
+  hasBackend: boolean;
+  existing: { version: string; status: string; source: string } | null;
+  newPermissions: string[];
+  files?: number;
+  bytes?: number;
+}
+export interface PluginUiContribution {
+  pluginId: string;
+  pluginName: string;
+  id: string;
+  title: string;
+  icon?: string;
+  url: string;
+  origin: string;
+  width?: number;
+  target?: 'ui' | 'backend';
+  permissions: string[];
+}
+export interface PluginContributions {
+  pages: PluginUiContribution[];
+  chatPanels: PluginUiContribution[];
+  composerButtons: PluginUiContribution[];
+}
+type PlResult<T = {}> = Promise<{ success: boolean; error?: string; code?: string; status?: number; details?: any } & Partial<T>>;
+export interface PluginsIpc {
+  list: () => PlResult<{ plugins: PluginInfo[]; contributions: PluginContributions }>;
+  contributions: () => PlResult<{ contributions: PluginContributions }>;
+  pickZip: () => PlResult<{ canceled: boolean; preview: PluginInstallPreview }>;
+  inspectZip: (path: string) => PlResult<{ preview: PluginInstallPreview }>;
+  pickDevFolder: () => PlResult<{ canceled: boolean; preview: PluginInstallPreview }>;
+  confirmInstall: (token: string, accountIds?: string[] | null) => PlResult<{ record: PluginInfo; remoteCredentials: { apiKey: string; secret: string; baseUrl: string } | null }>;
+  cancelInstall: (token: string) => PlResult;
+  enable: (id: string) => PlResult<{ record: PluginInfo }>;
+  disable: (id: string) => PlResult<{ record: PluginInfo }>;
+  reload: (id: string) => PlResult<{ record: PluginInfo }>;
+  uninstall: (id: string, deleteData?: boolean) => PlResult;
+  getSettings: (id: string) => PlResult<{ schema: PluginSettingsSchema | null; values: Record<string, any> }>;
+  setSettings: (id: string, values: Record<string, any>) => PlResult<{ values: Record<string, any> }>;
+  logs: (id: string, limit?: number) => PlResult<{ logs: Array<{ id: number; level: string; message: string; created_at: number }> }>;
+  openFolder: (id: string, kind?: 'code' | 'data') => PlResult;
+  nodeTypes: () => PlResult<{ nodes: any[] }>;
+  invoke: (pluginId: string, method: string, params?: any) => PlResult<{ result: any }>;
+  subscribeEvents: (pluginId: string, types: string[]) => PlResult;
+  unsubscribeEvents: (pluginId?: string) => PlResult;
+  command: (pluginId: string, buttonId: string, context?: any) => PlResult<{ result: any }>;
+}
 
 declare global {
   interface Window {
     electronAPI: {
+      api: ApiIpc;
+      plugins: PluginsIpc;
+      /** Internet & Cloud (Cloudflare): main process only; backup tokens / passwords never go back to the renderer. */
+      cloudflare?: CloudflareIpc;
       window: {
         minimize: () => void;
         maximize: () => void;
@@ -36,10 +389,14 @@ declare global {
         removeAccount: (zaloId: string, deleteData?: boolean) => Promise<any>;
         checkHealth: (zaloIds: string | string[]) => Promise<{ success: boolean; results: Array<{ zaloId: string; healthy: boolean; readyState: number | null; reason?: string }>; error?: string }>;
         checkAndRefreshAvatar: (zaloId: string) => Promise<{ success: boolean; refreshed: boolean; avatar_url?: string; full_name?: string; reason?: string; error?: string }>;
-        requestOldMessages: (zaloId: string) => Promise<{ success: boolean; error?: string }>;
         getMediaAutoDelete: (zaloId: string) => Promise<{ success: boolean; config: { enabled: boolean; days: number } | null; error?: string }>;
         setMediaAutoDelete: (zaloId: string, enabled: boolean, days: number) => Promise<{ success: boolean; config?: { enabled: boolean; days: number }; cleanedDirs?: number; message?: string; error?: string }>;
         runAllMediaCleanup: () => Promise<{ success: boolean; results?: Array<{ zaloId: string; cleaned: number; config: any }>; error?: string }>;
+      };
+      mobileSync: {
+        start: (zaloId: string, range?: Partial<MobileSyncRange>) => Promise<{ success: boolean; status?: MobileSyncStatus; error?: string }>;
+        cancel: (zaloId: string) => Promise<{ success: boolean; status?: MobileSyncStatus }>;
+        getStatus: (zaloId: string) => Promise<{ success: boolean; status: MobileSyncStatus | null }>;
       };
       zalo: {
         sendMessage: (params: any) => Promise<any>;
@@ -59,6 +416,12 @@ declare global {
         getFriends: (auth: any) => Promise<any>;
         getGroups: (auth: any) => Promise<any>;
         getUserInfo: (params: any) => Promise<any>;
+        /** Refresh names/avatars in bulk by UID (getUserInfo in batches of 50, sequentially). The result is in `response`. */
+        refreshContactsInfo: (params: { auth: any; userIds: string[] }) => Promise<{
+          success: boolean;
+          response?: ContactsInfoRefreshResult;
+          error?: string;
+        }>;
         getContext: (params: any) => Promise<any>;
         findUser: (params: any) => Promise<any>;
         sendFriendRequest: (params: any) => Promise<any>;
@@ -109,6 +472,12 @@ declare global {
         getStickers: (params: any) => Promise<any>;
         getStickersDetail: (params: any) => Promise<any>;
         getStickerCategoryDetail: (params: any) => Promise<any>;
+        /** GIF tab of the sticker panel: Giphy categories through Zalo ({ success, response: { data_list, has_more } }). */
+        getGifCategories: (params: { auth: any }) => Promise<any>;
+        /** Trending GIFs (empty keyword) or search results, `offset` / `limit` paging. */
+        getGifs: (params: { auth: any; keyword?: string; offset?: number; limit?: number }) => Promise<any>;
+        /** Download the first URL that is a real GIF and send it to the conversation. */
+        sendGif: (params: { auth: any; urls: string[]; threadId: string; type: number; quote?: any }) => Promise<any>;
         addUnreadMark: (params: any) => Promise<any>;
         removeUnreadMark: (params: any) => Promise<any>;
         createPoll: (params: any) => Promise<any>;
@@ -130,21 +499,88 @@ declare global {
         removeReminder: (params: any) => Promise<any>;
         getListReminder: (params: any) => Promise<any>;
         getReminder: (params: any) => Promise<any>;
+        /** Whole title of a reminder card Zalo sent cut (looked up once, saved in the message). */
+        resolveReminderTitle?: (params: { auth: any; msgId: string; threadId?: string }) =>
+          Promise<{ success: boolean; response?: { title: string; full: boolean }; error?: string }>;
         sendSeenEvent: (params: any) => Promise<any>;
         sendBankCard: (params: any) => Promise<any>;
+        /** Access status (ZL-01): main caches for 60 s, `force` = ask again right away. */
+        getPresence: (params: { auth: any; userId: string; force?: boolean }) => Promise<{
+          success: boolean; error?: string;
+          response?: { status: 'online' | 'offline' | 'hidden' | 'unknown'; lastSeenAt?: number; showOnlineStatus: boolean };
+        }>;
+        /** IDs of friends currently online (ZL-01 phase 2, green dot): main caches for 60 s; the UI limits itself to 1 call per 2 minutes. */
+        getFriendOnlines: (params: { auth: any; force?: boolean }) => Promise<{
+          success: boolean; error?: string; response?: { supported?: boolean; userIds: string[] };
+        }>;
+        /** Conversations with message auto-delete turned on in Zalo (ZL-05): main writes this straight to the DB. */
+        getAutoDeleteChats: (params: { auth: any }) => Promise<{ success: boolean; error?: string; response?: Array<{ threadId: string; ttl: number }> }>;
+        setAutoDeleteChat: (params: { auth: any; threadId: string; type: number; ttl: number }) => Promise<{
+          success: boolean; error?: string; errorCode?: number; response?: { ttl: number };
+        }>;
+        /** Zalo privacy settings (ZL-02): getSettings / updateSettings, one item at a time. */
+        getAccountSettings: (params: { auth: any }) => Promise<{ success: boolean; error?: string; response?: Record<string, any> }>;
+        updateAccountSetting: (params: { auth: any; key: string; value: number; previous?: number | null }) => Promise<{
+          success: boolean; error?: string; errorCode?: number; response?: { key: string; value: number };
+        }>;
+        /** PIN-hidden conversations (ZL-03): no IPC returns the MD5 of the PIN. */
+        hiddenStatus: (params: { auth: any; force?: boolean }) => Promise<{
+          success: boolean; error?: string; response?: { known: boolean; hasPin: boolean; hiddenCount: number };
+        }>;
+        hiddenUnlock: (params: { auth: any; pin: string }) => Promise<{
+          success: boolean; error?: string;
+          response?: { ok: boolean; threadIds?: string[]; reason?: 'wrong' | 'locked' | 'no-pin' | 'invalid'; retryAfterMs?: number };
+        }>;
+        setConversationHidden: (params: { auth: any; threadId: string; type: number; hidden: boolean }) => Promise<{
+          success: boolean; error?: string; response?: { known: boolean; hasPin: boolean; hiddenCount: number };
+        }>;
+        hiddenSetPin: (params: { auth: any; pin: string; oldPin?: string }) => Promise<{
+          success: boolean; error?: string; response?: { known: boolean; hasPin: boolean; hiddenCount: number };
+        }>;
+        /** Forgot PIN → reset it on Zalo (Zalo may delete messages of the hidden conversation on Zalo devices). */
+        hiddenResetPin: (params: { auth: any }) => Promise<{
+          success: boolean; error?: string; response?: { known: boolean; hasPin: boolean; hiddenCount: number };
+        }>;
+        /** Zalo Business product catalog (ZL-04): data normalized per shared/zalo/zaloCatalog. */
+        getCatalogs: (params: { auth: any; page?: number; limit?: number }) => Promise<{ success: boolean; error?: string; response?: { items: any[]; hasMore: boolean } }>;
+        createCatalog: (params: { auth: any; name: string }) => Promise<{ success: boolean; error?: string; response?: any }>;
+        updateCatalog: (params: { auth: any; catalogId: string; name: string }) => Promise<{ success: boolean; error?: string; response?: any }>;
+        deleteCatalog: (params: { auth: any; catalogId: string }) => Promise<{ success: boolean; error?: string; response?: { deleted: true } }>;
+        getCatalogProducts: (params: { auth: any; catalogId: string; page?: number; limit?: number }) => Promise<{ success: boolean; error?: string; response?: { items: any[]; hasMore: boolean } }>;
+        createCatalogProduct: (params: { auth: any; product: { catalogId: string; name: string; price: string; description?: string; photos?: string[] } }) => Promise<{ success: boolean; error?: string; response?: any }>;
+        updateCatalogProduct: (params: { auth: any; product: { catalogId: string; productId: string; name: string; price: string; description?: string; photos?: string[]; createTime?: number } }) => Promise<{ success: boolean; error?: string; response?: any }>;
+        deleteCatalogProducts: (params: { auth: any; catalogId: string; productIds: string[] }) => Promise<{ success: boolean; error?: string; response?: { deleted: number } }>;
+        uploadProductPhoto: (params: { auth: any; photoPath: string }) => Promise<{ success: boolean; error?: string; response?: { url: string; thumbUrl: string } }>;
       };
       db: {
         getMessages: (params: any) => Promise<any>;
         getMessagesAround: (params: { zaloId: string; threadId: string; timestamp: number; limit?: number }) => Promise<any>;
         getContacts: (zaloId: string) => Promise<any>;
-        getContactsFiltered: (params: { zaloId: string; channel?: string; search?: string; othersOnly?: boolean; excludeOthers?: boolean; unreadOnly?: boolean; limit?: number }) => Promise<{ success: boolean; contacts: any[] }>;
+        getContactsFiltered: (params: { zaloId: string; channel?: string; search?: string; othersOnly?: boolean; excludeOthers?: boolean; unreadOnly?: boolean; unrepliedOnly?: boolean; fromTs?: number; toTs?: number; contactIds?: string[]; limit?: number; offset?: number }) => Promise<{ success: boolean; contacts: any[] }>;
+        /** Workflow contact picker: accent-insensitive search + type filter + paging in the main process */
+        searchContactsForPicker: (params: { zaloId: string; search?: string; type?: 'user' | 'group' | 'all'; limit?: number; offset?: number; ids?: string[] }) => Promise<{
+          success: boolean;
+          error?: string;
+          items: Array<{ id: string; name: string; originalName?: string; avatar?: string; phone?: string; type: 'user' | 'group'; isFriend: boolean; lastActivity: number }>;
+          total: number;
+          counts: { all: number; user: number; group: number };
+        }>;
         saveAccount: (account: any) => Promise<{ success: boolean; error?: string }>;
         searchContactByPhone: (params: { zaloId: string; phone: string }) => Promise<{ success: boolean; contact: any | null }>;
         searchMessages: (params: any) => Promise<any>;
-        getMediaMessages: (params: { zaloId: string; threadId?: string; limit?: number; offset?: number }) => Promise<any>;
+        /**
+         * Photos/videos of the conversation, newest → oldest. `offset`: an older page. `beforeTs`/`afterTs` (+ `beforeMsgId`/`afterMsgId`):
+         * a keyset page by (timestamp, msg_id): strict (excludes the boundary) when msgId is given; when a cursor is given, `offset` is ignored.
+         */
+        getMediaMessages: (params: {
+          zaloId: string; threadId?: string; limit?: number; offset?: number;
+          beforeTs?: number; beforeMsgId?: string; afterTs?: number; afterMsgId?: string;
+        }) => Promise<any>;
         getFileMessages: (params: { zaloId: string; threadId: string; limit?: number; offset?: number }) => Promise<any>;
         getUnreadCount: (zaloId: string) => Promise<any>;
         markAsRead: (params: any) => Promise<any>;
+        /** Mark as replied / unmark (does not send a message); returns the new state of each conversation. */
+        markConversationsReplied: (params: { zaloId: string; contactIds: string[]; replied?: boolean }) => Promise<{ success: boolean; items: Array<{ contact_id: string; is_replied: number | null; reply_marked_at: number }>; error?: string }>;
         markMessageRecalled: (params: any) => Promise<any>;
         deleteMessages: (params: { zaloId: string; msgIds: string[] }) => Promise<{ success: boolean; error?: string }>;
         updateContactProfile: (params: any) => Promise<any>;
@@ -169,6 +605,8 @@ declare global {
         getLinks: (params: { zaloId: string; threadId: string; limit?: number; offset?: number }) => Promise<{ success: boolean; links: any[] }>;
         saveLink: (params: any) => Promise<{ success: boolean }>;
         getGroupMembers: (params: { zaloId: string; groupId: string }) => Promise<{ success: boolean; members: Array<{ member_id: string; display_name: string; avatar: string; role: number; username?: string; updated_at: number }> }>;
+        /** One page of group members + the total (filtered by `query`, accent-insensitive); `ownerRole` = the channel's group owner role. */
+        getGroupMembersPage: (params: { zaloId: string; groupId: string; query?: string; limit?: number; offset?: number; ownerRole?: number; namedOnly?: boolean }) => Promise<{ success: boolean; members: Array<{ member_id: string; display_name: string; avatar: string; role: number; username?: string; updated_at: number }>; total: number; error?: string }>;
         getAllGroupMembers: (params: { zaloId: string }) => Promise<{ success: boolean; rows: Array<{ group_id: string; member_id: string; display_name: string; avatar: string; role: number; updated_at: number }> }>;
         saveGroupMembers: (params: { zaloId: string; groupId: string; members: Array<{ memberId: string; displayName: string; avatar: string; role: number }> }) => Promise<{ success: boolean }>;
         upsertGroupMember: (params: { zaloId: string; groupId: string; member: { memberId: string; displayName: string; avatar: string; role: number } }) => Promise<{ success: boolean }>;
@@ -187,8 +625,8 @@ declare global {
         getAllCachedPackSummaries: (params?: any) => Promise<{ success: boolean; packs: { catId: number; count: number; thumbUrl: string }[] }>;
         getPinnedMessages: (params: { zaloId: string; threadId: string }) => Promise<{ success: boolean; pins: any[] }>;
         getMessagesByType: (params: { zaloId: string; threadId: string; msgType: string; limit?: number }) => Promise<{ success: boolean; messages: any[] }>;
-        pinMessage: (params: { zaloId: string; threadId: string; pin: any }) => Promise<{ success: boolean }>;
-        unpinMessage: (params: { zaloId: string; threadId: string; msgId: string }) => Promise<{ success: boolean }>;
+        pinMessage: (params: { zaloId: string; threadId: string; pin: any; localOnly?: boolean }) => Promise<{ success: boolean; error?: string }>;
+        unpinMessage: (params: { zaloId: string; threadId: string; msgId: string }) => Promise<{ success: boolean; error?: string }>;
         bringPinnedToTop: (params: { zaloId: string; threadId: string; msgId: string }) => Promise<{ success: boolean }>;
         getLocalQuickMessages: (params: { zaloId: string }) => Promise<{ success: boolean; items: any[] }>;
         getAllLocalQuickMessages: () => Promise<{ success: boolean; items: any[] }>;
@@ -214,9 +652,12 @@ declare global {
         // Local Pinned Conversations
         getLocalPinnedConversations: (params: { zaloId: string }) => Promise<{ success: boolean; threadIds: string[] }>;
         setLocalPinnedConversation: (params: { zaloId: string; threadId: string; isPinned: boolean }) => Promise<{ success: boolean }>;
-        // Per-account Notification Settings
-        getNotifSettings: (zaloId: string) => Promise<{ success: boolean; settings: any | null; error?: string }>;
-        setNotifSettings: (zaloId: string, settings: any) => Promise<{ success: boolean; error?: string }>;
+        // Auto mark as read: unread conversations (filtered by the time of the last message)
+        getUnreadConversations: (params: { zaloId: string; from?: number; to?: number; includeOthers?: boolean; channel?: string }) => Promise<{ success: boolean; conversations: Array<{ contact_id: string; contact_type: string; channel: string; display_name: string; alias: string; unread_count: number; has_mention: number; last_message_time: number; is_in_others: number; telegram_membership_state: string | null }>; error?: string }>;
+        // Starred messages ("Tin đánh dấu")
+        getStarredMessageKeys: (params: { zaloId: string }) => Promise<{ success: boolean; keys: Array<{ thread_id: string; msg_id: string }>; error?: string }>;
+        getStarredMessages: (params: { zaloIds: string[]; limit?: number; offset?: number }) => Promise<{ success: boolean; items: any[]; hasMore: boolean; error?: string }>;
+        setMessageStarred: (params: { zaloId: string; threadId: string; msgId: string; starred: boolean; snapshot?: any }) => Promise<{ success: boolean; error?: string }>;
         // Local Labels
         getLocalLabels: (params: { zaloId?: string }) => Promise<{ success: boolean; labels: any[] }>;
         upsertLocalLabel: (params: { label: { id?: number; name: string; color: string; textColor?: string; emoji: string; pageIds: string; isActive?: number; sortOrder?: number; shortcut?: string } }) => Promise<{ success: boolean; id?: number; error?: string }>;
@@ -239,10 +680,13 @@ declare global {
         getCampaigns: (params: { zaloId: string }) => Promise<{ success: boolean; campaigns: any[] }>;
         saveCampaign: (params: { zaloId: string; campaign: any }) => Promise<{ success: boolean; id: number; error?: string }>;
         deleteCampaign: (params: { zaloId: string; campaignId: number }) => Promise<{ success: boolean }>;
-        cloneCampaign: (params: { zaloId: string; campaignId: number; includeContacts: boolean; newName?: string }) => Promise<{ success: boolean; id: number; error?: string }>;
-        updateCampaignStatus: (params: { campaignId: number; status: string }) => Promise<{ success: boolean }>;
+        /** contactIds: copy only these contacts (empty = all when includeContacts). targetZaloIds: accounts that get a copy (missing = the owner). */
+        cloneCampaign: (params: CampaignCloneParams) => Promise<CampaignCloneResponse>;
+        updateCampaignStatus: (params: { campaignId: number; status: string }) => Promise<{ success: boolean; error?: string }>;
         addCampaignContacts: (params: { zaloId: string; campaignId: number; contacts: any[] }) => Promise<{ success: boolean; error?: string }>;
         getCampaignContacts: (params: { campaignId: number }) => Promise<{ success: boolean; contacts: any[] }>;
+        /** Contacts sent to → received / seen / replied (shared/analytics/messageEngagement). */
+        getCampaignEngagement: (params: { campaignId: number }) => Promise<CampaignEngagementResponse>;
         deleteCampaignContacts: (params: { campaignId: number; contactIds: string[] }) => Promise<{ success: boolean }>;
         deleteAllCampaignContacts: (params: { campaignId: number }) => Promise<{ success: boolean }>;
         getSendLog: (params: { zaloId: string; opts?: any }) => Promise<{ success: boolean; logs: any[] }>;
@@ -251,7 +695,7 @@ declare global {
         getActivityStats: (params: { zaloId: string; sinceTs: number; untilTs?: number; }) => Promise<{ success: boolean; conversationCount: number; messageCount: number; sentCount: number; receivedCount: number }>;
       };
       analytics: {
-        dashboardOverview: (params: { zaloId: string }) => Promise<{
+        dashboardOverview: (params: { zaloId: string; sinceTs?: number; untilTs?: number; threadType?: number }) => Promise<{
           success: boolean; totalMessages: number; totalSent: number; totalReceived: number;
           totalContacts: number; totalFriends: number; totalGroups: number;
           todayMessages: number; todaySent: number; todayReceived: number;
@@ -275,13 +719,18 @@ declare global {
             id: number; name: string; type: string; status: string; created_at: number;
             total: number; sent: number; failed: number; pending: number; replied: number;
             deliveryRate: number; replyRate: number;
+            delivered: number; deliveredBase: number; seen: number;
+            receivedRate: number | null; seenRate: number; sendsMessage: boolean; channel: string;
           }>;
         }>;
+        /** 1:1 messages sent in the range: recipient → received / seen / replied. */
+        outreach: (params: { zaloId: string; sinceTs: number; untilTs: number; granularity?: 'hour' | 'day' }) => Promise<{ success: boolean; error?: string } & Partial<OutreachStats>>;
         friendRequests: (params: { zaloId: string; sinceTs: number; untilTs: number }) => Promise<{
           success: boolean; totalSent: number; totalReceived: number;
           timeline: Array<{ bucket: string; sent: number; received: number }>;
         }>;
-        workflowAnalytics: (params: { zaloId: string; sinceTs: number; untilTs: number }) => Promise<{
+        /** zaloIds: several accounts in one query (a workflow attached to several counts once). */
+        workflowAnalytics: (params: { zaloId?: string; zaloIds?: string[]; sinceTs: number; untilTs: number }) => Promise<{
           success: boolean; totalRuns: number; successRuns: number; errorRuns: number; successRate: number;
           avgDuration: number;
           topWorkflows: Array<{ workflowName: string; runs: number; successRate: number }>;
@@ -293,7 +742,8 @@ declare global {
           byAssistant: Array<{ assistantName: string; requests: number; tokens: number }>;
           timeline: Array<{ bucket: string; requests: number; tokens: number }>;
         }>;
-        responseTime: (params: { zaloId: string; sinceTs: number; untilTs: number; threadType?: number }) => Promise<{
+        /** zaloIds: several accounts in one query (exact median / min / max over all their replies). */
+        responseTime: (params: { zaloId?: string; zaloIds?: string[]; sinceTs: number; untilTs: number; threadType?: number }) => Promise<{
           success: boolean; avgSeconds: number; medianSeconds: number; minSeconds: number; maxSeconds: number;
           totalConversations: number; totalReplies: number;
           distribution: Array<{ bucket: string; count: number }>;
@@ -308,6 +758,8 @@ declare global {
       };
       file: {
         openDialog: (options?: any) => Promise<any>;
+        /** Path on disk of a File from <input type="file"> or a drop ('' when it has none): Electron has no File.path. */
+        pathForFile?: (file: File) => string;
         saveImage: (params: any) => Promise<any>;
         getAppDataPath: () => Promise<any>;
         openPath: (filePath: string) => Promise<any>;
@@ -316,7 +768,13 @@ declare global {
         saveTempBlob: (params: { base64: string; ext: string; filename?: string }) => Promise<{ success: boolean; filePath?: string; error?: string }>;
         getVideoMeta: (params: { filePath: string }) => Promise<{ success: boolean; thumbPath: string; duration: number; width: number; height: number; error?: string }>;
         readImageAsBase64: (params: { localPath?: string; remoteUrl?: string }) => Promise<{ success: boolean; base64?: string; mimeType?: string; error?: string }>;
-        repairImage: (params: { zaloId: string; msgId: string; threadId?: string; localPath?: string; remoteUrl?: string }) => Promise<{ success: boolean; newLocalPath?: string; error?: string }>;
+        repairImage: (params: { zaloId: string; msgId: string; threadId?: string; localPath?: string; remoteUrl?: string; force?: boolean }) => Promise<{ success: boolean; newLocalPath?: string; expired?: boolean; cached?: boolean; error?: string }>;
+        /** Zalo message photos must exist on the owner's machine (employee machines: the owner's machine downloads them); cached = already present */
+        ensureMessageImage: (params: { zaloId: string; msgId: string; threadId?: string; force?: boolean }) => Promise<{ success: boolean; newLocalPath?: string; expired?: boolean; cached?: boolean; error?: string; code?: string }>;
+        /** Check whether Zalo media is still on the CDN (video / photos in an album). expired=true → the media_expired flag is saved. */
+        checkMediaExpired: (params: { zaloId: string; msgId: string; urls: string[]; force?: boolean }) => Promise<{ success: boolean; expired: boolean; unknown?: boolean; error?: string }>;
+        /** Download the media of one Zalo message to this machine (relays the message when it is not downloaded yet), update local_paths */
+        downloadMessageMedia: (params: { zaloId: string; msgId: string; threadId?: string; kind: 'image' | 'gif' | 'file' | 'voice' | 'video' }) => Promise<{ success: boolean; localPath?: string; localPaths?: Record<string, string>; error?: string }>;
         ensureFaststart: (params: { filePath: string }) => Promise<{ success: boolean; fixed?: boolean; reason?: string; error?: string }>;
         validateLocalImages: (items: Array<{ zaloId: string; msgId: string; threadId?: string; localPath: string; remoteUrl?: string }>) => Promise<{ success: boolean; corrupted: Array<{ zaloId: string; msgId: string; threadId?: string; localPath: string; remoteUrl?: string; reason: string }> }>;
         captureScreenshot: () => Promise<{ success: boolean; screenshots?: Array<{ name: string; id: string; displayId: string; thumbnail: string; width: number; height: number }>; error?: string }>;
@@ -328,10 +786,20 @@ declare global {
       };
       app: {
         setBadge: (count: number) => void;
+        rendererReady: () => void;
+        /** The UI has finished loading the conversation list: only then does main start the heavy background work (Telegram catch-up sync…) */
+        uiSettled: () => void;
         openThread: (params: { zaloId: string; threadId: string; threadType: number }) => void;
         sendBadgeImage: (params: { dataUrl: string; count: number }) => void;
         flashFrame: (active: boolean) => void;
+        /** Windows: the app is running with admin rights (drag-and-drop from File Explorer is blocked) */
+        isElevated?: () => Promise<boolean>;
+        /** Launch Deplao when the computer starts (saved per machine, src/utils/startup/autoLaunch.ts) */
+        getAutoLaunch?: () => Promise<AutoLaunchStatus>;
+        setAutoLaunch?: (patch: { enabled?: boolean; hidden?: boolean }) => Promise<AutoLaunchStatus & { success: boolean; error?: string }>;
       };
+      /** UI language (main: electron/ipc/i18n/i18nIpc.ts, catalogs in resources/locales) */
+      i18n?: { getLanguages: () => Promise<{ current: string; languages: Array<{ code: string; name: string; english: string; coverage: number }> }>; setLanguage: (lang: string) => Promise<{ success: boolean; lang?: string; error?: string }> };
       lockScreen: {
         status: () => Promise<{ success: boolean; enabled?: boolean; biometricEnabled?: boolean; biometricAvailable?: boolean; failedAttempts?: number; isCoolingDown?: boolean; remainingCooldown?: number; error?: string }>;
         setup: (params: { password: string }) => Promise<{ success: boolean; recoveryKey?: string; error?: string }>;
@@ -348,14 +816,27 @@ declare global {
         getItems:    (params: any) => Promise<any>;
         upload:      (params: any) => Promise<any>;
         deleteItem:  (uuid: string) => Promise<any>;
-        getFolders:  (params: { zaloId: string; type?: string }) => Promise<any>;
+        getFolders:  (params: { zaloId: string; ownerZaloIds?: string[]; type?: string }) => Promise<any>;
         createFolder:(params: any) => Promise<any>;
         renameFolder:(id: number, name: string) => Promise<any>;
         deleteFolder:(id: number) => Promise<any>;
         updateItem:  (uuid: string, params: any) => Promise<any>;
       };
 
-      on: (channel: string, callback: (...args: any[]) => void) => () => void;
+      on: {
+        // Employee ↔ owner's machine connection lifecycle events (payload: src/shared/employee/employeeConnection.ts)
+        (channel: 'employee:credentials', callback: (data: EmployeeCredentialsEvent) => void): () => void;
+        (channel: 'employee:resync', callback: (data: EmployeeResyncEvent) => void): () => void;
+        (channel: 'workspace:connectionStatus', callback: (data: WorkspaceConnectionStatusEvent) => void): () => void;
+        // WAN address of the owner's machine (payload: src/shared/cloud/tunnelAddress.ts)
+        (channel: 'employee:bossUrlChanged', callback: (data: EmployeeBossUrlChangedPayload) => void): () => void;
+        (channel: 'relay:tunnelStatusUpdate', callback: (data: RelayTunnelStatus) => void): () => void;
+        // Cloudflare (payload: src/shared/cloud/cloudContracts.ts)
+        (channel: typeof CLOUD_CHANGED_EVENT, callback: (data: CloudChangedPayload) => void): () => void;
+        (channel: typeof CLOUD_RESTORE_PROGRESS_EVENT, callback: (data: RestoreProgress) => void): () => void;
+        (channel: typeof CLOUD_CLEANUP_PROGRESS_EVENT, callback: (data: R2CleanupProgress) => void): () => void;
+        (channel: string, callback: (...args: any[]) => void): () => void;
+      };
       removeAllListeners: (channel: string) => void;
       update: {
         download: () => void;
@@ -364,6 +845,11 @@ declare global {
       logs: {
         getBuffer: () => Promise<{ ts: number; level: string; msg: string }[]>;
         clear:     () => Promise<boolean>;
+        /**
+         * Write one renderer log line to the main process log (IPC 'log:append', prefix [renderer]).
+         * Usually not called directly: Logger (src/utils/Logger) sends warn/error/notice by itself.
+         */
+        append:    (level: 'log' | 'info' | 'warn' | 'error' | 'debug', msg: string) => void;
       };
       workflow: {
         list: () => Promise<{ success: boolean; workflows: any[]; error?: string }>;
@@ -372,6 +858,7 @@ declare global {
         delete: (id: string) => Promise<{ success: boolean; error?: string }>;
         toggle: (id: string, enabled: boolean) => Promise<{ success: boolean; error?: string }>;
         runManual: (id: string, triggerData?: any) => Promise<{ success: boolean; log?: any; error?: string }>;
+        simulate: (id: string, triggerData?: any, triggeredBy?: string) => Promise<{ success: boolean; log?: { simulated?: boolean; simulatedMessages?: Array<{ nodeId: string; label: string; type: string; text: string; threadId?: string }>; nodeResults?: any[]; status?: string; errorMessage?: string }; error?: string }>;
         getLogs: (id: string, limit?: number) => Promise<{ success: boolean; logs: any[]; error?: string }>;
         deleteLogs: (id: string) => Promise<{ success: boolean; error?: string }>;
         clone: (id: string, targetZaloId: string) => Promise<{ success: boolean; newId?: string; error?: string }>;
@@ -394,6 +881,13 @@ declare global {
         execute:        (id: string, action: string, params?: any) => Promise<{ success: boolean; data?: any; error?: string }>;
         executeByType:  (type: string, action: string, params?: any) => Promise<{ success: boolean; data?: any; error?: string }>;
         getWebhookPort: () => Promise<{ success: boolean; port?: number }>;
+        /** Automatic webhook registration for KiotViet / Sapo (services/integrations/posWebhookRegistration.ts). */
+        listWebhooks?: (id: string) => Promise<PosWebhookListResponse>;
+        registerWebhooks?: (id: string, events: string[]) => Promise<PosWebhookListResponse & {
+          created?: string[]; updated?: string[]; kept?: string[]; removed?: number;
+          errors?: Array<{ event: string; message: string }>; notes?: string[];
+        }>;
+        removeWebhook?: (id: string, webhookId: string) => Promise<PosWebhookListResponse>;
       };
       ai: {
         getGlobalConfig:  () => Promise<{ success: boolean; config?: any; error?: string }>;
@@ -405,12 +899,19 @@ declare global {
         saveAssistant:   (assistant: any) => Promise<{ success: boolean; id?: string; error?: string }>;
         deleteAssistant: (id: string) => Promise<{ success: boolean; error?: string }>;
         testAssistant:   (id: string) => Promise<{ success: boolean; message?: string }>;
+        /** Providers that installed apps (plugins) offer to assistants with platform = 'plugin'; an employee workspace lists none (its AI runs on Boss). */
+        pluginProviders?: () => Promise<{ success: boolean; providers: PluginAiProviderInfo[]; error?: string }>;
+        /** Sign-in / plan state of one provider (`ref` = plugin://<pluginId>/<providerId>); `code` is an AI_* error code. */
+        pluginStatus?:   (ref: string) => Promise<{ success: boolean; status?: PluginAiStatus; error?: string; code?: string }>;
+        pluginModels?:   (ref: string) => Promise<{ success: boolean; models: PluginAiModelOption[]; error?: string; code?: string }>;
         getFiles:        (assistantId: string) => Promise<{ success: boolean; files: any[]; error?: string }>;
         uploadFile:      (assistantId: string, filePath: string) => Promise<{ success: boolean; id?: number; fileName?: string; error?: string }>;
         removeFile:      (fileId: number) => Promise<{ success: boolean; error?: string }>;
-        suggest:         (assistantId: string, chatHistory: any[]) => Promise<{ success: boolean; suggestions: string[]; error?: string }>;
+        suggest:         (assistantId: string, chatHistory: any[], count?: number) => Promise<{ success: boolean; suggestions: string[]; error?: string }>;
         chat:            (assistantId: string, messages: any[], structured?: boolean, maxTokens?: number, workflowTools?: boolean, triggerData?: any) => Promise<{ success: boolean; result?: string; recipientRequest?: AIChatRecipientRequest; totalTokens?: number; promptTokens?: number; completionTokens?: number; error?: string }>;
     workflowAgent:   (params: { assistantId: string; currentNodes: any[]; currentEdges: any[]; channel: string; userPrompt: string; history: Array<{ role: 'user' | 'assistant'; content: string }> }) => Promise<any>;
+        /** Use only the caller's messages (no persona / assistant knowledge inserted) - AI Workflow Builder */
+        chatRaw?:        (params: { assistantId: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; maxTokens?: number; temperature?: number }) => Promise<{ success: boolean; result?: string; totalTokens?: number; promptTokens?: number; completionTokens?: number; error?: string }>;
         getAccountAssistant:  (zaloId: string, role: string) => Promise<{ success: boolean; assistant?: any | null; error?: string }>;
         setAccountAssistant:  (zaloId: string, role: string, assistantId: string | null) => Promise<{ success: boolean; error?: string }>;
         getAccountAssistants: (zaloId: string) => Promise<{ success: boolean; suggestion?: string | null; panel?: string | null; error?: string }>;
@@ -464,6 +965,8 @@ declare global {
         create: (params: { username: string; password: string; display_name: string; avatar_url?: string; role?: string }) => Promise<{ success: boolean; employee?: any; error?: string }>;
         update: (employeeId: string, updates: { display_name?: string; avatar_url?: string; password?: string; is_active?: number; role?: string; group_id?: string | null }) => Promise<{ success: boolean; error?: string }>;
         delete: (employeeId: string) => Promise<{ success: boolean; error?: string }>;
+        /** Owner's machine: changing the token signing key → all employees must log in again; `notified` = number of currently connected employees who were notified. */
+        logoutAll: () => Promise<{ success: boolean; notified?: number; error?: string }>;
         setPermissions: (employeeId: string, permissions: Array<{ module: string; can_access: boolean }>) => Promise<{ success: boolean; error?: string }>;
         getPermissions: (employeeId: string) => Promise<{ success: boolean; permissions?: Record<string, boolean>; error?: string }>;
         assignAccounts: (employeeId: string, zaloIds: string[]) => Promise<{ success: boolean; error?: string }>;
@@ -471,11 +974,9 @@ declare global {
         getStats: (employeeId: string, sinceTs?: number, untilTs?: number) => Promise<{ success: boolean; stats?: any; error?: string }>;
         getSessions: (employeeId: string, limit?: number) => Promise<{ success: boolean; sessions?: any[]; error?: string }>;
         login: (username: string, password: string) => Promise<{ success: boolean; token?: string; employee?: any; error?: string }>;
-        validateToken: (token: string) => Promise<{ valid: boolean; employee_id?: string; username?: string; role?: string }>;
+        validateToken: (token: string) => Promise<{ valid: boolean; employee_id?: string; username?: string; role?: string; reason?: 'expired' | 'revoked' | 'inactive' | 'invalid' | 'unavailable' }>;
         setMode: (mode: string) => Promise<{ success: boolean; error?: string }>;
         getMode: () => Promise<{ mode: string }>;
-        connectToBoss: (bossUrl: string, token: string) => Promise<{ success: boolean; error?: string }>;
-        disconnectFromBoss: () => Promise<{ success: boolean; error?: string }>;
         getConnectionStatus: () => Promise<{ connected: boolean; bossUrl: string; latency: number }>;
         proxyAction: (channel: string, params: any) => Promise<any>;
         // Groups
@@ -483,12 +984,13 @@ declare global {
         createGroup: (name: string, color?: string) => Promise<{ success: boolean; group?: any; error?: string }>;
         updateGroup: (groupId: string, updates: { name?: string; color?: string; sort_order?: number }) => Promise<{ success: boolean; error?: string }>;
         deleteGroup: (groupId: string) => Promise<{ success: boolean; error?: string }>;
-        // Analytics
-        analyticsComparison: (sinceTs: number, untilTs: number) => Promise<{ success: boolean; data: any[]; error?: string }>;
-        analyticsMessageTimeline: (sinceTs: number, untilTs: number) => Promise<{ success: boolean; data: any[]; error?: string }>;
+        // Analytics — zaloIds: only activity on these accounts (omitted = every account).
+        // Online hours come from login sessions, which are not per account.
+        analyticsComparison: (sinceTs: number, untilTs: number, zaloIds?: string[]) => Promise<{ success: boolean; data: any[]; error?: string }>;
+        analyticsMessageTimeline: (sinceTs: number, untilTs: number, zaloIds?: string[]) => Promise<{ success: boolean; data: any[]; error?: string }>;
         analyticsOnlineTimeline: (sinceTs: number, untilTs: number) => Promise<{ success: boolean; data: any[]; error?: string }>;
-        analyticsResponseDist: (sinceTs: number, untilTs: number) => Promise<{ success: boolean; data: any[]; error?: string }>;
-        analyticsHourlyActivity: (sinceTs: number, untilTs: number) => Promise<{ success: boolean; data: any[]; error?: string }>;
+        analyticsResponseDist: (sinceTs: number, untilTs: number, zaloIds?: string[]) => Promise<{ success: boolean; data: any[]; error?: string }>;
+        analyticsHourlyActivity: (sinceTs: number, untilTs: number, zaloIds?: string[]) => Promise<{ success: boolean; data: any[]; error?: string }>;
       };
       workspace: {
         list: () => Promise<{ success: boolean; workspaces: any[]; error?: string }>;
@@ -499,27 +1001,56 @@ declare global {
         switch: (id: string) => Promise<{ success: boolean; workspace?: any; error?: string }>;
         isMulti: () => Promise<{ isMulti: boolean }>;
         getDbPath: (id: string) => Promise<{ success: boolean; dbPath?: string; error?: string }>;
-        connectRemote: (id: string, bossUrl: string, token: string) => Promise<{ success: boolean; error?: string }>;
+        /** Save BOTH the URL and the token in the workspace config, then connect through main (main emits employee:credentials). */
+        connectRemote: (id: string, bossUrl: string, token: string) => Promise<{ success: boolean; error?: string; authExpired?: boolean }>;
+        /** Stop the workspace heartbeat, Socket.IO and retry schedule (user disconnected). */
         disconnectRemote: (id: string) => Promise<{ success: boolean; error?: string }>;
-        getConnectionStatus: (id: string) => Promise<{ success: boolean; connected: boolean; bossUrl: string; latency: number; error?: string }>;
-        getAllStatuses: () => Promise<{ success: boolean; statuses: Record<string, { connected: boolean; bossUrl: string; latency: number }>; error?: string }>;
-        loginRemote: (bossUrl: string, username: string, password: string) => Promise<{ success: boolean; token?: string; employee?: any; error?: string }>;
+        getConnectionStatus: (id: string) => Promise<{ success: boolean; connected: boolean; bossUrl: string; latency: number; authExpired?: boolean; retrying?: boolean; connecting?: boolean; error?: string }>;
+        getAllStatuses: () => Promise<{ success: boolean; statuses: Record<string, { connected: boolean; bossUrl: string; latency: number; authExpired?: boolean; retrying?: boolean; connecting?: boolean }>; error?: string }>;
+        loginRemote: (bossUrl: string, username: string, password: string) => Promise<{ success: boolean; token?: string; employee?: any; error?: string; code?: string }>;
+        /**
+         * Save the employee password for a remote workspace: main encrypts it with safeStorage (Windows DPAPI) and never returns it
+         * to the renderer. `saved: false` when the machine cannot encrypt (nothing is saved).
+         */
+        rememberPassword: (id: string, password: string) => Promise<{ success: boolean; saved?: boolean; error?: string }>;
+        hasSavedPassword: (id: string) => Promise<{ success: boolean; saved: boolean; error?: string }>;
+        /**
+         * Log in with the saved password (main decrypts it, same result as loginRemote). If the owner's machine reports a wrong password, main forgets
+         * the saved password (`savedPasswordCleared`). `code: 'NO_SAVED_PASSWORD'` = the saved password cannot be used.
+         */
+        loginRemoteSaved: (id: string, bossUrl: string, username: string) => Promise<{ success: boolean; token?: string; employee?: any; error?: string; code?: string; savedPasswordCleared?: boolean }>;
+        forgetPassword: (id: string) => Promise<{ success: boolean; error?: string }>;
+        /** window 'online' → main checks the owner's machine connection right away (retries failed workspaces, heartbeat now). */
+        networkOnline: () => Promise<{ success: boolean; error?: string }>;
+        /** Fetch the permissions / assigned-accounts snapshot again → 'workspace:initialState' { forced: true }. */
+        refreshSnapshot: (id: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
       };
       relay: {
         startServer: (port?: number) => Promise<{ success: boolean; port?: number; host?: string; error?: string }>;
         stopServer: () => Promise<{ success: boolean; error?: string }>;
-        getServerStatus: () => Promise<{ success: boolean; running?: boolean; port?: number; connectedEmployees?: any[]; localIPs?: string[]; tunnelActive?: boolean; tunnelUrl?: string | null; error?: string }>;
+        getServerStatus: () => Promise<{ success: boolean; running?: boolean; port?: number; connectedEmployees?: any[]; localIPs?: string[]; tunnelActive?: boolean; tunnelUrl?: string | null; tunnel?: RelayTunnelStatus; error?: string }>;
         kickEmployee: (employeeId: string) => Promise<{ success: boolean; error?: string }>;
         startTunnel: () => Promise<{ success: boolean; tunnelUrl?: string; error?: string }>;
         stopTunnel: () => Promise<{ success: boolean; error?: string }>;
-        getTunnelStatus: () => Promise<{ success: boolean; active?: boolean; tunnelUrl?: string | null; error?: string }>;
-        getTunnelConfig: () => Promise<{ success: boolean; provider?: string; authtoken?: string; domain?: string; error?: string }>;
-        setTunnelConfig: (cfg: { provider?: string; authtoken?: string; domain?: string }) => Promise<{ success: boolean; error?: string }>;
+        /** Apply the new tunnel config while running, without disconnecting employees (make-before-break). */
+        restartTunnel: () => Promise<{ success: boolean; tunnelUrl?: string; error?: string }>;
+        getTunnelStatus: () => Promise<{ success: boolean; error?: string } & Partial<RelayTunnelStatus>>;
+        /** ngrok / Cloudflare tokens are never returned to the renderer; it only reports whether they are saved. */
+        getTunnelConfig: () => Promise<{ success: boolean; provider?: string; ngrokTokenSet?: boolean; domain?: string; cfTokenSet?: boolean; cfPublicUrl?: string; autoStart?: boolean; error?: string }>;
+        setTunnelConfig: (cfg: { provider?: string; authtoken?: string; domain?: string; cfToken?: string; cfPublicUrl?: string; autoStart?: boolean }) => Promise<{ success: boolean; error?: string }>;
+        /** Employee: probe the owner's machine address (url, or the workspace's saved address). */
+        probeBossAddress: (params: { url?: string; workspaceId?: string }) => Promise<BossAddressProbeResponse>;
       };
       // ─── Facebook ─────────────────────────────────────────────────────
       fb: {
         addAccount:           (params: { cookie: string; proxyId?: number | null }) => Promise<{ success: boolean; account?: any; facebookId?: string; name?: string; error?: string }>;
         addAccountWithCredentials: (params: { username: string; password: string; twoFASecret?: string; proxyId?: number | null }) => Promise<{ success: boolean; need2FA?: boolean; account?: any; facebookId?: string; name?: string; error?: string; errorTitle?: string }>;
+        startMessengerLiteLogin: (params: { proxyId?: number | null }) => Promise<NativeLoginIpcResult>;
+        submitMessengerLiteLogin: (params: { sessionId: string; input: Record<string, string>; proxyId?: number | null }) => Promise<NativeLoginIpcResult>;
+        waitMessengerLiteLogin: (params: { sessionId: string }) => Promise<NativeLoginIpcResult>;
+        backMessengerLiteLogin: (params: { sessionId: string }) => Promise<NativeLoginIpcResult>;
+        runMessengerLiteWebStep: (params: { sessionId: string }) => Promise<NativeLoginIpcResult>;
+        cancelMessengerLiteLogin: (params: { sessionId: string }) => Promise<{ success: boolean }>;
         removeAccount:        (params: { accountId: string }) => Promise<{ success: boolean; error?: string }>;
         updateCookie:         (params: { accountId: string; cookie: string }) => Promise<{ success: boolean; error?: string }>;
         refreshProfile:       (params: { accountId: string }) => Promise<{ success: boolean; name?: string; avatarUrl?: string; error?: string, facebookId?: string }>;
@@ -528,7 +1059,7 @@ declare global {
         disconnect:           (params: { accountId: string }) => Promise<{ success: boolean; error?: string }>;
         checkHealth:          (params: { accountId: string }) => Promise<{ success: boolean; alive: boolean; listenerConnected: boolean; reason?: string }>;
         sendMessage:          (params: { accountId: string; threadId: string; body: string; options?: any }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
-        sendAttachment:       (params: { accountId: string; threadId: string; filePath: string; body?: string; typeChat?: 'user' | null; fileType?: 'image' | 'video' | 'audio' | 'file' }) => Promise<{ success: boolean; error?: string }>;
+        sendAttachment:       (params: { accountId: string; threadId: string; filePath: string; body?: string; typeChat?: 'user' | null; fileType?: 'image' | 'video' | 'audio' | 'file'; _libraryUuid?: string; replyToMessageId?: string; voice?: boolean }) => Promise<{ success: boolean; error?: string }>;
         sendAttachments:      (params: { accountId: string; threadId: string; filePaths: string[]; body?: string; typeChat?: 'user' | null }) => Promise<{ success: boolean; uploadedCount?: number; totalCount?: number; error?: string }>;
         unsendMessage:        (params: { accountId: string; messageId: string }) => Promise<{ success: boolean; error?: string }>;
         addReaction:          (params: { accountId: string; messageId: string; emoji: string; action: 'add' | 'remove' }) => Promise<{ success: boolean; error?: string }>;
@@ -540,13 +1071,65 @@ declare global {
         changeNickname:       (params: { accountId: string; threadId: string; userId: string; nickname: string }) => Promise<{ success: boolean; error?: string }>;
         loginWithCredentials: (params: { username: string; password: string; twoFASecret?: string }) => Promise<{ success: boolean; result?: any; error?: string }>;
         fetchThreadMessages: (params: { accountId: string; threadId: string; limit?: number; beforeCursor?: string | null }) => Promise<{ success: boolean; messages?: any[]; cursor?: { before: string | null; hasMore: boolean } | null; error?: string }>;
+        /**
+         * A page of messages older than the anchor, saved to the DB: via the bridge (FetchMessagesTask, anchored on a real Messenger message) or, if
+         * the conversation has no message to use as an anchor, the newest page via GraphQL (`source`). code: BRIDGE_DOWN / BRIDGE_OLD / E2EE / FETCH / NOT_CONNECTED
+         */
+        fetchOlderMessages: (params: { accountId: string; threadId: string; beforeTimestampMs?: number; beforeMessageId?: string }) => Promise<
+          | { success: true; saved: number; received: number; stored: number; count: number; hasMoreBefore: boolean; minTimestampMs: number; minMessageId?: string; source: 'lightspeed' | 'graphql' | 'secure_history' }
+          | { success: false; code?: string; error?: string; source?: 'lightspeed' | 'graphql' | 'secure_history' }>;
+        /** Sync Facebook messages by time range (runs in the background, progress via event:fbHistorySync) */
+        startHistorySync: (params: { accountId: string; fromTs: number | null; toTs: number | null }) => Promise<{ success: boolean; status?: FbHistorySyncStatus | null; error?: string }>;
+        cancelHistorySync: (params: { accountId: string }) => Promise<{ success: boolean; status?: FbHistorySyncStatus | null }>;
+        getHistorySyncStatus: (params: { accountId: string }) => Promise<{ success: boolean; status?: FbHistorySyncStatus | null }>;
         refreshContactAvatar: (params: { accountId: string; userId: string }) => Promise<{ success: boolean; avatarUrl?: string; error?: string }>;
         sendTyping:           (params: { accountId: string; threadId: string; isTyping: boolean; isGroup?: boolean }) => Promise<{ success: boolean; error?: string }>;
+        /** The Facebook chat on screen (null = none): encrypted chats exchange typing only while it is shown. */
+        setViewingChat:       (params: { accountId: string; threadId: string | null }) => Promise<{ success: boolean; error?: string }>;
         blockUser:            (params: { accountId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
         unblockUser:          (params: { accountId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
         forwardMessage:       (params: { accountId: string; messageId: string; targetThreadId: string; isGroup?: boolean }) => Promise<{ success: boolean; error?: string }>;
         editMessage:          (params: { accountId: string; messageId: string; text: string }) => Promise<{ success: boolean; error?: string }>;
         createPoll:           (params: { accountId: string; threadId: string; question: string; options: string[] }) => Promise<{ success: boolean; pollId?: string; error?: string }>;
+        votePoll:             (params: { accountId: string; pollId: string; optionIds: string[] }) => Promise<{ success: boolean; error?: string }>;
+        pinMessage:           (params: { accountId: string; messageId: string; threadId: string }) => Promise<{ success: boolean; error?: string }>;
+        unpinMessage:         (params: { accountId: string; messageId: string; threadId: string }) => Promise<{ success: boolean; error?: string }>;
+        sendE2EEMessage:      (params: { accountId: string; chatJid: string; text: string; replyToId?: string; replyToSenderJid?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        getE2EEStatus:        (params: { accountId: string }) => Promise<{ success: boolean; status?: string; connected?: boolean; available?: boolean; error?: string }>;
+        toggleE2EE:           (params: { accountId: string; enable: boolean }) => Promise<{ success: boolean; error?: string }>;
+        sendSeen:             (params: { accountId: string; threadId: string }) => Promise<{ success: boolean; error?: string }>;
+        changeThreadTheme:    (params: { accountId: string; threadId: string; theme: string }) => Promise<{ success: boolean; error?: string }>;
+        createNote:           (params: { accountId: string; text: string; privacy?: string }) => Promise<{ success: boolean; noteId?: string; error?: string }>;
+        addGroupAdmin:        (params: { accountId: string; threadId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
+        createGroup:          (params: { accountId: string; participants: string[]; name: string }) => Promise<{ success: boolean; threadId?: string; renameError?: string; error?: string }>;
+        removeGroupAdmin:     (params: { accountId: string; threadId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
+        changeApprovalMode:   (params: { accountId: string; threadId: string; approved: boolean }) => Promise<{ success: boolean; error?: string }>;
+        approvePendingMember: (params: { accountId: string; threadId: string; userId: string; approve: boolean }) => Promise<{ success: boolean; error?: string }>;
+        getGroupLink:         (params: { accountId: string; threadId: string }) => Promise<{ success: boolean; link?: string; error?: string }>;
+        setGroupLink:         (params: { accountId: string; threadId: string; enable: boolean }) => Promise<{ success: boolean; error?: string }>;
+        /** Messenger people search (friends, other people, Pages, the account's groups). */
+        searchPeople:         (params: { accountId: string; query: string }) => Promise<{ success: boolean; results?: FacebookPersonResult[]; error?: string }>;
+        startChat:            (params: { accountId: string; userId: string; name?: string; avatarUrl?: string; isGroup?: boolean }) => Promise<{ success: boolean; threadId?: string; encrypted?: boolean; error?: string }>;
+        /** muteUntilMs: -1 = until turned back on, Unix ms = until then, 0 = unmute. */
+        setThreadMute:        (params: { accountId: string; threadId: string; muteUntilMs: number }) => Promise<{ success: boolean; error?: string }>;
+        deleteThread:         (params: { accountId: string; threadId: string }) => Promise<{ success: boolean; error?: string }>;
+        acceptMessageRequest: (params: { accountId: string; threadId: string }) => Promise<{ success: boolean; error?: string }>;
+        deleteMessageForMe:   (params: { accountId: string; threadId: string; messageId: string }) => Promise<{ success: boolean; synced?: boolean; error?: string }>;
+        addGroupMembers:      (params: { accountId: string; threadId: string; userIds: string[] }) => Promise<{ success: boolean; error?: string }>;
+        /** A group's name, picture (local path) and members from Messenger; members are saved to the DB. */
+        refreshGroupInfo:     (params: { accountId: string; threadId: string }) => Promise<{ success: boolean; error?: string; name?: string; avatarUrl?: string; memberCount?: number }>;
+        removeGroupMember:    (params: { accountId: string; threadId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
+        leaveGroup:           (params: { accountId: string; threadId: string }) => Promise<{ success: boolean; error?: string }>;
+        setGroupPhoto:        (params: { accountId: string; threadId: string; photoPath: string; mimeType?: string }) => Promise<{ success: boolean; error?: string }>;
+        votePollInThread:     (params: { accountId: string; threadId: string; pollId: string; optionIds: string[] }) => Promise<{ success: boolean; error?: string }>;
+        repairMessageMedia:   (params: { accountId: string; messageId: string }) => Promise<{ success: boolean; localPaths?: Record<string, string>; refreshed?: boolean; expired?: boolean; error?: string }>;
+        sendSticker:          (params: { accountId: string; threadId: string; stickerId: string; url?: string; stickerPath?: string; typeChat?: 'user' | null }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        getRecentStickers:    (params: { accountId: string }) => Promise<{ success: boolean; stickers: Array<{ stickerId: string; key?: string; url: string; localPath?: string }>; error?: string }>;
+        /** Messenger PIN → old encrypted messages (the PIN is never stored). */
+        unlockEncryptedHistory: (params: { accountId: string; pin: string }) => Promise<{ success: boolean; error?: string; code?: string; attemptsRemaining?: number }>;
+        getEncryptedHistoryStatus: (params: { accountId: string }) => Promise<{ success: boolean; unlocked?: boolean; error?: string }>;
+        getUserInfoFacebook: (params: { accountId: string; userId: string }) => Promise<{ success: boolean; name?: string; avatarUrl?: string; error?: string }>;
+        /** @deprecated Compatibility alias for renderer bundles before the IPC rename. */
         getUserInfoFacebookHtml: (params: { accountId: string; userId: string }) => Promise<{ success: boolean; name?: string; avatarUrl?: string; error?: string }>;
         // ─── Scan Data ────────────────────────────────────────────────
         scanGroupMembers:     (params: { accountId: string; groupId: string; cursor?: string | null }) => Promise<{ success: boolean; items: any[]; pageInfo: { endCursor: string | null; hasNextPage: boolean }; error?: string }>;
@@ -581,8 +1164,10 @@ declare global {
         startBot:       (account: { accountId: string; botToken: string; botUsername: string; botFirstName: string }) => Promise<{ success: boolean; error?: string }>;
         stopBot:        (accountId: string) => Promise<{ success: boolean; error?: string }>;
         isBotPolling:   (params: { accountId: string }) => Promise<{ success: boolean; polling: boolean }>;
-        sendMessage:    (params: { accountId: string; chatId: string; text: string; parseMode?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        sendMessage:    (params: { accountId: string; chatId: string; text: string; parseMode?: string; replyMarkup?: Record<string, any>; mentions?: Array<{ uid: string; pos: number; len: number }> }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
         sendPhoto:      (params: { accountId: string; chatId: string; photoPath: string; caption?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        /** Several photos as one album (sendMediaGroup, chunked to 10). */
+        sendPhotoAlbum: (params: { accountId: string; chatId: string; photoPaths: string[]; caption?: string }) => Promise<{ success: boolean; messageId?: string; messageIds?: string[]; error?: string }>;
         sendVideo:      (params: { accountId: string; chatId: string; videoPath: string; caption?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
         sendDocument:   (params: { accountId: string; chatId: string; filePath: string; caption?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
         sendAudio:      (params: { accountId: string; chatId: string; audioPath: string; caption?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
@@ -605,11 +1190,15 @@ declare global {
         signIn2FA:      (password: string) => Promise<{ success: boolean; stringSession?: string; accountId?: string; userInfo?: { firstName: string; lastName: string; phone: string }; error?: string }>;
         startListener:  (account: { accountId: string; phoneNumber: string; stringSession: string }) => Promise<{ success: boolean; error?: string }>;
         stopListener:   (accountId: string) => Promise<{ success: boolean; error?: string }>;
+        /** OS reports connectivity again: main process rebuilds dead MTProto connections now. */
+        networkOnline:  () => Promise<{ success: boolean; error?: string }>;
         sendMessage:    (params: { accountId: string; chatId: string; text: string; mentions?: Array<{ uid: string; pos: number; len: number }> }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
         isConnected:    (accountId: string) => Promise<{ success: boolean; connected: boolean; error?: string }>;
         getActive:      () => Promise<{ success: boolean; listeners: any[]; error?: string }>;
         refreshMessages:(params: { accountId: string }) => Promise<{ success: boolean; inserted?: number; pending?: boolean; error?: string }>;
         fetchSelfAvatar:(accountId: string) => Promise<{ success: boolean; avatarUrl?: string; error?: string }>;
+        /** Avatars of 1:1 chats on screen without one: new avatar URLs by chat id; retry = account not connected yet. */
+        hydrateAvatars: (params: { accountId: string; chatIds: string[] }) => Promise<{ success: boolean; avatars?: Record<string, string>; retry?: boolean; error?: string }>;
         // Message operations
         editMessage:    (params: { accountId: string; chatId: string; messageId: string; text: string }) => Promise<{ success: boolean; error?: string }>;
         deleteMessages: (params: { accountId: string; chatId: string; messageIds: string[] }) => Promise<{ success: boolean; error?: string }>;
@@ -618,18 +1207,58 @@ declare global {
         syncPinnedMessages: (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; pins?: any[]; error?: string }>;
         ensureMessageAvailable: (params: { accountId: string; chatId: string; messageId: string }) => Promise<{ success: boolean; message?: any; error?: string }>;
         sendFile:       (params: { accountId: string; chatId: string; filePath: string; caption?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
-        sendTopicFile:  (params: TelegramForumTopicContext & { filePath: string; caption?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        /** Several photos as ONE album (messages.SendMultiMedia, chunked to 10); topic/reply supported. */
+        sendAlbum:      (params: { accountId: string; chatId: string; filePaths: string[]; caption?: string; topicRootMessageId?: string; replyToMsgId?: string }) => Promise<{ success: boolean; messageId?: string; messageIds?: string[]; error?: string }>;
+        sendTopicFile:  (params: TelegramForumTopicContext & { filePath: string; caption?: string; fileType?: string; replyToMsgId?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
         sendTyping:     (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; error?: string }>;
         sendReaction:   (params: { accountId: string; chatId: string; messageId: string; emoji?: string }) => Promise<{ success: boolean; error?: string }>;
+        /** Reactions usable in a conversation, most used first (strings exactly as in Telegram, without U+FE0F) */
+        getAvailableReactions?: (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; reactions?: string[]; error?: string }>;
+        getQuickReaction?: (params: { accountId: string }) => Promise<{ success: boolean; emoji?: string | null; error?: string }>;
+        /** Fetch the official reactions again (GetMessagesReactions) and overwrite the saved ones */
+        refreshReactions?: (params: { accountId: string; chatId: string; messageIds: string[] }) => Promise<{ success: boolean; applied?: number; error?: string }>;
         // Group management
         getGroupInfo:      (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; info?: any; error?: string }>;
         joinGroup:         (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; requested?: boolean; info?: any; error?: string }>;
+        createGroup:       (params: { accountId: string; title: string; userIds?: string[]; photoPath?: string; ttlPeriod?: number }) => Promise<{ success: boolean; chatId?: string; title?: string; missing?: number; missingInvitees?: TelegramMissingInvitee[]; supergroup?: boolean; photoError?: string; error?: string }>;
+        previewJoinLink:   (params: { accountId: string; link: string }) => Promise<{ success: boolean; title?: string; about?: string; membersCount?: number; isChannel?: boolean; alreadyMember?: boolean; requestNeeded?: boolean; chatId?: string; error?: string }>;
+        joinByLink:        (params: { accountId: string; link: string }) => Promise<{ success: boolean; chatId?: string; title?: string; requested?: boolean; already?: boolean; error?: string }>;
+        addContact:        (params: { accountId: string; phone?: string; username?: string; firstName?: string; lastName?: string }) => Promise<{ success: boolean; userId?: string; displayName?: string; username?: string; phone?: string; error?: string }>;
+        createChannel:     (params: { accountId: string; title: string; about?: string; photoPath?: string; username?: string; userIds?: string[] }) => Promise<TelegramCreateChannelResult>;
+        checkChatUsername: (params: { accountId: string; chatId?: string; username: string }) => Promise<{ success: boolean; available?: boolean; username?: string; error?: string }>;
+        setChatUsername:   (params: { accountId: string; chatId: string; username: string }) => Promise<{ success: boolean; username?: string; link?: string; error?: string }>;
+        getChatSettings:   (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; settings?: TelegramChatSettings; error?: string }>;
+        editChatAbout:     (params: { accountId: string; chatId: string; about: string }) => Promise<{ success: boolean; error?: string }>;
+        revokeInviteLink:  (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; link?: string; error?: string }>;
+        toggleSignatures:  (params: { accountId: string; chatId: string; enabled: boolean }) => Promise<{ success: boolean; error?: string }>;
+        getDiscussionGroups: (params: { accountId: string }) => Promise<{ success: boolean; groups?: Array<{ id: string; title: string; membersCount: number; basicGroup: boolean }>; error?: string }>;
+        setDiscussionGroup: (params: { accountId: string; chatId: string; groupId?: string | null; showHistory?: boolean }) => Promise<{ success: boolean; needsHistory?: boolean; error?: string }>;
+        setHistoryTtl:     (params: { accountId: string; chatId: string; period: number }) => Promise<{ success: boolean; ttlPeriod?: number; error?: string }>;
+        deleteChat:        (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; error?: string }>;
+        inviteUsers:       (params: { accountId: string; chatId: string; userIds: string[] }) => Promise<{ success: boolean; invited?: number; missingInvitees?: TelegramMissingInvitee[]; error?: string }>;
+        getContacts:       (params: { accountId: string }) => Promise<{ success: boolean; contacts?: TelegramContactItem[]; error?: string }>;
+        deleteContacts:    (params: { accountId: string; userIds: string[] }) => Promise<{ success: boolean; error?: string }>;
+        getCallHistory:    (params: { accountId: string; missed?: boolean; offsetId?: number; limit?: number }) => Promise<{ success: boolean; items?: TelegramCallHistoryItem[]; nextOffsetId?: number; hasMore?: boolean; error?: string }>;
+        declineCall:       (params: { accountId: string; callId: string; accessHash: string; video?: boolean }) => Promise<{ success: boolean; error?: string }>;
         getGroupMembers:   (params: { accountId: string; chatId: string; limit?: number }) => Promise<{ success: boolean; members?: any[]; error?: string }>;
+        /** Group admins + custom titles (role 1 = creator, 2 = admin); a saved copy under 6 hours old makes no network call. */
+        getGroupAdmins:    (params: { accountId: string; chatId: string; refresh?: boolean }) => Promise<{ success: boolean; admins?: Array<{ memberId: string; role: number; rank: string }>; error?: string }>;
+        /** @mention picker: search members of a large Telegram group (name / @username) and save to the DB; complete = all matching people have been found. */
+        searchGroupMembers: (params: { accountId: string; chatId: string; query: string; limit?: number }) => Promise<{ success: boolean; found?: number; complete?: boolean; error?: string }>;
         hydrateMessageSenders: (params: { accountId: string; chatId: string; messageIds: string[]; senderIds?: string[] }) => Promise<{ success: boolean; members?: any[]; error?: string }>;
         setDialogMute:     (params: { accountId: string; chatId: string; muteUntil: number }) => Promise<{ success: boolean; muteUntil?: number; error?: string }>;
         setDialogArchived: (params: { accountId: string; chatId: string; archived: boolean }) => Promise<{ success: boolean; folderId?: number; error?: string }>;
         setDialogPin:      (params: { accountId: string; chatId: string; pinned: boolean }) => Promise<{ success: boolean; error?: string }>;
         getMessageReactions: (params: { accountId: string; chatId: string; messageId: string; reaction?: string; offset?: string; limit?: number }) => Promise<{ success: boolean; reactions?: Array<{ userId: string; emoji: string; date: number }>; count?: number; nextOffset?: string; error?: string }>;
+        /** "Đã xem" (seen) status of my sent message: group → list of viewers; direct chat → readAt (ms). */
+        getMessageReadParticipants?: (params: { accountId: string; chatId: string; messageId: string }) => Promise<{
+          success: boolean;
+          kind?: 'group' | 'private';
+          participants?: Array<{ userId: string; date: number; name: string }>;
+          readAt?: number;
+          reason?: 'too_big' | 'too_old' | 'privacy' | 'not_read' | 'error';
+          error?: string;
+        }>;
         addChatUser:       (params: { accountId: string; chatId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
         deleteChatUser:    (params: { accountId: string; chatId: string; userId: string; revokeHistory?: boolean }) => Promise<{ success: boolean; error?: string }>;
         editChatTitle:     (params: { accountId: string; chatId: string; title: string }) => Promise<{ success: boolean; error?: string }>;
@@ -639,15 +1268,78 @@ declare global {
         blockUser:         (params: { accountId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
         unblockUser:       (params: { accountId: string; userId: string }) => Promise<{ success: boolean; error?: string }>;
         exportChatInvite:  (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; link?: string; error?: string }>;
-        readChatHistory:   (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; error?: string }>;
+        /** historyOnly: only ReadHistory (new messages while chatting), does not read @ / reactions; by default both are read */
+        readChatHistory:   (params: { accountId: string; chatId: string; historyOnly?: boolean }) => Promise<{ success: boolean; error?: string }>;
         readForumTopic:    (params: { accountId: string; chatId: string; topMsgId: string; readMaxId?: string }) => Promise<{ success: boolean; error?: string }>;
-        getMessages:       (params: { accountId: string; chatId: string; limit?: number; offsetId?: number; topicRootMessageId?: string }) => Promise<{ success: boolean; messages?: any[]; error?: string }>;
-        repairMessageMedia:(params: { accountId: string; chatId: string; messageId: string }) => Promise<{ success: boolean; localPaths?: Record<string, string>; attachments?: any[]; msgType?: string; error?: string }>;
+        getMessages:       (params: { accountId: string; chatId: string; limit?: number; offsetId?: number; topicRootMessageId?: string; returnMessages?: boolean }) => Promise<{ success: boolean; messages?: any[]; count?: number; error?: string }>;
+        /** urgent = the user clicked download / retry (moves to the top of the download queue) */
+        repairMessageMedia:(params: { accountId: string; chatId: string; messageId: string; urgent?: boolean }) => Promise<{ success: boolean; localPaths?: Record<string, string>; attachments?: any[]; msgType?: string; error?: string }>;
+        /** Open Telegram conversation → the file download queue prioritizes this conversation (null = no Telegram conversation is open) */
+        setDownloadFocus?: (params: { accountId: string | null; threadId: string | null }) => Promise<{ success: boolean }>;
+        /** Channel post comments (discussion group): comment permission + comments, old → new */
+        getPostDiscussion?: (params: { accountId: string; channelId: string; postId: string; mode?: 'initial' | 'older' | 'newer' | 'latest'; offsetId?: number; limit?: number }) => Promise<{
+          success: boolean; error?: string;
+          discussion?: {
+            chatId: string; rootId: string; title: string; avatar: string; isMember: boolean; canWrite: boolean; joinMode: 'none' | 'join' | 'request'; reason: string;
+            total: number; unreadCount: number; readInboxMaxId: number; maxId: number;
+          };
+          comments?: any[];
+          /** null = this page does not check that side */
+          hasOlder?: boolean | null; hasNewer?: boolean | null;
+          anchor?: 'top' | 'unread' | 'bottom' | null;
+        }>;
+        /** Read comments up to readMaxId (messages.readDiscussion); with channelId / postId → new attachments of the channel post */
+        readPostDiscussion?: (params: { accountId: string; chatId: string; rootId: string; readMaxId: number; channelId?: string; postId?: string }) => Promise<{ success: boolean; attachments?: string; error?: string }>;
+        refreshPostStats?: (params: { accountId: string; chatId: string; messageIds: string[]; increment?: boolean }) => Promise<{
+          success: boolean; error?: string; updates?: Array<{ msgId: string; attachments: string }>; peers?: Record<string, { name: string; avatar: string }>;
+        }>;
+        /** Results of the polls currently shown (messages.getPollResults); updates = new attachments of changed messages */
+        refreshPollResults?: (params: { accountId: string; chatId: string; messageIds: string[] }) => Promise<{
+          success: boolean; error?: string; updates?: Array<{ msgId: string; attachments: string }>;
+        }>;
+        /** Vote in a poll: options = the base64 `option` of the chosen answers, [] = take the vote back; attachments = the poll's new attachments */
+        votePoll?: (params: { accountId: string; chatId: string; messageId: string; options: string[] }) => Promise<{ success: boolean; attachments?: string; error?: string }>;
+        /** Who voted in a public poll (messages.getPollVotes): one page, of one option when `option` (base64 bytes) is given */
+        getPollVoters?: (params: { accountId: string; chatId: string; messageId: string; option?: string; offset?: string; limit?: number }) => Promise<{
+          success: boolean; count?: number; nextOffset?: string; error?: string;
+          voters?: Array<{ id: string; name: string; avatar: string; options: string[]; date: number }>;
+        }>;
+        /** Supergroup upgraded from a basic group: links the old group's history; linked = new link (reload the messages) */
+        linkUpgradedGroup?: (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; oldChatId?: string; linked?: boolean; error?: string }>;
+        downloadRichMedia?: (params: { accountId: string; chatId: string; messageId: string; mediaId?: string }) => Promise<{ success: boolean; localPaths?: Record<string, string>; error?: string }>;
+        /** Link cards of old records: fetch attachments again in batches (≤ 100 messages / conversation), without downloading media */
+        refreshMessageAttachments?: (params: { accountId: string; chatId: string; messageIds: string[] }) => Promise<{
+          success: boolean; messages?: Array<{ messageId: string; attachments: any[] }>; error?: string;
+        }>;
         repairEmptyMessages:(params: { accountId: string; chatId: string; messageIds: string[] }) => Promise<{ success: boolean; results?: Array<{ messageId: string; resolved: boolean; content: string; msgType: string; attachments: any[]; mediaClass: string }>; error?: string }>;
         repairMessageQuotes:(params: { accountId: string; chatId: string; items: Array<{ messageId: string; replyToId: string }> }) => Promise<{ success: boolean; results?: Array<{ messageId: string; replyToId: string; status: 'repaired' | 'topic_routing' | 'not_found' | 'deferred' | 'invalid'; quoteData?: string }>; error?: string }>;
         getFullChat:       (params: { accountId: string; chatId: string }) => Promise<{ success: boolean; info?: any; error?: string }>;
         getUserProfile:    (params: { accountId: string; userId: string; chatId?: string }) => Promise<{ success: boolean; profile?: any; error?: string }>;
         resolveUsername:   (params: { accountId: string; username: string }) => Promise<{ success: boolean; peer?: any; error?: string }>;
+        // Bot Mini App (lib/chat/telegram/telegramMiniApp) + login button (keyboardButtonUrlAuth)
+        requestWebView?:   (params: { accountId: string; botId: string; url: string; fromBotMenu?: boolean; peerId?: string; themeParams?: Record<string, string> }) => Promise<{ success: boolean; webViewUrl?: string; queryId?: string; error?: string }>;
+        requestMainWebView?: (params: { accountId: string; botId: string; startParam?: string; peerId?: string; themeParams?: Record<string, string> }) => Promise<{ success: boolean; webViewUrl?: string; queryId?: string; error?: string }>;
+        prolongWebView?:   (params: { accountId: string; botId: string; queryId: string; peerId?: string }) => Promise<{ success: boolean; expired?: boolean; error?: string }>;
+        miniAppCustomMethod?: (params: { accountId: string; botId: string; method: string; params?: unknown }) => Promise<{ success: boolean; result?: unknown; error?: string }>;
+        miniAppWriteAccess?: (params: { accountId: string; botId: string; action: 'check' | 'allow' }) => Promise<{ success: boolean; allowed?: boolean; error?: string }>;
+        miniAppSharePhone?: (params: { accountId: string; botId: string }) => Promise<{ success: boolean; error?: string }>;
+        requestUrlAuth?:   (params: { accountId: string; peerId: string; msgId: number; buttonId: number }) => Promise<{ success: boolean; info?: UrlAuthInfo; error?: string }>;
+        acceptUrlAuth?:    (params: { accountId: string; peerId: string; msgId: number; buttonId: number; writeAllowed?: boolean; sharePhone?: boolean }) => Promise<{ success: boolean; url?: string | null; error?: string }>;
+        // Telegram links opened in the app (lib/chat/links/chatLinks)
+        resolvePhone?:     (params: { accountId: string; phone: string }) => Promise<{ success: boolean; peer?: any; error?: string }>;
+        getBotApp?:        (params: { accountId: string; botId: string; shortName: string }) => Promise<{ success: boolean; app?: { id: string; accessHash: string; title: string; description: string; inactive: boolean; requestWriteAccess: boolean }; error?: string }>;
+        requestAppWebView?: (params: { accountId: string; botId: string; appId: string; accessHash: string; startParam?: string; writeAllowed?: boolean; peerId?: string; themeParams?: Record<string, string> }) => Promise<{ success: boolean; webViewUrl?: string; queryId?: string; error?: string }>;
+        startBot?:         (params: { accountId: string; botId: string; startParam: string }) => Promise<{ success: boolean; error?: string }>;
+        /** Callback / game / copy / profile buttons of a bot message: main re-reads the [row][column] button from the message, then returns the action to take */
+        pressInlineButton?: (params: { accountId: string; chatId: string; msgId: number; row: number; col: number }) => Promise<{
+          success: boolean;
+          action?:
+            | { kind: 'answer'; message: string; alert: boolean; url: string }
+            | { kind: 'copy'; text: string }
+            | { kind: 'profile'; userId: string }
+            | { kind: 'unsupported'; reason: string };
+          error?: string;
+        }>;
         searchContacts:    (params: { accountId: string; query: string }) => Promise<{ success: boolean; peers?: any[]; error?: string }>;
         getPeers:          (params: { accountId: string; peerType?: string }) => Promise<{ success: boolean; peers?: any[]; error?: string }>;
         // Forum / Topics
@@ -657,16 +1349,27 @@ declare global {
         getForumTopicMessages:(params: TelegramForumTopicContext & { limit?: number }) => Promise<{ success: boolean; messages?: any[]; error?: string }>;
         createForumTopic:     (params: { accountId: string; chatId: string; title: string; iconColor?: number; iconEmojiId?: string }) => Promise<{ success: boolean; topicId?: string; error?: string }>;
         editForumTopic:       (params: TelegramForumTopicContext & { title?: string; iconEmojiId?: string; closed?: boolean; pinned?: boolean }) => Promise<{ success: boolean; error?: string }>;
-        sendTopicMessage:     (params: TelegramForumTopicContext & { text: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        sendTopicMessage:     (params: TelegramForumTopicContext & { text: string; replyToMsgId?: string; mentions?: Array<{ uid: string; pos: number; len: number }> }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
         // Sticker / GIF
         getStickerSets:       (params: { accountId: string }) => Promise<{ success: boolean; sets?: any[]; error?: string }>;
         getStickerSetStickers:(params: { accountId: string; setId: string; accessHash?: string; shortName?: string }) => Promise<{ success: boolean; stickers?: any[]; error?: string }>;
         getRecentStickers:    (params: { accountId: string }) => Promise<{ success: boolean; stickers?: any[]; error?: string }>;
-        getGifs:              (params: { accountId: string }) => Promise<{ success: boolean; gifs?: any[]; error?: string }>;
-        searchGifs:           (params: { accountId: string; query: string }) => Promise<{ success: boolean; gifs?: any[]; error?: string }>;
-        sendSticker:          (params: { accountId: string; chatId: string; stickerId: string; accessHash?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
-        sendGif:              (params: { accountId: string; chatId: string; documentId: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        /** The account's saved GIFs. */
+        getGifs:              (params: { accountId: string }) => Promise<{ success: boolean; gifs?: TelegramStickerItem[]; error?: string }>;
+        /** Search GIFs via @gif (empty query = trending); empty nextOffset = no more results. */
+        searchGifs:           (params: { accountId: string; query: string; offset?: string }) => Promise<{ success: boolean; gifs?: TelegramStickerItem[]; nextOffset?: string; error?: string }>;
+        sendSticker:          (params: { accountId: string; chatId: string; stickerId: string; accessHash?: string; replyToMsgId?: string; topicRootMessageId?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
+        sendGif:              (params: { accountId: string; chatId: string; documentId: string; replyToMsgId?: string; topicRootMessageId?: string }) => Promise<{ success: boolean; messageId?: string; error?: string }>;
         downloadSticker:      (params: { accountId: string; stickerId: string; accessHash?: string }) => Promise<{ success: boolean; localPath?: string; error?: string }>;
+        /** Account-synced sticker table: installed sets + recent + favorites. */
+        getStickerPanel:      (params: { accountId: string }) => Promise<{ success: boolean; sets?: TelegramStickerSetInfo[]; recent?: TelegramStickerItem[]; faved?: TelegramStickerItem[]; error?: string }>;
+        getStickerSet:        (params: { accountId: string; setId?: string; accessHash?: string; shortName?: string }) => Promise<{ success: boolean; set?: TelegramStickerSetInfo; stickers?: TelegramStickerItem[]; error?: string }>;
+        getStickerSetOfMessage:(params: { accountId: string; chatId: string; messageId: string }) => Promise<{ success: boolean; set?: TelegramStickerSetInfo; stickers?: TelegramStickerItem[]; error?: string }>;
+        setStickerSetInstalled:(params: { accountId: string; setId?: string; accessHash?: string; shortName?: string; installed: boolean }) => Promise<{ success: boolean; installed?: boolean; error?: string }>;
+        getStickerFile:       (params: { accountId: string; docId: string; variant?: 'thumb' | 'full' }) => Promise<{ success: boolean; localPath?: string; kind?: TelegramStickerFileKind; error?: string }>;
+        saveGif:              (params: { accountId: string; docId: string; saved?: boolean }) => Promise<{ success: boolean; saved?: boolean; error?: string }>;
+        /** Search sticker sets; empty query = trending sets. */
+        searchStickerSets:    (params: { accountId: string; query?: string }) => Promise<{ success: boolean; sets?: TelegramCoveredStickerSet[]; error?: string }>;
       };
       // ─── Proxy ───────────────────────────────────────────────────────────
       proxy: {
@@ -675,6 +1378,8 @@ declare global {
         update:        (id: number, proxy: any) => Promise<{ success: boolean; proxy?: any; error?: string }>;
         delete:        (id: number) => Promise<{ success: boolean; error?: string }>;
         setAccount:    (zaloId: string, proxyId: number | null) => Promise<{ success: boolean; error?: string }>;
+        /** Add / change / remove the proxy of a Zalo or Facebook account, then reconnect right away; connected=false: saved, but could not reconnect yet */
+        applyToAccount: (accountId: string, proxyId: number | null, opts?: { force?: boolean }) => Promise<{ success: boolean; proxyId?: number | null; changed?: boolean; connected?: boolean; reconnectError?: string; error?: string }>;
         getForAccount: (zaloId: string) => Promise<{ success: boolean; proxy?: any; error?: string }>;
         test:          (proxy: any) => Promise<{ success: boolean; ms?: number; status?: number; error?: string }>;
       };
@@ -752,12 +1457,16 @@ declare global {
       notifyUnreadCount:   (params: any) => Promise<{ success: boolean; count: number; error?: string }>;
       notifyDelete:        (params: any) => Promise<{ success: boolean; error?: string }>;
       notifyDeleteAll:     (params: any) => Promise<{ success: boolean; error?: string }>;
+      notifyZaloStatus:    (params: any) => Promise<{ success: boolean; zalo?: ErpZaloNotifyStatus; error?: string; code?: string }>;
+      notifySetZaloSettings:(params: { settings: Partial<ErpZaloNotifySettings> }) => Promise<{ success: boolean; settings?: ErpZaloNotifySettings; error?: string; code?: string }>;
+      notifyTestZalo:      (params: { employeeId: string }) => Promise<{ success: boolean; sent?: boolean; error?: string; code?: string }>;
     };
   };
 }
 }
 
-function isErpPermissionDeniedResponse(result: any): boolean {
+/** ERP result denied for lack of permission (IPC withErpAuth, or employee REST → owner's machine: `code: 'permission_denied'`). */
+export function isErpPermissionDeniedResponse(result: any): boolean {
   if (!result || result.success !== false) return false;
   const errorText = String(result.error || '');
   return result.code === 'permission_denied' || /permission denied/i.test(errorText);
@@ -766,26 +1475,27 @@ function isErpPermissionDeniedResponse(result: any): boolean {
 function normalizeErpPermissionMessage(rawError?: string): string {
   const message = String(rawError || '').trim();
   if (!message) {
-    return 'Tài khoản hiện tại không có quyền thực hiện thao tác ERP này. Vui lòng liên hệ quản trị viên để được cấp quyền phù hợp.';
+    return tr('Tài khoản hiện tại không có quyền thực hiện thao tác ERP này. Vui lòng liên hệ quản trị viên để được cấp quyền phù hợp.');
   }
 
   const actionMatch = message.match(/action="([^"]+)"/i);
   if (actionMatch?.[1]) {
-    return `Bạn không có quyền thực hiện thao tác ERP: ${actionMatch[1]}. Vui lòng liên hệ quản trị viên để được cấp quyền.`;
+    return tr('Bạn không có quyền thực hiện thao tác ERP: {{v1}}. Vui lòng liên hệ quản trị viên để được cấp quyền.', { v1: actionMatch[1] });
   }
 
   const plainMatch = message.match(/permission denied:?\s*(.+)$/i);
   if (plainMatch?.[1]) {
-    return `Bạn không có quyền thực hiện thao tác ERP: ${plainMatch[1]}. Vui lòng liên hệ quản trị viên để được cấp quyền.`;
+    return tr('Bạn không có quyền thực hiện thao tác ERP: {{v1}}. Vui lòng liên hệ quản trị viên để được cấp quyền.', { v1: plainMatch[1] });
   }
 
-  return 'Tài khoản hiện tại không có quyền thực hiện thao tác ERP này. Vui lòng liên hệ quản trị viên để được cấp quyền phù hợp.';
+  return tr('Tài khoản hiện tại không có quyền thực hiện thao tác ERP này. Vui lòng liên hệ quản trị viên để được cấp quyền phù hợp.');
 }
 
-function reportErpPermissionDenied(result: any) {
+/** "không có quyền ERP" (no ERP permission) dialog, shared by ipc.erp and ERP commands via DataAccessor in employee mode. */
+export function reportErpPermissionDenied(result: any) {
   const state = useAppStore.getState();
   state.showErpPermissionDialog({
-    title: 'Bạn không có quyền thao tác ERP',
+    title: tr('Bạn không có quyền thao tác ERP'),
     message: normalizeErpPermissionMessage(result?.error),
     details: result?.error,
   });
@@ -810,6 +1520,15 @@ function wrapErpApi<T extends Record<string, any> | undefined>(api: T): T {
   return wrapped as T;
 }
 
+/** Settings → Notifications → Launch at startup (main: src/utils/startup/autoLaunch.ts). */
+export interface AutoLaunchStatus {
+  supported: boolean;
+  enabled: boolean;
+  hidden: boolean;
+  blocked: boolean;
+  platform: string;
+}
+
 const erp = wrapErpApi(window.electronAPI?.erp);
 
 // The renderer can also be opened directly by Vite in a normal browser for
@@ -822,10 +1541,12 @@ const noopRemoveAllListeners = (_channel: string) => {};
 
 export const ipc = {
   login: window.electronAPI?.login,
+  mobileSync: window.electronAPI?.mobileSync,
   zalo: window.electronAPI?.zalo,
   db: window.electronAPI?.db,
   file: window.electronAPI?.file,
   app: window.electronAPI?.app,
+  i18n: window.electronAPI?.i18n,
   window: window.electronAPI?.window,
   shell: window.electronAPI?.shell,
   util: window.electronAPI?.util,
@@ -840,6 +1561,9 @@ export const ipc = {
   employee: window.electronAPI?.employee,
   workspace: window.electronAPI?.workspace,
   relay: window.electronAPI?.relay,
+  api: window.electronAPI?.api,
+  plugins: window.electronAPI?.plugins,
+  cloudflare: window.electronAPI?.cloudflare,
   fb: window.electronAPI?.fb,
   telegram: window.electronAPI?.telegram,
   telegramUser: window.electronAPI?.telegramUser,
@@ -854,10 +1578,10 @@ export const ipc = {
 };
 
 /**
- * Build auth object cho Zalo IPC calls, luôn kèm accountId để resolveZaloId
- * fallback đúng khi cookies rỗng + có nhiều connections active.
+ * Build the auth object for Zalo IPC calls; always includes accountId so that resolveZaloId
+ * falls back correctly when cookies are empty and several connections are active.
  *
- * Dùng thay vì `{ cookies: acc.cookies, imei: acc.imei, userAgent: acc.user_agent }`
+ * Use this instead of `{ cookies: acc.cookies, imei: acc.imei, userAgent: acc.user_agent }`
  */
 export function buildZaloAuth(acc: { cookies?: string; imei?: string; user_agent?: string; zalo_id?: string }, accountId?: string) {
   return {

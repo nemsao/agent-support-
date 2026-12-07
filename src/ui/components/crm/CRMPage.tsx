@@ -1,43 +1,71 @@
-import React, { useEffect, useCallback, useState } from 'react';
-import { useCRMStore, CRMContact } from '@/store/crmStore';
-import { useAccountStore } from '@/store/accountStore';
-import { useAppStore, LabelData } from '@/store/appStore';
-import DataAccessor from '@/lib/data/DataAccessor';
+import React, { useEffect, useCallback, useRef, useState } from 'react';
+import { useCRMStore, CRMContact } from '@/store/crm/crmStore';
+import { useAccountStore } from '@/store/accounts/accountStore';
+import { useAppStore, LabelData } from '@/store/app/appStore';
+import DataAccessor, { isReadFailure } from '@/lib/data/DataAccessor';
+import { useEmployeeResync } from '@/hooks/accounts/useEmployeeResync';
+import { relayEventAccount, THREAD_LABELS_CHANGED_EVENT } from '@/lib/chat/realtime/relayUiEvents';
 import ipc, { buildZaloAuth } from '@/lib/ipc';
+import { refreshStaleContacts } from '@/lib/contacts/contactRefresh';
 import CRMContactList from './contacts/CRMContactList';
 import CRMContactDetailPanel from './contacts/CRMContactDetailPanel';
 import BulkActionBar from './contacts/BulkActionBar';
 import CampaignList from './campaigns/CampaignList';
 import CampaignDetail from './campaigns/CampaignDetail';
 import CampaignCreateModal from './campaigns/CampaignCreateModal';
-import CampaignCloneModal from './campaigns/CampaignCloneModal';
+import CampaignCloneModal, { type CampaignCloneOptions } from './campaigns/CampaignCloneModal';
 import TargetSelector from './campaigns/TargetSelector';
 import ZaloLabelSelector from './tags/ZaloLabelSelector';
-import LocalLabelSelector from '@/components/common/LocalLabelSelector';
+import LocalLabelSelector from '@/components/common/inputs/LocalLabelSelector';
 import QueueStatusBar from './queue/QueueStatusBar';
 import SendHistoryLog from './queue/SendHistoryLog';
 import GroupMembersTab from './groups/GroupMembersTab';
 import CRMSearchTab from './search/CRMSearchTab';
 import CRMRequestsTab from './search/CRMRequestsTab';
 import AddToContactsModal from './contacts/AddToContactsModal';
-import AccountSelectorDropdown from '@/components/common/AccountSelectorDropdown';
-import { getCapability, type Channel } from '../../../configs/channelConfig';
+import AccountSelectorDropdown from '@/components/common/accounts/AccountSelectorDropdown';
+import { getCapability, resolveAccountChannel, type Channel } from '../../../configs/channels/channelConfig';
+import { buildCRMContactFilters } from '../../../shared/crm/crmContactFilters';
+import { campaignInvitesToGroups } from '../../../shared/crm/campaignCopy';
 import ScanPanel from './scan/ScanPanel';
 import ScanHistoryTab from './scan/ScanHistoryTab';
 import ScanStatsTab from './scan/ScanStatsTab';
 import { Spinner } from '@/components/common/PageLoading';
-import { CHANNEL } from '@/lib/channelHelper';
+import { CHANNEL } from '@/lib/channels/channelHelper';
 import {
-  CampaignIcon, ChartIcon, ClipboardListIcon, CloudIcon, HardDriveIcon, SearchIcon, SendIcon, UserIcon,
+  CampaignIcon, ChartIcon, ClipboardListIcon, CloudIcon, HardDriveIcon, PlusIcon, SearchIcon, SendIcon, UserIcon,
   UserPlusIcon, UsersIcon, WifiIcon
 } from '@/components/common/icons';
+import { Button, EmptyState } from '@/components/ui';
+import { tr, appLocale } from '../../../shared/i18n';
+import { trx } from '@/lib/i18n/trx';
 
+
+/**
+ * The account that owns the contact list / campaigns currently in useCRMStore (the store outlives CRMPage).
+ * A failed load only keeps the old list when it belongs to the account being viewed.
+ */
+let crmContactsOwner: string | null = null;
+let crmCampaignsOwner: string | null = null;
+
+/** Fixed empty array: `labels[id] || []` creates a new array on every render, which makes the contact query run again and again. */
+const NO_LABELS: LabelData[] = [];
+
+/** Short load-error notice above the list: the old data (if any) is still shown, not replaced by "trống" (empty). */
+function LoadFailedBanner({ text, onRetry, busy }: { text: string; onRetry: () => void; busy?: boolean }) {
+  return (
+    <div role="status" className="flex items-center justify-center gap-2 px-4 py-2 text-xs text-muted-foreground bg-muted/50 border-b border-border">
+      <span>{text}</span>
+      <Button variant="link" size="sm" className="text-xs" onClick={onRetry} disabled={busy}>{tr('Thử lại')}</Button>
+    </div>
+  );
+}
 
 // ── Wizard Step Indicator ────────────────────────────────────────────────
 function WizardStepIndicator({ currentStep }: { currentStep: number }) {
   const steps = [
-    { num: 1, label: 'Tạo chiến dịch' },
-    { num: 2, label: 'Thêm liên hệ' },
+    { num: 1, label: tr('Tạo chiến dịch') },
+    { num: 2, label: tr('Thêm liên hệ') },
   ];
   return (
     <div className="flex items-center justify-center gap-2 py-3">
@@ -49,17 +77,17 @@ function WizardStepIndicator({ currentStep }: { currentStep: number }) {
                 ? 'bg-blue-600 text-white'
                 : s.num === currentStep
                   ? 'bg-blue-600/20 text-blue-400 border-2 border-blue-500'
-                  : 'bg-gray-700 text-gray-400'
+                  : 'bg-muted text-muted-foreground'
             }`}>
               {s.num < currentStep ? '✓' : s.num}
             </div>
             <span className={`text-xs font-medium ${
-              s.num <= currentStep ? 'text-gray-200' : 'text-gray-400'
+              s.num <= currentStep ? 'text-foreground' : 'text-muted-foreground'
             }`}>{s.label}</span>
           </div>
           {i < steps.length - 1 && (
             <div className={`w-8 h-0.5 ${
-              s.num < currentStep ? 'bg-blue-500' : 'bg-gray-700'
+              s.num < currentStep ? 'bg-blue-500' : 'bg-muted'
             }`} />
           )}
         </React.Fragment>
@@ -74,7 +102,7 @@ export default function CRMPage() {
   const store = useCRMStore();
   const hasUnreadRequestDot = !!(activeAccountId && crmRequestUnseenByAccount[activeAccountId]);
 
-  // Red dot cho tab Nhóm → Quét thành viên (chưa xem)
+  // Red dot on the Groups tab → Member scan (not seen yet)
   const [hasScanNewDot, setHasScanNewDot] = useState(() => {
     try { return localStorage.getItem('scanTabSeen') !== 'true'; } catch { return false; }
   });
@@ -82,7 +110,9 @@ export default function CRMPage() {
   const activeAccount = accounts.find(a => a.zalo_id === activeAccountId);
   const channelCap = getCapability((activeAccount?.channel || CHANNEL.ZALO) as Channel);
 
-  const zaloLabels: LabelData[] = activeAccountId ? (labels[activeAccountId] || []) : [];
+  const zaloLabels: LabelData[] = (activeAccountId && labels[activeAccountId]) || NO_LABELS;
+  // The conversation list of a Zalo label only affects the query when filtering by a Zalo label
+  const labelsForFilter = store.filterLabelIds.length > 0 ? zaloLabels : NO_LABELS;
 
   const [showCreateCampaign, setShowCreateCampaign] = useState(false);
   const [showCloneCampaign, setShowCloneCampaign] = useState(false);
@@ -109,14 +139,32 @@ export default function CRMPage() {
   const [localLabels, setLocalLabels] = useState<Array<{ id: number; name: string; color: string; text_color?: string; emoji?: string }>>([]);
   const [localLabelThreadMap, setLocalLabelThreadMap] = useState<Record<string, number[]>>({});
 
+  // The last load failed (employee: lost connection to BOSS): the list on screen is old data / empty because of the error
+  const [contactsLoadFailed, setContactsLoadFailed] = useState(false);
+  const [campaignsLoadFailed, setCampaignsLoadFailed] = useState(false);
+
+  // The account of the Local label on screen: keep the old data on error only if it belongs to the account being viewed
+  const labelsOwnerRef = useRef<string | null>(null);
+
   const loadLocalLabels = useCallback(async () => {
     if (!activeAccountId) return;
+    const accountId = activeAccountId;
     try {
       const [labelsRes, threadsRes] = await Promise.all([
-        DataAccessor.getLocalLabels({ zaloId: activeAccountId }),
-        DataAccessor.getLocalLabelThreads({ zaloId: activeAccountId }),
+        DataAccessor.getLocalLabels({ zaloId: accountId }),
+        DataAccessor.getLocalLabelThreads({ zaloId: accountId }),
       ]);
-      setLocalLabels(labelsRes?.labels || []);
+      const labelsFailed = isReadFailure(labelsRes);
+      const threadsFailed = isReadFailure(threadsRes);
+      if ((labelsFailed || threadsFailed) && labelsOwnerRef.current !== accountId) {
+        // Error right after changing the account: do not let the previous account's labels show (and be filtered / assigned) for this account
+        setLocalLabels([]);
+        setLocalLabelThreadMap({});
+      }
+      labelsOwnerRef.current = accountId;
+      // Error → keep the labels / label assignments of the account (they used to be replaced with empty)
+      if (!labelsFailed) setLocalLabels(labelsRes?.labels || []);
+      if (threadsFailed) return;
       // Build thread→labelIds map
       const map: Record<string, number[]> = {};
       (threadsRes?.threads || []).forEach((row: any) => {
@@ -129,47 +177,104 @@ export default function CRMPage() {
 
   useEffect(() => { loadLocalLabels(); }, [activeAccountId]);
 
-  // Listen for local-labels-changed to refresh local labels
+  // Listen for local-labels-changed to refresh local labels: both assigning and removing labels on the open account, made by Boss or another
+  // employee (relay db:localLabelThreadChanged → 'ui:threadLabelsChanged'; before this the CRM list did not know about it)
   useEffect(() => {
-    const handler = () => { loadLocalLabels(); };
+    // Filtering by Local Label (filtered in the DB) → reload the whole contact list
+    const reloadLabels = () => {
+      loadLocalLabels();
+      if (useCRMStore.getState().filterLocalLabelIds.length > 0) loadContactsRef.current();
+    };
+    const handler = () => { reloadLabels(); };
+    const handleThreadLabels = (e: Event) => {
+      const owner = relayEventAccount((e as CustomEvent).detail);
+      if (!owner || owner === activeAccountId) reloadLabels();
+    };
     window.addEventListener('local-labels-changed', handler);
-    return () => window.removeEventListener('local-labels-changed', handler);
-  }, [loadLocalLabels]);
+    window.addEventListener(THREAD_LABELS_CHANGED_EVENT, handleThreadLabels);
+    return () => {
+      window.removeEventListener('local-labels-changed', handler);
+      window.removeEventListener(THREAD_LABELS_CHANGED_EVENT, handleThreadLabels);
+    };
+  }, [loadLocalLabels, activeAccountId]);
 
   // ── Load data ────────────────────────────────────────────────────────────
+  /**
+   * Query options for the selected filters, shared by the list (1 page) and the CSV export (everything).
+   * Label / Has phone / Has note / Gender / Birthday are filtered in the DB before the page is cut: before, they only filtered the page
+   * being loaded (contacts on other pages never matched, and paging broke) and the CSV export ignored them.
+   */
+  const contactQuery = useCallback((range: { limit: number; offset: number }) => {
+    const backendContactTypes = store.filterContactTypes.filter(t => t !== 'has_phone' && t !== 'has_notes');
+    return {
+      search: store.searchText,
+      contactTypes: backendContactTypes.length > 0 ? backendContactTypes : undefined,
+      contactType: backendContactTypes.length === 0 ? 'all' : undefined,
+      sortBy: store.sortBy,
+      sortDir: store.sortDir,
+      filters: buildCRMContactFilters({
+        filterLabelIds: store.filterLabelIds,
+        filterLocalLabelIds: store.filterLocalLabelIds,
+        filterContactTypes: store.filterContactTypes,
+        filterGender: store.filterGender,
+        filterBirthday: store.filterBirthday,
+      }, labelsForFilter),
+      ...range,
+    };
+  }, [store.searchText, store.filterContactTypes, store.sortBy, store.sortDir, store.filterLabelIds,
+    store.filterLocalLabelIds, store.filterGender, store.filterBirthday, labelsForFilter]);
+
+  // Filters changed continuously → several loads overlapping: only accept the result of the latest one
+  const contactsSeqRef = useRef(0);
   const loadContacts = useCallback(async () => {
     if (!activeAccountId) return;
+    const seq = ++contactsSeqRef.current;
     store.setContactsLoading(true);
-    // Strip client-only filters (has_phone, has_notes) before sending to backend
-    const backendContactTypes = store.filterContactTypes.filter(t => t !== 'has_phone' && t !== 'has_notes');
     const res = await DataAccessor.getCRMContacts({
       zaloId: activeAccountId,
-      opts: {
-        search: store.searchText,
-        contactTypes: backendContactTypes.length > 0 ? backendContactTypes : undefined,
-        contactType: backendContactTypes.length === 0 ? 'all' : undefined,
-        sortBy: store.sortBy,
-        sortDir: store.sortDir,
-        limit: store.pageSize,
-        offset: store.page * store.pageSize,
-      },
+      opts: contactQuery({ limit: store.pageSize, offset: store.page * store.pageSize }),
     });
+    if (seq !== contactsSeqRef.current) return;
     store.setContactsLoading(false);
-    if (res?.success) store.setContacts(res.contacts, res.total);
-  }, [activeAccountId, store.searchText, store.filterContactTypes, store.sortBy, store.sortDir, store.page, store.pageSize]);
+    // Error → KEEP the account's current list (do not replace it with empty) + show "Không tải được - Thử lại" (Failed to load - Retry)
+    const failed = isReadFailure(res);
+    setContactsLoadFailed(failed);
+    if (res?.success) {
+      crmContactsOwner = activeAccountId;
+      store.setContacts(res.contacts, res.total);
+      // Refresh the names / avatars of old contacts in the background (fire-and-forget; skipped in employee mode and for channels other than Zalo)
+      refreshStaleContacts(activeAccountId, res.contacts).catch(() => {});
+    } else if (failed && crmContactsOwner !== activeAccountId) {
+      // The list on screen belongs to another account: do not keep it (bulk actions would hit the wrong contacts)
+      crmContactsOwner = activeAccountId;
+      store.setContacts([], 0);
+    }
+  }, [activeAccountId, contactQuery, store.page, store.pageSize]);
+  const loadContactsRef = useRef(loadContacts);
+  loadContactsRef.current = loadContacts;
 
   const loadCampaigns = useCallback(async () => {
     if (!activeAccountId) return;
     store.setCampaignsLoading(true);
     const res = await DataAccessor.getCRMCampaigns({ zaloId: activeAccountId });
     store.setCampaignsLoading(false);
-    if (res?.success) store.setCampaigns(res.campaigns);
+    const failed = isReadFailure(res);
+    setCampaignsLoadFailed(failed);
+    if (res?.success) {
+      crmCampaignsOwner = activeAccountId;
+      store.setCampaigns(res.campaigns);
+    } else if (failed && crmCampaignsOwner !== activeAccountId) {
+      // The campaign on screen belongs to another account: do not keep it
+      crmCampaignsOwner = activeAccountId;
+      store.setCampaigns([]);
+    }
   }, [activeAccountId]);
 
   // Load group count from DB eagerly so the tab badge shows before entering the groups page
   const loadGroupCount = useCallback(async () => {
     if (!activeAccountId) return;
     const res = await DataAccessor.getConversations(activeAccountId, 999, 0);
+    if (isReadFailure(res)) return; // read error ≠ 0 groups: keep the number on screen
     const allContacts = res?.items || [];
     const count = (allContacts || []).filter((c: any) =>
       c.contact_type === 'group' && !(String(c.channel || '').startsWith('telegram') && c.telegram_peer_type === 'channel')
@@ -182,6 +287,7 @@ export default function CRMPage() {
     if (!activeAccountId) return;
     try {
       const recRes = await DataAccessor.getFriendRequests({ zaloId: activeAccountId, direction: 'received' });
+      if (isReadFailure(recRes)) return; // read error ≠ 0 requests: keep the number + red dot on screen
       const count = recRes?.requests?.length ?? 0;
       store.setRequestCount(count);
       if (count === 0) clearCRMRequestUnseen(activeAccountId);
@@ -200,8 +306,8 @@ export default function CRMPage() {
       scan_stats: !channelCap.supportsScanData,
     };
     if (disabledTabs[store.tab]) store.setTab('contacts');
-    // Không để filter chỉ có ý nghĩa ở Zalo còn treo khi đổi account.
-    // Nếu giữ lại, UI đã ẩn filter nhưng query Telegram vẫn trả về rỗng.
+    // Do not leave a filter that only makes sense on Zalo hanging when switching accounts.
+    // If kept, the UI has hidden the filter but the Telegram query would still return empty.
     if (!channelCap.supportsLabel) {
       store.setFilter({ filterLabelIds: [] });
     }
@@ -214,7 +320,8 @@ export default function CRMPage() {
     }
     loadContacts(); loadCampaigns(); loadGroupCount(); loadRequestCount();
   }, [activeAccountId]);
-  useEffect(() => { loadContacts(); }, [store.searchText, store.filterContactTypes, store.sortBy, store.sortDir, store.page, store.pageSize]);
+  // contactQuery changes on search / sort / any filter (including the conversations of the Zalo label being filtered) change
+  useEffect(() => { loadContacts(); }, [contactQuery, store.page, store.pageSize]);
 
   // Listen for crm-contacts-changed to refresh contacts list (e.g. after AddToContactsModal)
   useEffect(() => {
@@ -228,6 +335,12 @@ export default function CRMPage() {
       clearCRMRequestUnseen(activeAccountId);
     }
   }, [activeAccountId, store.tab, clearCRMRequestUnseen]);
+
+  // ── Employee mode: BOSS connection restored → reload the CRM data on screen ──
+  // (the failed load while the connection was lost kept the old data; now refresh). The sub-tabs load themselves when reopened.
+  useEmployeeResync(() => Promise.allSettled([
+    loadContacts(), loadCampaigns(), loadGroupCount(), loadRequestCount(), loadLocalLabels(),
+  ]));
 
   // ── Load initial queue status when account changes ────────────────────────
   useEffect(() => {
@@ -247,8 +360,15 @@ export default function CRMPage() {
 
   // ── Real-time queue events ────────────────────────────────────────────────
   useEffect(() => {
+    // Each campaign message sent = 1 crm:queueUpdate; the catch-up after an employee reconnects replays the whole batch → merged
+    // into the campaign list reloads (before, each event made one call to BOSS)
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null;
+    const reloadCampaignsSoon = () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => { reloadTimer = null; loadCampaigns(); }, 400);
+    };
     const unsubUpdate = ipc.on?.('crm:queueUpdate', (data: any) => {
-      if (data.zaloId !== activeAccountId) return;
+      if (data?.zaloId !== activeAccountId) return;
       store.updateQueueStatus(data.zaloId, {
         running: true,
         tokens: data.tokens,
@@ -256,13 +376,13 @@ export default function CRMPage() {
         lastSentAt: data.lastSentAt,
         dailyPaused: false,
       });
-      loadCampaigns();
+      reloadCampaignsSoon();
     });
     // Rate-limited / status-only broadcasts (no send happened)
     const unsubStatus = ipc.on?.('crm:queueStatus', (data: any) => {
       if (data.zaloId !== activeAccountId) return;
       store.updateQueueStatus(data.zaloId, {
-        running: data.running ?? true,   // false khi queue dừng hẳn
+        running: data.running ?? true,   // false when the queue has fully stopped
         tokens: data.tokens,
         maxTokens: data.maxTokens ?? 60,
         lastSentAt: data.lastSentAt,
@@ -271,9 +391,9 @@ export default function CRMPage() {
     });
     const unsubDone = ipc.on?.('crm:campaignDone', (data: any) => {
       if (data.zaloId !== activeAccountId) return;
-      showNotification('Chiến dịch đã hoàn thành!', 'success');
+      showNotification(tr('Chiến dịch đã hoàn thành!'), 'success');
       loadCampaigns();
-      // Queue có thể đã dừng → refresh trạng thái để ẩn status bar nếu cần
+      // The queue may have stopped → refresh the state to hide the status bar if needed
       DataAccessor.getQueueStatus({ zaloId: activeAccountId }).then(res => {
         if (res?.success && res.status) {
           store.updateQueueStatus(activeAccountId, {
@@ -289,17 +409,21 @@ export default function CRMPage() {
     const handleCampaignChange = (e: Event) => {
       const detail = (e as CustomEvent).detail;
       if (!detail?.ownerZaloId || detail.ownerZaloId === activeAccountId) {
-        loadCampaigns();
+        reloadCampaignsSoon();
       }
     };
     window.addEventListener('ui:campaignChanged', handleCampaignChange);
-    return () => { unsubUpdate?.(); unsubStatus?.(); unsubDone?.(); window.removeEventListener('ui:campaignChanged', handleCampaignChange); };
+    return () => {
+      if (reloadTimer) clearTimeout(reloadTimer);
+      unsubUpdate?.(); unsubStatus?.(); unsubDone?.();
+      window.removeEventListener('ui:campaignChanged', handleCampaignChange);
+    };
   }, [activeAccountId]);
 
   // ── Campaign actions ─────────────────────────────────────────────────────
   const handleCreateCampaign = async (data: any) => {
-    // activeAccountId có thể còn null nếu bấm ngay lúc khởi động (account chưa auto-select xong).
-    // Fallback về account đầu tiên trong store để không mất thao tác tạo.
+    // activeAccountId can still be null if you click right at startup (the account has not finished auto-selecting yet).
+    // Fall back to the first account in the store so the create action is not lost.
     const acctId = activeAccountId || accounts?.[0]?.zalo_id;
     if (!acctId) return;
     if (!activeAccountId) setActiveAccount(acctId);
@@ -307,7 +431,7 @@ export default function CRMPage() {
     if (res?.success) {
       await loadCampaigns();
       store.setActiveCampaign(res.id);
-      showNotification('Đã tạo chiến dịch', 'success');
+      showNotification(tr('Đã tạo chiến dịch'), 'success');
       // Wizard flow: advance to step 2 (add contacts) after saving
       if (wizardActive) {
         setWizardCampaignId(res.id);
@@ -318,12 +442,17 @@ export default function CRMPage() {
   };
 
   const handleUpdateCampaignStatus = async (id: number, status: string) => {
-    await DataAccessor.updateCampaignStatus({ campaignId: id, status });
+    const res = await DataAccessor.updateCampaignStatus({ campaignId: id, status });
     await loadCampaigns();
+    // Refused (e.g. a copy for another account with no invite group picked yet): say why instead of "đang chạy"
+    if (res && res.success === false) {
+      showNotification(res.error || tr('Không đổi được trạng thái chiến dịch'), 'error');
+      return;
+    }
     showNotification(
-      status === 'active' ? '▶ Chiến dịch đang chạy'
-        : status === 'paused' ? '⏸ Đã tạm dừng'
-        : 'Đã cập nhật',
+      status === 'active' ? tr('▶ Chiến dịch đang chạy')
+        : status === 'paused' ? tr('⏸ Đã tạm dừng')
+        : tr('Đã cập nhật'),
       'info'
     );
   };
@@ -335,24 +464,71 @@ export default function CRMPage() {
     await loadCampaigns();
   };
 
-  const handleCloneCampaign = async (includeContacts: boolean, newName: string) => {
+  const handleCloneCampaign = async ({ includeContacts, newName, targetIds }: CampaignCloneOptions) => {
     if (!activeAccountId || cloneCampaignId === null) return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const res: { success: boolean; id?: number; error?: string } | undefined = await (DataAccessor.cloneCampaign({ zaloId: activeAccountId, campaignId: cloneCampaignId, includeContacts, newName }) as any);
-    if (res?.success) {
+    const res = await DataAccessor.cloneCampaign({
+      zaloId: activeAccountId, campaignId: cloneCampaignId, includeContacts, newName, targetZaloIds: targetIds,
+    });
+    if (!res?.success) {
+      showNotification(tr('Lỗi nhân bản: {{v1}}', { v1: (res?.error || tr('Không rõ')) }), 'error');
+      return;
+    }
+    // An older Boss answers with the owner's copy id only
+    const copies = Array.isArray(res.copies) ? res.copies : (res.id ? [{ zaloId: activeAccountId, id: res.id, contacts: 0, inviteGroupsCleared: false }] : []);
+    const failed = Array.isArray(res.failed) ? res.failed : [];
+    // The list shows this account's campaigns: open its copy; copies in other accounts show under those accounts
+    const ownCopy = copies.find(copy => copy.zaloId === activeAccountId);
+    if (ownCopy) {
       await loadCampaigns();
-      if (res.id) store.setActiveCampaign(res.id);
-      showNotification('Đã nhân bản chiến dịch', 'success');
+      store.setActiveCampaign(ownCopy.id);
+    }
+    const otherCopy = copies.find(copy => copy.zaloId !== activeAccountId);
+    if (failed.length > 0) {
+      showNotification(tr('Đã nhân bản sang {{done}}/{{total}} tài khoản. Lỗi: {{v1}}', {
+        done: copies.length, total: copies.length + failed.length, v1: failed[0].error,
+      }), 'warning');
+    } else if (!otherCopy) {
+      showNotification(tr('Đã nhân bản chiến dịch'), 'success');
+    } else if (includeContacts) {
+      // Other accounts only get the recipients they can find by phone number (shared/crm/campaignCopy)
+      showNotification(tr('Đã nhân bản sang {{count}} tài khoản, tài khoản khác nhận {{v1}} người nhận có SĐT', {
+        count: copies.length, v1: otherCopy.contacts.toLocaleString(appLocale()),
+      }), 'success');
     } else {
-      showNotification('Lỗi nhân bản: ' + (res?.error || 'Không rõ'), 'error');
+      showNotification(tr('Đã nhân bản sang {{count}} tài khoản', { count: copies.length }), 'success');
     }
   };
 
-  const handleAddContactsToCampaign = async (campaignId: number, contacts: any[]) => {
-    if (!activeAccountId) return;
-    await DataAccessor.addCampaignContacts({ zaloId: activeAccountId, campaignId, contacts });
+  // From the campaign screen → filter by result (e.g. "Đã xem, chưa phản hồi" (Seen, not replied yet)) → the new draft campaign only includes those contacts
+  const handleCreateCampaignFromContacts = async (sourceCampaignId: number, contactIds: string[], newName: string) => {
+    if (!activeAccountId || contactIds.length === 0) return;
+    const res: { success: boolean; id?: number; error?: string } | undefined = await (DataAccessor.cloneCampaign({
+      zaloId: activeAccountId, campaignId: sourceCampaignId, includeContacts: true, newName, contactIds,
+    }) as any);
+    if (res?.success) {
+      await loadCampaigns();
+      if (res.id) store.setActiveCampaign(res.id);
+      showNotification(tr('Đã tạo chiến dịch nháp với {{v1}} liên hệ', { v1: contactIds.length.toLocaleString(appLocale()) }), 'success');
+    } else {
+      showNotification(tr('Không tạo được chiến dịch: {{v1}}', { v1: (res?.error || tr('Không rõ')) }), 'error');
+    }
+  };
+
+  const handleAddContactsToCampaign = async (campaignId: number, contacts: any[]): Promise<boolean> => {
+    if (!activeAccountId) return false;
+    let res: any;
+    try {
+      res = await DataAccessor.addCampaignContacts({ zaloId: activeAccountId, campaignId, contacts });
+    } catch (err: any) {
+      res = { success: false, error: err?.message };
+    }
     await loadCampaigns();
-    showNotification(`Đã thêm ${contacts.length} liên hệ vào chiến dịch`, 'success');
+    if (!res?.success) {
+      showNotification(tr('Không thêm được liên hệ vào chiến dịch: {{v1}}', { v1: (res?.error || tr('lỗi không rõ')) }), 'error');
+      return false;
+    }
+    showNotification(tr('Đã thêm {{count}} liên hệ vào chiến dịch', { count: contacts.length }), 'success');
+    return true;
   };
 
   const handleUpdateCampaign = async (data: any) => {
@@ -363,14 +539,14 @@ export default function CRMPage() {
       campaign: {
         ...data,
         id: store.activeCampaignId,
-        status: currentCampaign?.status ?? 'draft',  // giữ nguyên trạng thái hiện tại
+        status: currentCampaign?.status ?? 'draft',  // keep the current state
       },
     });
     if (res?.success) {
       await loadCampaigns();
-      showNotification('Đã cập nhật chiến dịch', 'success');
+      showNotification(tr('Đã cập nhật chiến dịch'), 'success');
     } else {
-      showNotification('Lỗi: Không thể lưu', 'error');
+      showNotification(tr('Lỗi: Không thể lưu'), 'error');
     }
   };
 
@@ -380,7 +556,7 @@ export default function CRMPage() {
     if (res?.success) {
       await loadCampaigns();
       if (res.id) setSelectedCampaignForAdd(res.id);
-      showNotification('Đã tạo chiến dịch', 'success');
+      showNotification(tr('Đã tạo chiến dịch'), 'success');
     }
   };
 
@@ -393,7 +569,8 @@ export default function CRMPage() {
       avatar: c.avatar,
       phone: c.phone || '',
     }));
-    await handleAddContactsToCampaign(wizardCampaignId, toAdd);
+    const added = await handleAddContactsToCampaign(wizardCampaignId, toAdd);
+    if (!added) return; // keep the wizard open so the user can retry
     // Wizard complete
     setWizardActive(false);
     setWizardStep(0);
@@ -422,7 +599,7 @@ export default function CRMPage() {
   // ── Bulk actions ─────────────────────────────────────────────────────────
   const handleBulkAddToCampaign = async () => {
     if (store.campaigns.length === 0) {
-      showNotification('Hãy tạo chiến dịch trước', 'info');
+      showNotification(tr('Hãy tạo chiến dịch trước'), 'info');
       store.setTab('campaigns');
       return;
     }
@@ -467,15 +644,15 @@ export default function CRMPage() {
         const finalLabels: LabelData[] = res.response?.labelData || updated;
         setLabels(activeAccountId, finalLabels);
         // Note: Workflow events are emitted by backend (zaloIpc.ts) to avoid duplicates
-        showNotification(`Đã gán nhãn Zalo cho ${store.selectedContactIds.size} liên hệ`, 'success');
+        showNotification(tr('Đã gán nhãn Zalo cho {{count}} liên hệ', { count: store.selectedContactIds.size }), 'success');
         setShowBulkZaloModal(false);
         setBulkLabelIds([]);
         store.clearSelection();
       } else {
-        throw new Error(res?.error || 'Không thể gán nhãn');
+        throw new Error(res?.error || tr('Không thể gán nhãn'));
       }
     } catch (err: any) {
-      showNotification('Lỗi: ' + (err?.message || 'Không rõ'), 'error');
+      showNotification(tr('Lỗi: {{v1}}', { v1: (err?.message || tr('Không rõ')) }), 'error');
     }
     setApplyingBulkLabel(false);
   };
@@ -486,26 +663,26 @@ export default function CRMPage() {
     setApplyingBulkLabel(true);
     try {
       const selectedContactIds = [...store.selectedContactIds];
-      // Single bulk call with transaction — thay vì hàng nghìn IPC calls riêng lẻ
+      // Single bulk call with a transaction, instead of thousands of separate IPC calls
       const res = await DataAccessor.bulkAssignLocalLabelToThread({
         zaloId: activeAccountId,
         labelIds: bulkLocalLabelIds,
         threadIds: selectedContactIds,
       });
       const count = res?.count ?? (bulkLocalLabelIds.length * selectedContactIds.length);
-      showNotification(`Đã gán Nhãn Local cho ${selectedContactIds.length} liên hệ (${count} assignments)`, 'success');
+      showNotification(tr('Đã gán Nhãn Local cho {{count}} liên hệ ({{count1}} assignments)', { count: selectedContactIds.length, count1: count }), 'success');
       setShowBulkLocalModal(false);
       setBulkLocalLabelIds([]);
       store.clearSelection();
       window.dispatchEvent(new CustomEvent('local-labels-changed', { detail: { zaloId: activeAccountId } }));
       loadLocalLabels();
     } catch (err: any) {
-      showNotification('Lỗi: ' + (err?.message || 'Không rõ'), 'error');
+      showNotification(tr('Lỗi: {{v1}}', { v1: (err?.message || tr('Không rõ')) }), 'error');
     }
     setApplyingBulkLabel(false);
   };
 
-  /** Bulk leave groups - rời tất cả nhóm được chọn */
+  /** Bulk leave groups: leave all the selected groups */
   const handleBulkLeaveGroup = () => setShowLeaveGroupConfirm(true);
 
   const handleConfirmLeaveGroups = async () => {
@@ -537,31 +714,22 @@ export default function CRMPage() {
     setShowLeaveGroupConfirm(false);
     store.clearSelection();
     if (ok > 0) {
-      showNotification(`Đã rời ${ok} nhóm${fail > 0 ? `, thất bại ${fail}` : ''}`, fail > 0 ? 'info' : 'success');
+      showNotification(tr('Đã rời {{ok}} nhóm{{v1}}', { ok, v1: fail > 0 ? tr(', thất bại {{fail}}', { fail }) : '' }), fail > 0 ? 'info' : 'success');
       await loadContacts();
     } else {
-      showNotification(`Không thể rời nhóm (${fail} lỗi)`, 'error');
+      showNotification(tr('Không thể rời nhóm ({{fail}} lỗi)', { fail }), 'error');
     }
   };
 
-  /** Fetch toàn bộ liên hệ theo bộ lọc hiện tại (không phân trang) để xuất CSV */
+  /** Fetch all contacts for the current filter (no paging) for CSV export: same filter as the list */
   const handleExportAll = useCallback(async (): Promise<any[]> => {
     if (!activeAccountId) return [];
-    const backendContactTypes = store.filterContactTypes.filter(t => t !== 'has_phone' && t !== 'has_notes');
     const res = await DataAccessor.getCRMContacts({
       zaloId: activeAccountId,
-      opts: {
-        search: store.searchText,
-        contactTypes: backendContactTypes.length > 0 ? backendContactTypes : undefined,
-        contactType: backendContactTypes.length === 0 ? 'all' : undefined,
-        sortBy: store.sortBy,
-        sortDir: store.sortDir,
-        limit: 100000,
-        offset: 0,
-      },
+      opts: contactQuery({ limit: 100000, offset: 0 }),
     });
     return res?.success ? res.contacts : [];
-  }, [activeAccountId, store.searchText, store.filterContactTypes, store.sortBy, store.sortDir]);
+  }, [activeAccountId, contactQuery]);
 
   const handleMessage = (contact: CRMContact) => {    openQuickChat({
       target: { userId: contact.contact_id, displayName: contact.alias || contact.display_name, avatarUrl: contact.avatar, threadType: 0 },
@@ -573,96 +741,11 @@ export default function CRMPage() {
   const activeCampaign = store.campaigns.find(c => c.id === store.activeCampaignId) || null;
   const activeContact = store.contacts.find(c => c.contact_id === store.activeContactId) || null;
 
-  // Client-side filtering: Zalo labels, local labels, has_phone, has_notes
-  const filteredContacts = (() => {
-    let result = store.contacts;
-
-    // Filter by Zalo labels
-    if (store.filterLabelIds.length > 0) {
-      result = result.filter(c => {
-        const isGroup = c.contact_type === 'group';
-        const labelThreadId = isGroup ? `g${c.contact_id}` : c.contact_id;
-        return store.filterLabelIds.every(labelId => {
-          const convs = zaloLabels.find(l => l.id === labelId)?.conversations;
-          return convs?.includes(c.contact_id) || convs?.includes(labelThreadId);
-        });
-      });
-    }
-
-    // Filter by local labels
-    if (store.filterLocalLabelIds.length > 0) {
-      result = result.filter(c => {
-        const threadLIds = localLabelThreadMap[c.contact_id] || [];
-        return store.filterLocalLabelIds.every(lid => threadLIds.includes(lid));
-      });
-    }
-
-    // Client-side filter: has_phone
-    if (store.filterContactTypes.includes('has_phone')) {
-      result = result.filter(c => !!c.phone);
-    }
-
-    // Client-side filter: has_notes
-    if (store.filterContactTypes.includes('has_notes')) {
-      result = result.filter(c => c.note_count > 0);
-    }
-
-    // Client-side filter: gender
-    if (store.filterGender === 'male') {
-      result = result.filter(c => c.gender === 0);
-    } else if (store.filterGender === 'female') {
-      result = result.filter(c => c.gender === 1);
-    } else if (store.filterGender === 'unknown') {
-      result = result.filter(c => c.gender === null || c.gender === undefined);
-    }
-
-    // Client-side filter: birthday
-    if (store.filterBirthday === 'has_birthday') {
-      result = result.filter(c => !!c.birthday);
-    } else if (store.filterBirthday === 'no_birthday') {
-      result = result.filter(c => !c.birthday);
-    } else if (store.filterBirthday === 'today') {
-      const now = new Date();
-      const todayDD = String(now.getDate()).padStart(2, '0');
-      const todayMM = String(now.getMonth() + 1).padStart(2, '0');
-      result = result.filter(c => {
-        if (!c.birthday) return false;
-        const parts = c.birthday.split('/');
-        return parts.length >= 2 && parts[0] === todayDD && parts[1] === todayMM;
-      });
-    } else if (store.filterBirthday === 'this_week') {
-      const now = new Date();
-      // Build set of DD/MM for the next 7 days (including today)
-      const weekDates = new Set<string>();
-      for (let i = 0; i < 7; i++) {
-        const d = new Date(now);
-        d.setDate(d.getDate() + i);
-        weekDates.add(`${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`);
-      }
-      result = result.filter(c => {
-        if (!c.birthday) return false;
-        const parts = c.birthday.split('/');
-        if (parts.length < 2) return false;
-        return weekDates.has(`${parts[0]}/${parts[1]}`);
-      });
-    } else if (store.filterBirthday === 'this_month') {
-      const currentMonth = String(new Date().getMonth() + 1).padStart(2, '0');
-      result = result.filter(c => {
-        if (!c.birthday) return false;
-        // birthday format: DD/MM/YYYY
-        const parts = c.birthday.split('/');
-        return parts.length >= 2 && parts[1] === currentMonth;
-      });
-    }
-
-    return result;
-  })();
-
   return (
-    <div className="flex flex-col h-full bg-gray-900">
+    <div className="flex flex-col h-full bg-background">
       {/* Top bar */}
-      <div className="flex items-center gap-3 px-5 py-3 border-b border-gray-700 flex-shrink-0 bg-gray-850">
-        <div className="flex bg-gray-800 rounded-lg p-0.5">
+      <div className="flex items-center gap-3 px-5 py-3 border-b border-border flex-shrink-0 bg-card">
+        <div className="flex bg-muted rounded-lg p-0.5">
           {(['search', 'contacts', 'groups', 'requests', 'campaigns', 'history', 'scan', 'scan_history', 'scan_stats'] as const).filter(t => {
             if (t === 'search') return channelCap.supportsCRMSearch;
             if (t === 'requests') return channelCap.supportsFriendRequest;
@@ -679,30 +762,30 @@ export default function CRMPage() {
                 try { localStorage.setItem('scanTabSeen', 'true'); } catch {}
               }
             }}
-              className={`px-4 py-1.5 rounded-md text-xs font-medium flex transition-colors ${store.tab === t ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-gray-200'}`}>
-              {t === 'search' ? <><SearchIcon className="w-4 h-4 mr-2" /> Tìm kiếm</>
-                : t === 'contacts' ? <><UserIcon className="w-4 h-4 mr-2" /> Liên hệ{store.totalContacts ? ` (${store.totalContacts})` : ''}</>
+              className={`px-4 py-1.5 rounded-md text-xs font-medium flex transition-colors ${store.tab === t ? 'bg-blue-600 text-white' : 'text-muted-foreground hover:text-foreground'}`}>
+              {t === 'search' ? <>{trx('<0/> Tìm kiếm', { 0: <SearchIcon className="w-4 h-4 mr-2" /> })}</>
+                : t === 'contacts' ? <>{trx('<0/> Liên hệ{{v1}}', { 0: <UserIcon className="w-4 h-4 mr-2" />, v1: store.totalContacts ? ` (${store.totalContacts})` : '' })}</>
                 : t === 'groups' ? (
                   <span className="relative inline-flex items-center gap-1.5">
-                    <span className="flex"><UsersIcon className="w-4 h-4 mr-2" /> Nhóm{store.groupCount ? ` (${store.groupCount})` : ''}</span>
+                    <span className="flex">{trx('<0/> Nhóm{{v1}}', { 0: <UsersIcon className="w-4 h-4 mr-2" />, v1: store.groupCount ? ` (${store.groupCount})` : '' })}</span>
                     {hasScanNewDot && (
-                      <span className="w-2 h-2 bg-red-500 rounded-full border border-gray-900 flex-shrink-0 animate-pulse" />
+                      <span className="w-2 h-2 bg-red-500 rounded-full border border-border flex-shrink-0 animate-pulse" />
                     )}
                   </span>
                 )
                 : t === 'requests' ? (
                   <span className="relative inline-flex items-center gap-1.5">
-                    <span className="flex"><UserPlusIcon className="w-4 h-4 mr-2" /> Lời mời{store.requestCount ? ` (${store.requestCount})` : ''}</span>
+                    <span className="flex">{trx('<0/> Lời mời{{v1}}', { 0: <UserPlusIcon className="w-4 h-4 mr-2" />, v1: store.requestCount ? ` (${store.requestCount})` : '' })}</span>
                     {hasUnreadRequestDot && (
-                      <span className="w-2 h-2 bg-red-500 rounded-full border border-gray-900 flex-shrink-0" />
+                      <span className="w-2 h-2 bg-red-500 rounded-full border border-border flex-shrink-0" />
                     )}
                   </span>
                 )
-                : t === 'campaigns' ? <><CampaignIcon className="w-4 h-4 mr-2" /> Chiến dịch{store.campaigns.length ? ` (${store.campaigns.length})` : ''}</>
-                : t === 'history' ? <><ClipboardListIcon className="w-4 h-4 mr-2" /> Lịch sử</>
-                : t === 'scan' ? <><SearchIcon className="w-4 h-4 mr-2" /> Quét dữ liệu</>
-                : t === 'scan_history' ? <><ClipboardListIcon className="w-4 h-4 mr-2" /> Lịch sử quét</>
-                : t === 'scan_stats' ? <><ChartIcon className="w-4 h-4 mr-2" /> Thống kê</>
+                : t === 'campaigns' ? <>{trx('<0/> Chiến dịch{{v1}}', { 0: <CampaignIcon className="w-4 h-4 mr-2" />, v1: store.campaigns.length ? ` (${store.campaigns.length})` : '' })}</>
+                : t === 'history' ? <>{trx('<0/> Lịch sử', { 0: <ClipboardListIcon className="w-4 h-4 mr-2" /> })}</>
+                : t === 'scan' ? <>{trx('<0/> Quét dữ liệu', { 0: <SearchIcon className="w-4 h-4 mr-2" /> })}</>
+                : t === 'scan_history' ? <>{trx('<0/> Lịch sử quét', { 0: <ClipboardListIcon className="w-4 h-4 mr-2" /> })}</>
+                : t === 'scan_stats' ? <>{trx('<0/> Thống kê', { 0: <ChartIcon className="w-4 h-4 mr-2" /> })}</>
                 : t}
             </button>
           ))}
@@ -711,8 +794,8 @@ export default function CRMPage() {
         {/* Navigate to Analytics / Reports */}
         <button
           onClick={() => navigateToAnalytics('overview')}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-gray-400 hover:text-white hover:bg-gray-700/60 transition-colors"
-          title="Xem báo cáo & phân tích"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors"
+          title={tr('Xem báo cáo & phân tích')}
         ><ChartIcon className="w-4 h-4 inline" /> </button>
         {/* Account selector */}
         <AccountSelectorDropdown
@@ -731,15 +814,15 @@ export default function CRMPage() {
           {store.tab === 'contacts' && (
             <>
               <div className="flex-1 flex flex-col overflow-hidden">
+                {contactsLoadFailed && !store.contactsLoading && (
+                  <LoadFailedBanner
+                    text={store.contacts.length > 0 ? tr('Không tải được danh sách liên hệ mới nhất — đang hiện dữ liệu cũ') : tr('Không tải được danh sách liên hệ')}
+                    onRetry={loadContacts}
+                  />
+                )}
                 <CRMContactList
-                  contacts={filteredContacts}
-                  total={
-                    (store.filterLabelIds.length === 0 && store.filterLocalLabelIds.length === 0
-                      && !store.filterContactTypes.includes('has_phone') && !store.filterContactTypes.includes('has_notes')
-                      && store.filterGender === 'all' && store.filterBirthday === 'all')
-                      ? store.totalContacts
-                      : filteredContacts.length
-                  }
+                  contacts={store.contacts}
+                  total={store.totalContacts}
                   page={store.page}
                   pageSize={store.pageSize}
                   loading={store.contactsLoading}
@@ -760,7 +843,7 @@ export default function CRMPage() {
                   localLabelThreadMap={localLabelThreadMap}
                   onSelectContact={store.toggleSelectContact}
                   onActivateContact={id => store.setActiveContact(store.activeContactId === id ? null : id)}
-                  onSelectAll={() => store.selectAllContacts(filteredContacts.map(c => c.contact_id))}
+                  onSelectAll={() => store.selectAllContacts(store.contacts.map(c => c.contact_id))}
                   onClearAll={store.clearSelection}
                   onExportAll={handleExportAll}
                   onFilterChange={store.setFilter}
@@ -787,7 +870,13 @@ export default function CRMPage() {
           {/* ── Campaigns tab ── */}
           {store.tab === 'campaigns' && (
             <>
-              <div className="w-79 flex-shrink-0 border-r border-gray-700 overflow-hidden flex flex-col">
+              <div className="w-80 flex-shrink-0 border-r border-border overflow-hidden flex flex-col">
+                {campaignsLoadFailed && !store.campaignsLoading && (
+                  <LoadFailedBanner
+                    text={store.campaigns.length > 0 ? tr('Không tải được chiến dịch mới nhất') : tr('Không tải được danh sách chiến dịch')}
+                    onRetry={loadCampaigns}
+                  />
+                )}
                 <CampaignList
                   campaigns={store.campaigns}
                   loading={store.campaignsLoading}
@@ -809,18 +898,18 @@ export default function CRMPage() {
                     localLabels={localLabels}
                     localLabelThreadMap={localLabelThreadMap}
                     onStatusChange={handleUpdateCampaignStatus}
-                    onAddContacts={handleAddContactsToCampaign}
+                    onAddContacts={async (campaignId, contacts) => { await handleAddContactsToCampaign(campaignId, contacts); }}
                     onUpdate={handleUpdateCampaign}
+                    onCreateFromContacts={handleCreateCampaignFromContacts}
                   />
                 ) : (
-                  <div className="flex flex-col items-center justify-center h-full text-gray-400">
-                    <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="mb-3 opacity-30">
-                      <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
-                    </svg>
-                    <p className="text-sm">Chọn chiến dịch để xem chi tiết</p>
-                    <button onClick={startWizard}
-                      className="mt-3 text-xs text-blue-400 hover:text-blue-300">Tạo chiến dịch mới →</button>
-                  </div>
+                  <EmptyState
+                    className="h-full"
+                    icon={<CampaignIcon className="h-6 w-6" />}
+                    title={tr('Chọn chiến dịch để xem chi tiết')}
+                    description={tr('Tiến độ gửi, nội dung và danh sách liên hệ của chiến dịch sẽ hiện ở đây.')}
+                    action={<Button variant="outline" size="sm" leftIcon={<PlusIcon className="h-4 w-4" />} onClick={startWizard}>{tr('Tạo chiến dịch mới')}</Button>}
+                  />
                 )}
               </div>
             </>
@@ -904,6 +993,7 @@ export default function CRMPage() {
       {wizardActive && wizardStep === 2 && wizardCampaignId !== null && (
         <TargetSelector
           zaloId={activeAccountId || ''}
+          channel={(activeAccount?.channel || CHANNEL.ZALO) as Channel}
           allLabels={zaloLabels}
           localLabels={localLabels}
           localLabelThreadMap={localLabelThreadMap}
@@ -914,14 +1004,20 @@ export default function CRMPage() {
         />
       )}
 
-      {showCloneCampaign && cloneCampaignId !== null && (() => {
+      {showCloneCampaign && cloneCampaignId !== null && activeAccountId && (() => {
         const src = store.campaigns.find(c => c.id === cloneCampaignId);
+        // A copy can go to any account of the same channel (employees: the accounts assigned to them)
+        const sourceChannel = resolveAccountChannel(activeAccount || {});
         return src ? (
           <CampaignCloneModal
             campaignName={src.name}
             totalContacts={src.total_contacts}
+            sourceAccountId={activeAccountId}
+            accounts={accounts.filter(account => resolveAccountChannel(account) === sourceChannel)}
+            canCopyPhoneRecipients={channelCap.supportsCRMPhoneImport}
+            invitesToGroups={campaignInvitesToGroups(src)}
             onClose={() => { setShowCloneCampaign(false); setCloneCampaignId(null); }}
-            onConfirm={(includeContacts, newName) => handleCloneCampaign(includeContacts, newName)}
+            onConfirm={handleCloneCampaign}
           />
         ) : null;
       })()}
@@ -930,33 +1026,32 @@ export default function CRMPage() {
       {showBulkLocalModal && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
           onClick={() => setShowBulkLocalModal(false)}>
-          <div className="bg-gray-800 border border-gray-600 rounded-2xl w-80 p-5 shadow-2xl"
+          <div className="bg-card border border-input rounded-2xl w-80 p-5 shadow-2xl"
             onClick={e => e.stopPropagation()}>
-            <h3 className="font-semibold text-white mb-1"><HardDriveIcon className="w-4 h-4 inline" /> Gán Nhãn Local</h3>
-            <p className="text-xs text-gray-400 mb-3">
-              Áp dụng cho <span className="text-blue-400 font-medium">{store.selectedContactIds.size}</span> liên hệ đã chọn
-              <span className="text-gray-400 ml-1">(chọn nhiều)</span>
+            <h3 className="font-semibold text-foreground mb-1">{trx('<0/> Gán Nhãn Local', { 0: <HardDriveIcon className="w-4 h-4 inline" /> })}</h3>
+            <p className="text-xs text-muted-foreground mb-3">
+              {trx('Áp dụng cho <0>{{count}}</0> liên hệ đã chọn<1>(chọn nhiều)</1>', { 0: <span className="text-blue-400 font-medium" />, count: store.selectedContactIds.size, 1: <span className="text-muted-foreground ml-1" /> })}
             </p>
             {localLabels.length === 0 ? (
-              <p className="text-xs text-gray-400 py-4 text-center">Chưa có Nhãn Local nào.</p>
+              <p className="text-xs text-muted-foreground py-4 text-center">{tr('Chưa có Nhãn Local nào.')}</p>
             ) : (
               <LocalLabelSelector
                 labels={localLabels}
                 selectedIds={bulkLocalLabelIds}
                 onChange={setBulkLocalLabelIds}
-                placeholder="Chọn Nhãn Local..."
-                emptyText="Chưa có Nhãn Local nào"
+                placeholder={tr('Chọn Nhãn Local...')}
+                emptyText={tr('Chưa có Nhãn Local nào')}
               />
             )}
             <div className="flex gap-2 mt-4">
               <button onClick={() => setShowBulkLocalModal(false)}
-                className="flex-1 py-2 rounded-xl bg-gray-700 text-gray-300 text-sm hover:bg-gray-600">
-                Hủy
+                className="flex-1 py-2 rounded-xl bg-muted text-foreground/80 text-sm hover:bg-accent">
+                {tr('Hủy')}
               </button>
               <button onClick={handleApplyBulkLocalLabel}
                 disabled={bulkLocalLabelIds.length === 0 || applyingBulkLabel}
                 className="flex-1 py-2 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 disabled:opacity-40">
-                {applyingBulkLabel ? 'Đang gán...' : 'Áp dụng'}
+                {applyingBulkLabel ? tr('Đang gán...') : tr('Áp dụng')}
               </button>
             </div>
           </div>
@@ -967,15 +1062,14 @@ export default function CRMPage() {
       {showBulkZaloModal && (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
           onClick={() => setShowBulkZaloModal(false)}>
-          <div className="bg-gray-800 border border-gray-600 rounded-2xl w-80 p-5 shadow-2xl"
+          <div className="bg-card border border-input rounded-2xl w-80 p-5 shadow-2xl"
             onClick={e => e.stopPropagation()}>
-            <h3 className="font-semibold text-white mb-1"><CloudIcon className="w-4 h-4 inline" /> Gán nhãn Zalo</h3>
-            <p className="text-xs text-gray-400 mb-3">
-              Áp dụng cho <span className="text-blue-400 font-medium">{store.selectedContactIds.size}</span> liên hệ đã chọn
-              <span className="text-gray-400 ml-1">(chỉ 1 nhãn / hội thoại)</span>
+            <h3 className="font-semibold text-foreground mb-1">{trx('<0/> Gán nhãn Zalo', { 0: <CloudIcon className="w-4 h-4 inline" /> })}</h3>
+            <p className="text-xs text-muted-foreground mb-3">
+              {trx('Áp dụng cho <0>{{count}}</0> liên hệ đã chọn<1>(chỉ 1 nhãn / hội thoại)</1>', { 0: <span className="text-blue-400 font-medium" />, count: store.selectedContactIds.size, 1: <span className="text-muted-foreground ml-1" /> })}
             </p>
             {zaloLabels.length === 0 ? (
-              <p className="text-xs text-gray-400 py-4 text-center">Chưa có nhãn Zalo nào. Hãy đồng bộ nhãn từ header trước.</p>
+              <p className="text-xs text-muted-foreground py-4 text-center">{tr('Chưa có nhãn Zalo nào. Hãy đồng bộ nhãn từ header trước.')}</p>
             ) : (
               <ZaloLabelSelector
                 allLabels={zaloLabels}
@@ -986,13 +1080,13 @@ export default function CRMPage() {
             )}
             <div className="flex gap-2 mt-4">
               <button onClick={() => setShowBulkZaloModal(false)}
-                className="flex-1 py-2 rounded-xl bg-gray-700 text-gray-300 text-sm hover:bg-gray-600">
-                Hủy
+                className="flex-1 py-2 rounded-xl bg-muted text-foreground/80 text-sm hover:bg-accent">
+                {tr('Hủy')}
               </button>
               <button onClick={handleApplyBulkLabel}
                 disabled={bulkLabelIds.length === 0 || applyingBulkLabel}
                 className="flex-1 py-2 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 disabled:opacity-40">
-                {applyingBulkLabel ? 'Đang gán...' : 'Áp dụng'}
+                {applyingBulkLabel ? tr('Đang gán...') : tr('Áp dụng')}
               </button>
             </div>
           </div>
@@ -1005,31 +1099,31 @@ export default function CRMPage() {
         return (
           <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50"
             onClick={() => setAddToCampaignModal(false)}>
-            <div className="bg-gray-800 border border-gray-600 rounded-2xl w-80 p-5 shadow-2xl"
+            <div className="bg-card border border-input rounded-2xl w-80 p-5 shadow-2xl"
               onClick={e => e.stopPropagation()}>
               <div className="flex items-center justify-between mb-3">
-                <h3 className="font-semibold text-white">Chọn chiến dịch</h3>
+                <h3 className="font-semibold text-foreground">{tr('Chọn chiến dịch')}</h3>
                 <button
                   onClick={() => setShowCreateInAddModal(true)}
                   className="flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 transition-colors px-2 py-1 rounded-lg hover:bg-blue-500/10">
                   <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                     <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
                   </svg>
-                  Tạo mới
+                  {tr('Tạo mới')}
                 </button>
               </div>
 
               {availableCampaigns.length === 0 ? (
                 /* ── Empty state ── */
                 <div className="flex flex-col items-center py-4 gap-3">
-                  <div className="w-12 h-12 rounded-full bg-gray-700 flex items-center justify-center">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-gray-400">
+                  <div className="w-12 h-12 rounded-full bg-muted flex items-center justify-center">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-muted-foreground">
                       <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
                     </svg>
                   </div>
-                  <p className="text-sm text-gray-300 text-center font-medium">Chưa có chiến dịch phù hợp</p>
-                  <p className="text-xs text-gray-400 text-center leading-relaxed">
-                    Tất cả chiến dịch đã hoàn thành hoặc chưa có chiến dịch nào.
+                  <p className="text-sm text-foreground/80 text-center font-medium">{tr('Chưa có chiến dịch phù hợp')}</p>
+                  <p className="text-xs text-muted-foreground text-center leading-relaxed">
+                    {tr('Tất cả chiến dịch đã hoàn thành hoặc chưa có chiến dịch nào.')}
                   </p>
                   <button
                     onClick={() => setShowCreateInAddModal(true)}
@@ -1037,11 +1131,11 @@ export default function CRMPage() {
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                       <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
                     </svg>
-                    Tạo chiến dịch mới
+                    {tr('Tạo chiến dịch mới')}
                   </button>
                   <button onClick={() => setAddToCampaignModal(false)}
-                    className="w-full py-1.5 rounded-xl bg-gray-700 text-gray-300 text-sm hover:bg-gray-600 transition-colors">
-                    Hủy
+                    className="w-full py-1.5 rounded-xl bg-muted text-foreground/80 text-sm hover:bg-accent transition-colors">
+                    {tr('Hủy')}
                   </button>
                 </div>
               ) : (
@@ -1052,33 +1146,34 @@ export default function CRMPage() {
                       <button key={c.id} onClick={() => setSelectedCampaignForAdd(c.id)}
                         className={`w-full text-left px-3 py-2.5 rounded-xl border text-sm transition-colors
                           ${selectedCampaignForAdd === c.id
-                            ? 'border-blue-500 bg-blue-500/20 text-white'
-                            : 'border-gray-600 text-gray-300 hover:border-gray-500'}`}>
+                            ? 'border-blue-500 bg-blue-500/20 text-foreground'
+                            : 'border-input text-foreground/80 hover:border-border-strong'}`}>
                         <span className="flex items-center gap-1.5">
                           <span className={`inline-block w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-                            c.status === 'active' ? 'bg-green-400' : c.status === 'paused' ? 'bg-yellow-400' : 'bg-gray-500'
+                            c.status === 'active' ? 'bg-green-400' : c.status === 'paused' ? 'bg-yellow-400' : 'bg-accent'
                           }`} />
                           {c.name}
                         </span>
-                        <span className="block text-xs text-gray-400 mt-0.5 pl-3">{c.total_contacts} liên hệ</span>
+                        <span className="block text-xs text-muted-foreground mt-0.5 pl-3">{trx('{{total_contacts}} liên hệ', { total_contacts: c.total_contacts })}</span>
                       </button>
                     ))}
                   </div>
                   <div className="flex gap-2 mt-4">
                     <button onClick={() => setAddToCampaignModal(false)}
-                      className="flex-1 py-2 rounded-xl bg-gray-700 text-gray-300 text-sm hover:bg-gray-600">Hủy</button>
+                      className="flex-1 py-2 rounded-xl bg-muted text-foreground/80 text-sm hover:bg-accent">{tr('Hủy')}</button>
                     <button disabled={!selectedCampaignForAdd}
                       onClick={async () => {
                         if (!selectedCampaignForAdd || !activeAccountId) return;
                         const contacts = store.contacts
                           .filter(c => store.selectedContactIds.has(c.contact_id))
                           .map(c => ({ contactId: c.contact_id, displayName: c.alias || c.display_name, avatar: c.avatar }));
-                        await handleAddContactsToCampaign(selectedCampaignForAdd, contacts);
+                        const added = await handleAddContactsToCampaign(selectedCampaignForAdd, contacts);
+                        if (!added) return; // keep the selection so the user can retry
                         store.clearSelection();
                         setAddToCampaignModal(false);
                       }}
                       className="flex-1 py-2 rounded-xl bg-blue-600 text-white text-sm hover:bg-blue-700 disabled:opacity-40">
-                      Thêm {store.selectedContactIds.size} liên hệ
+                      {trx('Thêm {{count}} liên hệ', { count: store.selectedContactIds.size })}
                     </button>
                   </div>
                 </>
@@ -1101,7 +1196,7 @@ export default function CRMPage() {
         />
       )}
 
-      {/* ── Phone import modal (Add SĐT to contacts) ── */}
+      {/* ── Phone import modal (Add phone numbers to contacts) ── */}
       {showPhoneImport && (
         <AddToContactsModal
           onClose={() => setShowPhoneImport(false)}
@@ -1116,7 +1211,7 @@ export default function CRMPage() {
       {showLeaveGroupConfirm && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50"
           onClick={() => { if (!leavingGroups) setShowLeaveGroupConfirm(false); }}>
-          <div className="bg-gray-800 border border-gray-600 rounded-2xl w-[380px] p-6 shadow-2xl"
+          <div className="bg-card border border-input rounded-2xl w-[380px] p-6 shadow-2xl"
             onClick={e => e.stopPropagation()}>
             <div className="flex items-center gap-3 mb-3">
               <div className="w-9 h-9 rounded-xl bg-red-500/15 border border-red-500/30 flex items-center justify-center flex-shrink-0">
@@ -1127,31 +1222,31 @@ export default function CRMPage() {
                 </svg>
               </div>
               <div>
-                <h3 className="font-semibold text-white text-sm">Rời nhóm đã chọn</h3>
-                <p className="text-xs text-gray-400 mt-0.5">
-                  Hành động này không thể hoàn tác
+                <h3 className="font-semibold text-foreground text-sm">{tr('Rời nhóm đã chọn')}</h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {tr('Hành động này không thể hoàn tác')}
                 </p>
               </div>
             </div>
-            <p className="text-xs text-gray-300 mb-5 leading-relaxed">
-              Bạn sắp rời <span className="text-red-300 font-semibold">
-                {store.contacts.filter(c => store.selectedContactIds.has(c.contact_id) && c.contact_type === 'group').length} nhóm
-              </span>. Sau khi rời, tài khoản sẽ không còn trong nhóm đó nữa.
+            <p className="text-xs text-foreground/80 mb-5 leading-relaxed">
+              {tr('Bạn sắp rời')} <span className="text-red-300 font-semibold">
+                {store.contacts.filter(c => store.selectedContactIds.has(c.contact_id) && c.contact_type === 'group').length} {tr('nhóm')}
+              </span>{tr('. Sau khi rời, tài khoản sẽ không còn trong nhóm đó nữa.')}
             </p>
             <div className="flex gap-2">
               <button
                 onClick={() => setShowLeaveGroupConfirm(false)}
                 disabled={leavingGroups}
-                className="flex-1 py-2 rounded-xl bg-gray-700 text-gray-300 text-sm hover:bg-gray-600 disabled:opacity-40 transition-colors">
-                Hủy
+                className="flex-1 py-2 rounded-xl bg-muted text-foreground/80 text-sm hover:bg-accent disabled:opacity-40 transition-colors">
+                {tr('Hủy')}
               </button>
               <button
                 onClick={handleConfirmLeaveGroups}
                 disabled={leavingGroups}
                 className="flex-1 py-2 rounded-xl bg-red-600 text-white text-sm hover:bg-red-700 disabled:opacity-50 transition-colors flex items-center justify-center gap-1.5">
                 {leavingGroups
-                  ? <><Spinner size={3} />Đang rời...</>
-                  : 'Xác nhận rời nhóm'
+                  ? <>{trx('<0/>Đang rời...', { 0: <Spinner size={3} /> })}</>
+                  : tr('Xác nhận rời nhóm')
                 }
               </button>
             </div>

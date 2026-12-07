@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import type { AIChatRecipientRequest } from '../../models/aiChatTools';
+import type { AIChatRecipientRequest } from '../../models/ai/aiChatTools';
 import Logger from '../../utils/Logger';
 
 // Zalo uses webchat for ordinary text (including quoted price replies).

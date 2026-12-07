@@ -14,7 +14,7 @@ import AIAssistantService from './AIAssistantService';
 import { createSdkModel } from './AiSdkProviderFactory';
 import { createChatZaloTools } from './ChatZaloTools';
 import ChatZaloTrackingService, { type TrackingDb } from './ChatZaloTrackingService';
-import type { AIChatRecipientRequest } from '../../models/aiChatTools';
+import type { AIChatRecipientRequest } from '../../models/ai/aiChatTools';
 import { quoteReplyText } from './quoteReplyPresentation';
 
 const MAX_STEPS = 6;

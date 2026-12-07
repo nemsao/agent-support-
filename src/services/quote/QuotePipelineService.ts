@@ -14,7 +14,7 @@
 import * as path from 'path';
 import DatabaseService from '../database/DatabaseService';
 import EventBroadcaster from '../event/EventBroadcaster';
-import ConnectionManager from '../../utils/ConnectionManager';
+import ConnectionManager from '../../utils/connection/ConnectionManager';
 import Logger from '../../utils/Logger';
 import ChatZaloTrackingService, { type TrackingDb } from '../ai/ChatZaloTrackingService';
 import QuoteStore from './QuoteStore';

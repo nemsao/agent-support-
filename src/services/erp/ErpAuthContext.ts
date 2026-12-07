@@ -9,8 +9,9 @@
  *  - Boss / standalone mode → actor = 'boss', role = 'owner'.
  */
 
-import AppModeManager from '../../utils/AppModeManager';
-import WorkspaceManager from '../../utils/WorkspaceManager';
+import { AsyncLocalStorage } from 'async_hooks';
+import AppModeManager from '../../utils/app/AppModeManager';
+import WorkspaceManager from '../../utils/app/WorkspaceManager';
 import DatabaseService from '../database/DatabaseService';
 import {
   ErpRole,
@@ -35,9 +36,17 @@ export class ErpPermissionError extends Error {
   }
 }
 
+/**
+ * ERP identity set by the Public API / a plugin for one IPC call (ApiPlatform → IpcInvoker).
+ * No override → the old behaviour (AppMode) is kept.
+ */
+const actorOverride = new AsyncLocalStorage<ErpAuthCtx>();
+
 export default class ErpAuthContext {
   /** Resolve current ERP actor from AppMode + (optional) DB profile. */
   public static resolve(): ErpAuthCtx {
+    const override = actorOverride.getStore();
+    if (override) return override;
     const mode = AppModeManager.getInstance().getMode();
     if (mode === 'employee') {
       const empId = this._resolveEmployeeId() || 'unknown_employee';
@@ -65,6 +74,22 @@ export default class ErpAuthContext {
       // Ignore workspace lookup failures and fall back below.
     }
     return null;
+  }
+
+  /** Run `fn` (including the async parts inside) with a fixed ERP identity, used for the API / plugins. */
+  public static runAs<T>(ctx: ErpAuthCtx, fn: () => T): T {
+    return actorOverride.run(ctx, fn);
+  }
+
+  /** The ERP identity of an employee from their ERP profile (role + override), used when an employee calls API v1. */
+  public static forEmployee(employeeId: string): ErpAuthCtx {
+    const access = this._lookupAccess(employeeId);
+    return {
+      employeeId,
+      role: access.role ?? 'member',
+      permissionOverrides: access.permissionOverrides,
+      mode: AppModeManager.getInstance().getMode(),
+    };
   }
 
   /** Throw `ErpPermissionError` if actor cannot perform `action`. */

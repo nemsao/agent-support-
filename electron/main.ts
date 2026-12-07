@@ -1,39 +1,49 @@
-import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, protocol, net, Notification, safeStorage } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, protocol, net, Notification, safeStorage, powerMonitor } from 'electron';
+// Public API v1: record every IPC handler so the API/plugins call the same logic as the UI (must come before the IPC imports).
+import { ipcHandlerRegistry } from './ipc/handlerRegistry';
 import * as path from 'path';
 import * as fs from 'fs';
+import { Readable } from 'stream';
 import { autoUpdater } from 'electron-updater';
 import * as cron from 'node-cron';
 import DatabaseService from '../src/services/database/DatabaseService';
-import { registerLoginIpc } from './ipc/loginIpc';
-import { registerZaloIpc } from './ipc/zaloIpc';
-import { registerDatabaseIpc } from './ipc/databaseIpc';
-import { registerFileIpc } from './ipc/fileIpc';
-import { registerCRMIpc } from './ipc/crmIpc';
-import { registerWorkflowIpc } from './ipc/workflowIpc';
-import { registerIntegrationIpc } from './ipc/integrationIpc';
-import { registerAIAssistantIpc } from './ipc/aiAssistantIpc';
+import { registerLoginIpc } from './ipc/zalo/loginIpc';
+import { registerZaloIpc } from './ipc/zalo/zaloIpc';
+import { registerDatabaseIpc } from './ipc/database/databaseIpc';
+import { registerFileIpc } from './ipc/file/fileIpc';
+import { registerCRMIpc } from './ipc/crm/crmIpc';
+import { registerWorkflowIpc } from './ipc/workflow/workflowIpc';
+import { registerIntegrationIpc } from './ipc/integrations/integrationIpc';
+import { registerAIAssistantIpc } from './ipc/ai/aiAssistantIpc';
 import QuoteReplyAgentService from '../src/services/ai/QuoteReplyAgentService';
 import QuotePipelineService from '../src/services/quote/QuotePipelineService';
-import { registerQuotePipelineIpc } from './ipc/quotePipelineIpc';
+import { registerQuotePipelineIpc } from './ipc/quote/quotePipelineIpc';
 import BufferCommentService from '../src/services/facebook/buffer/BufferCommentService';
-import { registerFbCommentIpc } from './ipc/fbCommentIpc';
-import { registerUtilIpc } from './ipc/utilIpc';
-import { registerEmployeeIpc } from './ipc/employeeIpc';
-import { registerRelayIpc } from './ipc/relayIpc';
-import { registerWorkspaceIpc } from './ipc/workspaceIpc';
-import { registerFacebookIpc, reconnectAllFBAccounts } from './ipc/facebookIpc';
-import { registerTelegramIpc } from './ipc/telegramIpc';
-import { registerTelegramUserIpc } from './ipc/telegramUserIpc';
-import { registerProxyIpc } from './ipc/proxyIpc';
-import { registerErpTaskIpc } from './ipc/erpTaskIpc';
-import { registerErpCalendarIpc } from './ipc/erpCalendarIpc';
-import { registerErpNoteIpc } from './ipc/erpNoteIpc';
-import { registerErpNotificationIpc } from './ipc/erpNotificationIpc';
-import { registerErpHrmIpc } from './ipc/erpHrmIpc';
-import { registerLockScreenIpc } from './ipc/lockScreenIpc';
-import { registerLibraryIpc } from './ipc/libraryIpc';
-import WorkspaceManager from '../src/utils/WorkspaceManager';
+import { registerFbCommentIpc } from './ipc/facebook/fbCommentIpc';
+import { registerUtilIpc } from './ipc/util/utilIpc';
+import { registerEmployeeIpc } from './ipc/employee/employeeIpc';
+import { registerRelayIpc } from './ipc/network/relayIpc';
+import { registerWorkspaceIpc } from './ipc/workspace/workspaceIpc';
+import { registerFacebookIpc, reconnectAllFBAccounts } from './ipc/facebook/facebookIpc';
+import { registerTelegramIpc } from './ipc/telegram/telegramIpc';
+import { registerTelegramUserIpc } from './ipc/telegram/telegramUserIpc';
+import { registerProxyIpc } from './ipc/network/proxyIpc';
+import { registerErpTaskIpc } from './ipc/erp/erpTaskIpc';
+import { registerErpCalendarIpc } from './ipc/erp/erpCalendarIpc';
+import { registerErpNoteIpc } from './ipc/erp/erpNoteIpc';
+import { registerErpNotificationIpc } from './ipc/erp/erpNotificationIpc';
+import { registerErpHrmIpc } from './ipc/erp/erpHrmIpc';
+import { registerLockScreenIpc } from './ipc/security/lockScreenIpc';
+import { registerLibraryIpc } from './ipc/library/libraryIpc';
+import { registerMobileSyncIpc } from './ipc/zalo/mobileSyncIpc';
+import { registerApiIpc } from './ipc/api/apiIpc';
+import { registerPluginIpc } from './ipc/plugins/pluginIpc';
+import { registerI18nIpc } from './ipc/i18n/i18nIpc';
+import { registerCloudflareIpc } from './ipc/cloud/cloudflareIpc';
+import ApiPlatform from '../src/services/api/ApiPlatform';
+import WorkspaceManager from '../src/utils/app/WorkspaceManager';
 import HttpConnectionManager from '../src/services/http/HttpConnectionManager';
+import { installBossFileAuthHook, setPreferredBossWorkspace } from '../src/services/http/bossSessionAuth';
 import WorkflowEngineService from '../src/services/workflow/WorkflowEngineService';
 import WebhookGatewayService from '../src/services/workflow/WebhookGatewayService';
 import IntegrationRegistry from '../src/services/integrations/IntegrationRegistry';
@@ -41,10 +51,26 @@ import EventBroadcaster from '../src/services/event/EventBroadcaster';
 import CRMQueueService from '../src/services/crm/CRMQueueService';
 import FileStorageService from '../src/services/file/FileStorageService';
 import TrackingService from '../src/services/tracking/TrackingService';
-import { SHOW_DEV_TOOLS, IS_DEV_BUILD } from '../src/configs/BuildConfig';
+import { SHOW_DEV_TOOLS, IS_DEV_BUILD } from '../src/configs/app/BuildConfig';
 import Logger from '../src/utils/Logger';
+import { armStartupSettleFallback, settleWhenMainIdle } from '../src/utils/startup/startupSettle';
+import { startMainThreadWatchdog } from '../src/utils/startup/mainThreadWatchdog';
+import { noteSystemPower, onSystemPower, startWakeWatch } from '../src/utils/startup/systemIdle';
+import { classifyDevLoadFailure, devRecoveryExpired, devRendererRetryDelay } from './app/devRendererRecovery';
+import { WAKE_PAINT_DONE, createWakePaintCheck, disabledChromiumFeatures } from './app/wakeRepaint';
+import { createHungWindowGuard } from './app/hungWindow';
+import { BOOT_PROBE_TIMEOUT_MS, createBootWatchdog } from './app/bootWatchdog';
+import { noteWindowHidden, noteWindowShown, startMemoryMonitor } from '../src/utils/startup/memoryMonitor';
+import { dbReads } from '../src/services/database/read/DbReadClient';
+import { startRendererStartupProfile } from '../src/utils/startup/startupProfiler';
+import { newerInstallToRelaunch, type LaunchInfo } from './app/singleInstanceRelaunch';
+import { rendererCspHeaders } from './app/rendererCsp';
+import { localMediaUrlToPath } from '../src/shared/media/localMediaUrl';
+import { isExternalUrl, isInAppChatLink, mainFrameNavigation } from './app/mainWindowLinks';
+import { createAutoLaunch, type AutoLaunch } from '../src/utils/startup/autoLaunch';
+import { tr } from '../src/shared/i18n';
 
-// CHANNEL constant — same as src/ui/lib/channelHelper.ts (electron build excludes src/ui/)
+// CHANNEL constant — same as src/ui/lib/channels/channelHelper.ts (electron build excludes src/ui/)
 const CHANNEL = { ZALO: 'zalo', FACEBOOK: 'facebook', TELEGRAM_BOT: 'telegram_bot', TELEGRAM_USER: 'telegram_user' } as const;
 
 /**
@@ -79,21 +105,21 @@ const isDev = IS_DEV_BUILD;
 let isQuitting = false;
 
 // ─── Hardware acceleration ────────────────────────────────────────────────────
-// Giữ GPU acceleration BẬT: tắt hardware acceleration khiến CPU render toàn bộ UI,
-// dẫn đến renderer unresponsive → màn hình đen sau khi dùng một lúc.
-// app.disableHardwareAcceleration(); // ← ĐÃ XÓA: gây freeze/màn đen
+// Keep GPU acceleration ON: turning off hardware acceleration makes the CPU render the whole UI,
+// which makes the renderer unresponsive → black screen after a while of use.
+// app.disableHardwareAcceleration(); // ← REMOVED: caused freeze / black screen
 
 // ─── Cached icons ──────────────────────────────────────────────────────────────
 let cachedNormalIcon: Electron.NativeImage | null = null;
 let cachedDotIcon:    Electron.NativeImage | null = null;
 let cachedOverlayDot: Electron.NativeImage | null = null;   // 16×16 red dot overlay cho Windows taskbar
 let currentIconIsDot = false;
-let dockBounceId: number | null = null;  // macOS: bounce request ID để cancel đúng
+let dockBounceId: number | null = null;  // macOS: bounce request ID so it can be cancelled correctly
 
-/** Cancel dock bounce / taskbar flash trên cả macOS và Windows */
+/** Cancel the dock bounce / taskbar flash on both macOS and Windows */
 function cancelDockBounce() {
   if (process.platform === 'darwin') {
-    // macOS: cancel bounce bằng ID đã lưu
+    // macOS: cancel the bounce using the saved ID
     if (dockBounceId !== null && app.dock) {
       app.dock.cancelBounce(dockBounceId);
       dockBounceId = null;
@@ -110,7 +136,7 @@ function resolveIconPath(relativePath: string): string {
   return fromDir;
 }
 
-/** Load icon: ưu tiên _128.png (128x128), fallback .png gốc rồi resize */
+/** Load the icon: prefer _128.png (128x128), fall back to the original .png and resize */
 function loadIcon(baseName: string): Electron.NativeImage {
   const png128 = resolveIconPath(`resources/icons/${baseName}_128.png`);
   if (fs.existsSync(png128)) {
@@ -137,23 +163,23 @@ function loadIcons() {
 }
 
 
-// ─── Vô hiệu hóa remote debugging ngay khi load (trước app.whenReady) ────────
+// ─── Disable remote debugging as soon as it loads (before app.whenReady) ────────
 if (!isDev) {
   app.commandLine.appendSwitch('remote-debugging-port', '0');
   app.commandLine.appendSwitch('--inspect',     '0');
   app.commandLine.appendSwitch('--inspect-brk', '0');
 }
 
-// ─── Force Vietnamese locale → input[type="date"] hiển thị dd/mm/yyyy ────────
+// ─── Force the Vietnamese locale → input[type="date"] shows dd/mm/yyyy ────────
 app.commandLine.appendSwitch('lang', 'vi-VN');
 app.commandLine.appendSwitch('accept-lang', 'vi-VN,vi;q=0.9');
 
-// Đặt tên app (hiện trên taskbar, tray, macOS dock)
+// Set the app name (shown on the taskbar, tray, macOS dock)
 app.setName('Deplao');
 
-// Windows: đặt AppUserModelId để taskbar/notification hiển thị đúng icon & tên
-// Dev: AUMID unique mỗi lần chạy → Windows tạo icon cache mới → hiện đúng icon
-// Production: AUMID cố định (khớp appId electron-builder, exe đã embed icon qua afterPack)
+// Windows: set the AppUserModelId so the taskbar / notifications show the right icon & name
+// Dev: a unique AUMID every run → Windows creates a new icon cache → the right icon shows
+// Production: fixed AUMID (matches the electron-builder appId; the exe has the icon embedded via afterPack)
 if (process.platform === 'win32') {
   app.setAppUserModelId(isDev ? `com.Deplao.dev.${Date.now()}` : 'com.Deplao.app');
 }
@@ -163,11 +189,15 @@ if (process.platform === 'win32') {
 // Usage in renderer: local-media:///D:/path/to/file.jpg
 //
 // deplao://openChat?accountId=xxx&threadId=yyy&threadType=0&channel=zalo
-//   → deep link: mở app + active đúng hội thoại
+//   → deep link: opens the app + activates the right conversation
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'local-media',
     privileges: {
+      // Standard: over a non-standard custom scheme Chromium does not read a media file from the middle reliably, so
+      // seeking in a video (and opening an MP4 whose index sits at the end) failed. Chromium then sends URLs in host form
+      // ("local-media://d/dir/a.mp4"): the handler rebuilds the path with shared/media/localMediaUrl.
+      standard: true,
       secure: true,
       supportFetchAPI: true,
       bypassCSP: true,
@@ -184,19 +214,39 @@ protocol.registerSchemesAsPrivileged([
       stream: false,
     },
   },
+  {
+    // Plugin UI: each plugin gets its own origin deplao-plugin://<id> (does not bypass CSP).
+    scheme: 'deplao-plugin',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: false,
+      stream: true,
+    },
+  },
 ]);
 
-// ─── Suppress Chromium DevTools "Autofill.enable" / "Autofill.setAddresses" errors ──
-app.commandLine.appendSwitch('disable-features', 'AutofillServerCommunication');
-app.commandLine.appendSwitch('disable-features', 'Autofill');
+// ─── Chromium features turned off (app/wakeRepaint): Autofill noise in DevTools, and on Windows the native occlusion
+// tracker that dropped the window's picture while the screen was off, so the window stayed dark for a long time after
+// the laptop woke. ONE value: a second appendSwitch('disable-features') replaces the first. ──
+app.commandLine.appendSwitch('disable-features', disabledChromiumFeatures(process.platform));
 
 // ─── Single Instance Lock ──────────────────────────────────────────────────────
-const gotLock = app.requestSingleInstanceLock();
+// The build just launched sends its version + run path: an old build still running in the background (hidden to the tray) that sees a newer build quits itself
+// and opens the new build (singleInstanceRelaunch.ts). Before, after installing a new build and clicking open, nothing appeared until the old build was closed.
+const launchInfo: LaunchInfo = {
+  version: app.getVersion(),
+  packaged: app.isPackaged,
+  // AppImage: process.execPath is inside the temporary mount folder of the .AppImage file itself
+  execPath: process.env.APPIMAGE || process.execPath,
+};
+const gotLock = app.requestSingleInstanceLock(launchInfo as unknown as Record<string, unknown>);
 if (!gotLock) {
-  // Đã có instance đang chạy → focus instance đó rồi thoát
-  // ⚡ FIX: app.quit() là async - code phía dưới vẫn chạy tiếp nếu không exit ngay.
-  // Nếu không exit, instance thứ 2 vẫn đăng ký protocols, IPC handlers, tạo tray icon,
-  // chạy ngầm không cửa sổ → process treo trong Task Manager.
+  // An instance is already running → focus that instance and quit
+  // ⚡ FIX: app.quit() is async - the code below keeps running if it does not exit right away.
+  // If it does not exit, the second instance still registers protocols and IPC handlers and creates the tray icon,
+  // and runs in the background with no window → the process hangs in Task Manager.
   app.quit();
   process.exit(0);
 }
@@ -204,6 +254,112 @@ if (!gotLock) {
 let mainWindow: BrowserWindow | null = null;
 let inAppBrowserWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let rendererReportedReady = false;
+/** Reloads a page whose app module never ran (app/bootWatchdog); set in createWindow. */
+let bootWatchdog: ReturnType<typeof createBootWatchdog> | null = null;
+
+// ─── Launch at login (src/utils/startup/autoLaunch.ts) ─────────────────────────────────
+// Create when needed: userData is only correct after app.setName('Deplao').
+let autoLaunchInstance: AutoLaunch | null = null;
+function getAutoLaunch(): AutoLaunch {
+  autoLaunchInstance ??= createAutoLaunch({
+    platform: process.platform,
+    packaged: app.isPackaged,
+    // AppImage: process.execPath is inside the temporary mount folder of the .AppImage file
+    launchPath: process.env.APPIMAGE || process.execPath,
+    homeDir: app.getPath('home'),
+    xdgConfigHome: process.env.XDG_CONFIG_HOME,
+    loginItems: {
+      set: (settings) => app.setLoginItemSettings(settings as any),
+      get: (options) => app.getLoginItemSettings(options as any),
+    },
+    configPath: path.join(app.getPath('userData'), 'deplao-config.json'),
+  });
+  return autoLaunchInstance;
+}
+/** The OS launched the app at sign-in and the user chose to run in the background: the first window is not shown */
+let startHiddenAtLogin = false;
+let onRendererReportedReady: (() => void) | null = null;
+
+// In development the renderer is served by Vite. Windows can suspend the
+// localhost socket while the laptop is asleep, leaving the main process alive
+// but the renderer with a blank page and ERR_NETWORK_IO_SUSPENDED. Keep this
+// recovery isolated to dev: packaged builds load local files and must retain
+// their current UI state on resume.
+const DEV_RENDERER_URL = 'http://localhost:27799';
+/** A recovery attempt is scheduled or its reachability check is running: one at a time. */
+let devRendererRecoveryBusy = false;
+let devRendererReloadAttempts = 0;
+/** When the current recovery started (0 = none); it gives up after DEV_RENDERER_RECOVERY_WINDOW_MS. */
+let devRendererRecoveryStartedAt = 0;
+let devRendererSuspended = false;
+let devRendererSystemSuspended = false;
+
+/** html[data-deplao-app] of the app page ('' = the app module has not run yet); null when the page does not answer in time. */
+async function probeAppStarted(): Promise<string | null> {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const answer = mainWindow.webContents
+    .executeJavaScript("document.documentElement.dataset.deplaoApp || ''", true)
+    .then((value: unknown) => String(value ?? ''))
+    .catch(() => null);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), BOOT_PROBE_TIMEOUT_MS); });
+  try {
+    return await Promise.race([answer, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** The dev server answers HTTP. Loading the page before it does fails and leaves an empty dark window. */
+async function devServerReachable(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3_000);
+  try {
+    const res = await net.fetch(DEV_RENDERER_URL, { method: 'HEAD', signal: controller.signal });
+    return res.status < 500;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Reload the dev renderer once the dev server answers (app/devRendererRecovery): retries 1.5 s, 3 s, 5 s, then every
+ * 10 s for up to 10 minutes. It used to give up after 4 attempts made right after waking, while the dev server was still
+ * paged out, which left a dark window until F5.
+ */
+function loadDevRenderer(reason: string, delayMs = 0): void {
+  if (!isDev || devRendererRecoveryBusy || !mainWindow || mainWindow.isDestroyed()) return;
+  if (!devRendererRecoveryStartedAt) devRendererRecoveryStartedAt = Date.now();
+  if (devRecoveryExpired(devRendererRecoveryStartedAt, Date.now())) {
+    Logger.error(`[main] Dev renderer recovery stopped after ${devRendererReloadAttempts} attempts (${reason}): start the dev server, then press F5`);
+    return;
+  }
+  devRendererRecoveryBusy = true;
+  const timer = setTimeout(() => {
+    void (async () => {
+      let retryIn: number | null = null;
+      try {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (!(await devServerReachable())) {
+          retryIn = devRendererRetryDelay(devRendererReloadAttempts++);
+          return;
+        }
+        devRendererReloadAttempts++;
+        Logger.warn(`[main] Reloading the dev renderer after ${reason} (attempt ${devRendererReloadAttempts})`);
+        void mainWindow.loadURL(DEV_RENDERER_URL).catch((err: any) => {
+          Logger.warn(`[main] Dev renderer reload failed: ${err?.message || err}`);
+        });
+      } finally {
+        devRendererRecoveryBusy = false;
+        if (retryIn !== null) loadDevRenderer(reason, retryIn);
+      }
+    })();
+  }, delayMs);
+  (timer as any).unref?.();
+}
 
 function createWindow() {
   const isMac = process.platform === 'darwin';
@@ -215,11 +371,11 @@ function createWindow() {
     minHeight: 600,
     title: 'Deplao',
     // Windows: frameless → custom title bar
-    // macOS: hiddenInset → ẩn title bar, giữ traffic light buttons
+    // macOS: hiddenInset → hides the title bar, keeps the traffic light buttons
     frame: isMac,
     titleBarStyle: isMac ? 'hiddenInset' : 'default',
     trafficLightPosition: isMac ? { x: 12, y: 12 } : undefined,
-    backgroundColor: '#1a1a2e',
+    backgroundColor: '#131518',
     icon: cachedNormalIcon && !cachedNormalIcon.isEmpty()
       ? cachedNormalIcon
       : (process.platform === 'win32'
@@ -233,6 +389,8 @@ function createWindow() {
     },
     show: false,
   });
+  // CPU profile of the UI at app launch: only when requested (flag file diagnostics/profile-next-startup, see utils/startup/startupProfiler)
+  startRendererStartupProfile(mainWindow.webContents);
 
   // Load Vite dev server or built files
   if (isDev) {
@@ -241,7 +399,7 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '../../dist/index.html'));
   }
 
-  // DevTools: chỉ mở trong dev build
+  // DevTools: only open in the dev build
   if (SHOW_DEV_TOOLS) {
     mainWindow.webContents.openDevTools();
   } else {
@@ -258,23 +416,88 @@ function createWindow() {
     mainWindow.webContents.on('context-menu', (e) => e.preventDefault());
   }
 
+  let initialWindowShown = false;
   mainWindow.once('ready-to-show', () => {
+    initialWindowShown = true;
     if (cachedNormalIcon && !cachedNormalIcon.isEmpty()) {
       mainWindow?.setIcon(cachedNormalIcon);
+    }
+    // Launch at login: runs in the background in the tray, notifies once (click the tray or open Deplao again to show the window)
+    if (startHiddenAtLogin) {
+      startHiddenAtLogin = false;
+      showTrayNotification(tr('Deplao đã mở cùng máy'), tr('Đang chạy ngầm để nhận tin nhắn. Bấm biểu tượng Deplao ở khay để mở.'));
+      return;
     }
     mainWindow?.show();
   });
 
+  // Vite can take longer than Chromium's normal paint deadline after a cold
+  // start. Do not show an unpainted Chromium surface forever: the old fallback
+  // only called show(), which is exactly the blank blue screen users saw after
+  // Electron's network service restarted.
+  setTimeout(() => {
+    if (!initialWindowShown && mainWindow && !mainWindow.isDestroyed()) {
+      console.warn('[main] Renderer did not emit ready-to-show in time; recovering renderer');
+      mainWindow.show();
+      if (isDev) {
+        loadDevRenderer('ready-to-show timeout', 250);
+      } else {
+        mainWindow.webContents.reload();
+      }
+    }
+  }, 8_000).unref();
+
+  // Links / navigation (app/mainWindowLinks): the preload attaches electronAPI to every page of this window → the main window only stays in the
+  // Deplao UI. Web links (link not caught by a click, window.open, target="_blank", middle click, Telegram mini apps) open
+  // in the machine's browser to keep the login session; no Electron window is opened.
+  const linkOptions = { isDev, devOrigin: 'http://localhost:27799', entryFile: path.join(__dirname, '../../dist/index.html') };
+  // Telegram / Zalo group links: the UI opens the conversation / Mini App inside the app (app:openChatLink), not in the browser
+  const openLinkOutside = (url: string) => {
+    if (isInAppChatLink(url) && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:openChatLink', url);
+    else if (isExternalUrl(url)) shell.openExternal(url).catch(() => {});
+  };
+  mainWindow.webContents.on('will-navigate', (details: any) => {
+    const url = String(details?.url || '');
+    const decision = mainFrameNavigation(url, linkOptions);
+    if (decision.allow) return;
+    details.preventDefault();
+    if (decision.openExternal || isInAppChatLink(url)) openLinkOutside(url);
+  });
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openLinkOutside(url);
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-frame-navigate', (details: any) => {
+    try {
+      if (details.isMainFrame) return;
+      const current = String(details.frame?.url || '');
+      const target = String(details.url || '');
+      const { shouldBlockPluginFrameNavigation } = require('../src/services/plugins/PluginProtocol');
+      if (shouldBlockPluginFrameNavigation(current, target)) details.preventDefault();
+    } catch {}
+  });
+
+  // A successful full page load means Vite is reachable again. Reset the
+  // bounded retry budget so a later laptop suspend can recover independently.
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (!isDev) return;
+    devRendererReloadAttempts = 0;
+    devRendererRecoveryStartedAt = 0;
+    devRendererSuspended = false;
+  });
+
   // ── Renderer crash recovery ────────────────────────────────────────────
-  // Khi renderer process bị crash hoặc bị kill bởi OS (OOM) → màn trắng,
-  // nút X bị chặn bởi close handler → user phải mở Task Manager.
-  // Fix: tự reload lại renderer, nếu vẫn crash → quit hoàn toàn.
+  // When the renderer process crashes or the OS kills it (OOM) → white screen,
+  // the X button is blocked by the close handler → the user has to open Task Manager.
+  // Fix: automatically reload the renderer; if it still crashes → quit completely.
   let crashCount = 0;
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    console.error(`[main] Renderer process gone: ${details.reason} (exitCode=${details.exitCode})`);
+    // Logger (not console): visible in Settings → Logs of the installed build
+    Logger.error(`[main] Renderer process gone: ${details.reason} (exitCode=${details.exitCode})`);
     crashCount++;
     if (crashCount <= 2 && mainWindow && !mainWindow.isDestroyed()) {
-      console.log(`[main] Attempting renderer reload (attempt ${crashCount})...`);
+      Logger.warn(`[main] Attempting renderer reload (attempt ${crashCount})...`);
       setTimeout(() => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           if (isDev) {
@@ -291,44 +514,101 @@ function createWindow() {
     }
   });
 
-  // Window bị treo (unresponsive) → thông báo và reload
-  mainWindow.on('unresponsive', () => {
-    console.warn('[main] Window unresponsive - reloading renderer');
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.reload();
-    }
+  // Window hung (unresponsive): wait for 'responsive' and reload only if it stays hung (app/hungWindow). Right after the
+  // laptop wakes a paged-out renderer can be busy for tens of seconds; reloading at once dropped the UI on screen.
+  const hungWindow = createHungWindowGuard({
+    now: () => Date.now(),
+    log: (message) => Logger.log(message),
+    warn: (message) => Logger.warn(message),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    alive: () => !!mainWindow && !mainWindow.isDestroyed(),
+    reload: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload(); },
   });
+  mainWindow.on('unresponsive', () => hungWindow.unresponsive());
+  mainWindow.on('responsive', () => hungWindow.responsive());
 
-  // Load HTML thất bại (file bị thiếu, Vite dev server chưa bật, ...)
-  // → window tồn tại nhưng trắng, ready-to-show vẫn fire → user thấy trắng
-  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+  // Page loaded but the app never started (a stalled module request after the laptop wakes): reload it (app/bootWatchdog)
+  bootWatchdog = createBootWatchdog({
+    now: () => Date.now(),
+    log: (message) => Logger.log(message),
+    warn: (message) => Logger.warn(message),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    alive: () => !!mainWindow && !mainWindow.isDestroyed(),
+    probe: () => probeAppStarted(),
+    reload: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload(); },
+  });
+  mainWindow.webContents.on('dom-ready', () => bootWatchdog?.pageLoaded());
+
+  // Loading the HTML failed (file missing, Vite dev server not running, ...)
+  // → the window exists but is blank, ready-to-show still fires → the user sees a blank window
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     console.error(`[main] did-fail-load: ${errorCode} ${errorDescription} - ${validatedURL}`);
-    // Retry sau 2s (Vite dev server có thể chưa sẵn sàng)
-    if (isDev) {
-      setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.loadURL('http://localhost:27799');
-        }
-      }, 2000);
+    if (!isDev) return;
+    // Only the main frame: an app page / Mini App iframe failing during sleep used to reload the whole UI
+    const action = classifyDevLoadFailure(errorCode, errorDescription, isMainFrame);
+    if (action === 'ignore') return;
+    Logger.warn(`[main] Dev renderer failed to load: ${errorCode} ${errorDescription}`);
+
+    if (action === 'suspended') {
+      // Do not keep issuing localhost requests while Windows has suspended the
+      // network stack. powerMonitor.resume will reload once Node/Vite can run.
+      devRendererSuspended = true;
+      // The failed request may be reported just after the OS has emitted
+      // `resume`; in that ordering there will be no second resume event.
+      if (!devRendererSystemSuspended) {
+        loadDevRenderer('late suspended Vite request', 1500);
+      }
+      return;
     }
+
+    // Vite may still be starting (or has just resumed): retry once it answers.
+    loadDevRenderer(`load failure ${errorDescription}`, 1500);
   });
 
-  // CSP: chặn inline scripts bên ngoài trong production
+  // Production: the renderer's console.* is turned off (terser drop_console + obfuscator) → only errors from Chromium remain
+  // report themselves (uncaught exception, unhandled rejection, CSP…). Put those warn/error entries into the Log (prefix [renderer]).
+  // Not needed in dev (DevTools + the renderer Logger already sends it via 'log:append' → avoids duplicate writes).
   if (!isDev) {
-    mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
-      callback({
-        responseHeaders: {
-          ...details.responseHeaders,
-          'Content-Security-Policy': [
-            // img-src và media-src phải có https: để load ảnh/video từ CDN Zalo
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: local-media: blob: https: http:; media-src 'self' local-media: blob: https: http:; connect-src 'self' https: http: wss:; font-src 'self' data: https:; frame-src 'self' https:;",
-          ],
-        },
-      });
+    mainWindow.webContents.on('console-message', (details: any) => {
+      try {
+        const level = details?.level;
+        if (level !== 'error' && level !== 'warning') return;
+        if (details?.frame?.parent) return; // plugin iframe → ignored
+        const message = String(details?.message ?? '');
+        if (!message || message.startsWith('Failed to load resource')) return; // broken images / CDN: too noisy
+        // source 'console': Logger drops quoted strings (they may contain data), truncates them, adds the [console] prefix
+        Logger.appendFromRenderer(level === 'error' ? 'error' : 'warn', message, 'console');
+      } catch { /* frame already disposed */ }
     });
   }
 
-  // Nút X của OS frame (không dùng vì frame=false) - vẫn handle để an toàn
+  const mainContentsId = (): number | null => {
+    try { return mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null; } catch { return null; }
+  };
+
+  // CSP: blocks external inline scripts in production, applies only to Deplao's own content (app/rendererCsp). The internal browser
+  // and Telegram mini apps that share the session stay as in the dev build; deplao-plugin:// app pages keep their own CSP.
+  // ⚠️ Also only ONE onHeadersReceived listener for this session (see the note below).
+  if (!isDev) {
+    mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+      const responseHeaders = rendererCspHeaders(details, mainContentsId());
+      callback(responseHeaders ? { responseHeaders } : {});
+    });
+  }
+
+  // Employee: <img>/<video> point straight at Boss's files (/api/media, /api/library). Boss requires an Authorization header that
+  // tags cannot send → attach the employee session token here: only for registered Boss, only for this window's main frame.
+  // ⚠️ Electron keeps only ONE listener per webRequest event of a session: this is the ONLY onBeforeSendHeaders of the
+  // main window's session (the internal browser shares the session and is excluded by webContentsId) → to add more, merge them into this hook.
+  installBossFileAuthHook(mainWindow.webContents.session, mainContentsId);
+  setPreferredBossWorkspace(() => {
+    try { return WorkspaceManager.getInstance().getActiveWorkspaceId(); } catch { return undefined; }
+  });
+  HttpConnectionManager.getInstance().seedBossSessions();
+
+  // The OS frame's X button (not used because frame=false) - still handled for safety
   mainWindow.on('close', (event) => {
     if (!isQuitting) {
       event.preventDefault();
@@ -346,18 +626,27 @@ function createWindow() {
     mainWindow?.webContents.send('app:windowFocus', true);
   });
   mainWindow.on('blur', () => mainWindow?.webContents.send('app:windowFocus', false));
-  mainWindow.on('minimize', () => mainWindow?.webContents.send('app:windowFocus', false));
+  // Hidden / minimized for a long time: release the window's image cache + write RAM to the Log (utils/startup/memoryMonitor.ts)
+  mainWindow.on('minimize', () => {
+    mainWindow?.webContents.send('app:windowFocus', false);
+    if (mainWindow) noteWindowHidden(mainWindow);
+  });
   mainWindow.on('restore', () => {
     cancelDockBounce();
     mainWindow?.webContents.send('app:windowFocus', true);
+    noteWindowShown();
   });
-  mainWindow.on('hide', () => mainWindow?.webContents.send('app:windowFocus', false));
+  mainWindow.on('hide', () => {
+    mainWindow?.webContents.send('app:windowFocus', false);
+    if (mainWindow) noteWindowHidden(mainWindow);
+  });
   mainWindow.on('show', () => {
     cancelDockBounce();
     mainWindow?.webContents.send('app:windowFocus', true);
-    // Re-apply overlay sau khi show lại
+    noteWindowShown();
+    // Re-apply the overlay after showing again
     if (process.platform === 'win32' && currentIconIsDot && cachedOverlayDot && !cachedOverlayDot.isEmpty()) {
-      mainWindow?.setOverlayIcon(cachedOverlayDot, 'Tin chưa đọc');
+      mainWindow?.setOverlayIcon(cachedOverlayDot, tr('Tin chưa đọc'));
     }
   });
 
@@ -367,16 +656,28 @@ function createWindow() {
   // Set HttpConnectionManager window reference for status push events
   HttpConnectionManager.getInstance().setMainWindow(mainWindow);
 
-  // Khi có instance thứ 2 cố mở → focus instance hiện tại
-  // Trên Windows: deep link từ trình duyệt → argv chứa URL cần parse
-  app.on('second-instance', (_event, argv) => {
+  // When a second instance tries to open → focus the current instance
+  // On Windows: deep link from the browser → argv contains the URL to parse
+  app.on('second-instance', (_event, argv, _workingDirectory, additionalData) => {
+    // A newer build was just installed and opened while this build runs in the background → quit, open the new build (with the deep link if any)
+    const newer = newerInstallToRelaunch(launchInfo, additionalData);
+    if (newer) {
+      Logger.log(`[main] Bản ${newer.version} vừa được mở (đang chạy ${launchInfo.version}) → thoát để mở bản mới`);
+      const deepLink = argv.find((arg: string) => arg.startsWith('deplao://'));
+      app.relaunch({ execPath: newer.execPath, args: deepLink ? [deepLink] : [] });
+      isQuitting = true;
+      app.quit();
+      // Cleanup when quitting gets stuck: app.exit still opens the new build (process.exit does not)
+      setTimeout(() => app.exit(0), 8000).unref();
+      return;
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       if (!mainWindow.isVisible()) mainWindow.show();
       mainWindow.focus();
     }
 
-    // Parse deep link URL từ command line (Windows protocol handler)
+    // Parse the deep link URL from the command line (Windows protocol handler)
     const deepLinkUrl = argv.find((arg: string) => arg.startsWith('deplao://'));
     if (deepLinkUrl) {
       handleDeepLink(deepLinkUrl);
@@ -393,29 +694,16 @@ function createWindow() {
   return mainWindow;
 }
 
-function createTray() {
-  let icon = cachedNormalIcon && !cachedNormalIcon.isEmpty()
-    ? cachedNormalIcon
-    : nativeImage.createFromPath(resolveIconPath(
-        process.platform === 'win32' ? 'resources/icons/icon.ico' : 'resources/icons/icon.png'
-      ));
-
-  // macOS menu bar: tray icon phải nhỏ (~18×18 points). Icon 128px sẽ hiện rất to.
-  // Resize xuống 18×18 để hiển thị đúng kích thước trên menu bar macOS.
-  if (process.platform === 'darwin' && !icon.isEmpty()) {
-    icon = icon.resize({ width: 18, height: 18 });
-  }
-
-  tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon);
-
-  const contextMenu = Menu.buildFromTemplate([
+/** Tray menu. Rebuilt when the UI language changes, so the labels follow tr() (see registerI18nIpc below). */
+function buildTrayMenu(): Menu {
+  return Menu.buildFromTemplate([
     {
-      label: 'Mở Deplao',
+      label: tr('Mở Deplao'),
       click: () => { mainWindow?.show(); mainWindow?.focus(); },
     },
     { type: 'separator' },
     {
-      label: 'Thoát hoàn toàn',
+      label: tr('Thoát hoàn toàn'),
       click: () => {
         isQuitting = true;
         app.quit();
@@ -426,11 +714,27 @@ function createTray() {
       },
     },
   ]);
+}
+
+function createTray() {
+  let icon = cachedNormalIcon && !cachedNormalIcon.isEmpty()
+    ? cachedNormalIcon
+    : nativeImage.createFromPath(resolveIconPath(
+        process.platform === 'win32' ? 'resources/icons/icon.ico' : 'resources/icons/icon.png'
+      ));
+
+  // macOS menu bar: the tray icon must be small (~18×18 points). A 128px icon would show up very large.
+  // Resize to 18×18 so it displays at the right size in the macOS menu bar.
+  if (process.platform === 'darwin' && !icon.isEmpty()) {
+    icon = icon.resize({ width: 18, height: 18 });
+  }
+
+  tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon);
 
   tray.setToolTip('Deplao');
-  tray.setContextMenu(contextMenu);
+  tray.setContextMenu(buildTrayMenu());
 
-  // Double-click tray → mở app
+  // Double-click the tray → open the app
   tray.on('double-click', () => { mainWindow?.show(); mainWindow?.focus(); });
   // Single click tray → toggle
   tray.on('click', () => {
@@ -443,16 +747,19 @@ function createTray() {
   });
 }
 
-/** Hiển thị thông báo system tray khi ẩn ứng dụng xuống tray */
-function showTrayNotification() {
+/** Show a system tray notification when the app is hidden to the tray */
+function showTrayNotification(
+  title = tr('Deplao đang chạy ngầm'),
+  body = tr('Ứng dụng vẫn đang hoạt động và nhận tin nhắn bình thường. Nhấn vào biểu tượng tray để mở lại.'),
+) {
   if (!Notification.isSupported()) return;
   const notif = new Notification({
-    title: 'Deplao đang chạy ngầm',
-    body: 'Ứng dụng vẫn đang hoạt động và nhận tin nhắn bình thường. Nhấn vào biểu tượng tray để mở lại.',
+    title,
+    body,
     silent: false,
   });
   notif.show();
-  // Tự đóng sau 5 giây
+  // Close automatically after 5 seconds
   setTimeout(() => notif.close(), 5000);
 }
 
@@ -464,18 +771,18 @@ function registerWindowControls() {
     else mainWindow?.maximize();
   });
 
-  // Nút X trên custom title bar → ẩn xuống tray (không thoát hoàn toàn)
+  // The X button on the custom title bar → hides to the tray (does not fully quit)
   ipcMain.on('window:close', () => {
     mainWindow?.hide();
     showTrayNotification();
   });
 
-  // Nút thoát hoàn toàn từ tray menu hoặc renderer
+  // Full quit from the tray menu or the renderer
   ipcMain.on('window:quit', () => {
     isQuitting = true;
     app.quit();
-    // Force-exit: DB close() đã chạy trong before-quit (sync, ~1ms).
-    // 5s đủ cho socket disconnect + service stop. Nếu vẫn kẹt → force kill.
+    // Force-exit: the DB close() already ran in before-quit (sync, ~1ms).
+    // 5s is enough for the socket disconnect + service stop. If it still hangs → force kill.
     setTimeout(() => {
       console.warn('[main] Force-exit after 5s timeout — background service may be stuck');
       process.exit(0);
@@ -484,38 +791,44 @@ function registerWindowControls() {
 
   ipcMain.handle('window:isMaximized', () => mainWindow?.isMaximized() ?? false);
 
-  // ─── Nhật ký (Logger) → renderer ─────────────────────────────────
-  // Hook console toàn cục để cả console.* thẳng (không qua Logger) cũng vào buffer
+  // ─── Log (Logger) → renderer ─────────────────────────────────
+  // Hook the global console so that direct console.* calls (not through Logger) also go into the buffer
   Logger.installConsoleHook();
-  // Forward mỗi log mới sang tab Nhật ký (throttle-free, buffer đã giới hạn 2000 dòng)
+  // Forward each new log entry to the Log tab (no throttling, the buffer is capped at 2000 lines)
   Logger.onEntry((entry) => {
-    try { mainWindow?.webContents.send('log:entry', entry); } catch { /* window đã đóng */ }
+    try { mainWindow?.webContents.send('log:entry', entry); } catch { /* window already closed */ }
   });
   ipcMain.handle('log:getBuffer', () => Logger.getBuffer());
   ipcMain.handle('log:clear', () => { Logger.clearBuffer(); return true; });
+  // Renderer → Log: the renderer console is stripped in production, so the renderer Logger sends warn/error/notice
+  // through this channel. appendFromRenderer checks the types itself, masks tokens/cookies, limits to 20 lines/s + merges duplicate lines within 2 s.
+  ipcMain.on('log:append', (_event, payload: { level?: unknown; msg?: unknown } | undefined) => {
+    Logger.appendFromRenderer(payload?.level, payload?.msg);
+  });
 
   // Open external link in browser
+  // Only http, https, mailto (app/mainWindowLinks): links taken from messages, unknown links (file:, ms-msdt:…) can run programs.
   ipcMain.on('shell:openExternal', (_event, url: string) => {
-    shell.openExternal(url);
+    if (isExternalUrl(url)) shell.openExternal(url).catch(() => {});
   });
 
   ipcMain.handle('shell:openPath', async (_event, filePath: string) => {
     try {
       const resolved = FileStorageService.resolveAbsolutePath(filePath);
       if (!resolved || !fs.existsSync(resolved)) {
-        return { success: false, error: 'Không tìm thấy tệp đính kèm' };
+        return { success: false, error: tr('Không tìm thấy tệp đính kèm') };
       }
       const error = await shell.openPath(resolved);
       return error ? { success: false, error } : { success: true };
     } catch (error: any) {
-      return { success: false, error: error?.message || 'Không thể mở tệp' };
+      return { success: false, error: error?.message || tr('Không thể mở tệp') };
     }
   });
 
   ipcMain.handle('shell:openInApp', async (_event, url: string) => {
     try {
       if (!/^https?:\/\//i.test(url)) {
-        return { success: false, error: 'Chỉ hỗ trợ liên kết web http/https' };
+        return { success: false, error: tr('Chỉ hỗ trợ liên kết web http/https') };
       }
 
       if (!inAppBrowserWindow || inAppBrowserWindow.isDestroyed()) {
@@ -524,10 +837,10 @@ function registerWindowControls() {
           height: 820,
           minWidth: 860,
           minHeight: 620,
-          title: 'Trình duyệt nội bộ',
+          title: tr('Trình duyệt nội bộ'),
           autoHideMenuBar: true,
           parent: mainWindow ?? undefined,
-          backgroundColor: '#111827',
+          backgroundColor: '#131518',
           webPreferences: {
             contextIsolation: true,
             sandbox: true,
@@ -544,7 +857,35 @@ function registerWindowControls() {
       inAppBrowserWindow.focus();
       return { success: true };
     } catch (error: any) {
-      return { success: false, error: error?.message || 'Không thể mở liên kết trong app' };
+      return { success: false, error: error?.message || tr('Không thể mở liên kết trong app') };
+    }
+  });
+
+  // ── Administrator rights (Windows) ─────────────────────────────────────
+  // If the app runs as "Run as administrator", Windows (UIPI) blocks dragging files from File Explorer into the app: all channels
+  // cannot drag images / files. The UI asks once when the app opens to warn; `net session` only works when you have the rights.
+  let elevatedCheck: Promise<boolean> | null = null;
+  ipcMain.handle('app:isElevated', () => {
+    if (process.platform !== 'win32') return false;
+    elevatedCheck ??= new Promise<boolean>((resolve) => {
+      require('child_process').execFile('net', ['session'], { windowsHide: true, timeout: 5000 }, (err: unknown) => resolve(!err));
+    }).then((elevated) => {
+      if (elevated) {
+        Logger.warn('[Kéo thả] Deplao đang chạy bằng quyền quản trị (Run as administrator) — Windows chặn kéo-thả file '
+          + 'từ File Explorer vào app. Mở lại Deplao bình thường để kéo-thả được.');
+      }
+      return elevated;
+    });
+    return elevatedCheck;
+  });
+
+  // ── Launch at login (Settings → Notifications → Start with the OS), saved per machine ──────────────
+  ipcMain.handle('app:getAutoLaunch', () => getAutoLaunch().status());
+  ipcMain.handle('app:setAutoLaunch', (_event, patch: { enabled?: boolean; hidden?: boolean }) => {
+    try {
+      return { success: true, ...getAutoLaunch().update(patch || {}) };
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error), ...getAutoLaunch().status() };
     }
   });
 
@@ -557,16 +898,16 @@ function registerWindowControls() {
       if (count > 0) {
         if (!currentIconIsDot) {
           currentIconIsDot = true;
-          // Overlay dot trên taskbar (Windows native API - không bị icon cache)
+          // Overlay dot on the taskbar (Windows native API - not affected by the icon cache)
           if (cachedOverlayDot && !cachedOverlayDot.isEmpty()) {
-            mainWindow.setOverlayIcon(cachedOverlayDot, `${count} tin chưa đọc`);
+            mainWindow.setOverlayIcon(cachedOverlayDot, tr('{{count}} tin chưa đọc', { count }));
           }
-          // Tray icon dùng icon_dot (tray không bị cache)
+          // The tray icon uses icon_dot (the tray is not cached)
           if (cachedDotIcon && !cachedDotIcon.isEmpty()) {
             tray?.setImage(cachedDotIcon);
           }
         }
-        tray?.setToolTip(`Deplao - ${count} tin chưa đọc`);
+        tray?.setToolTip(tr('Deplao - {{count}} tin chưa đọc', { count }));
       } else {
         if (currentIconIsDot) {
           currentIconIsDot = false;
@@ -588,8 +929,8 @@ function registerWindowControls() {
   ipcMain.on('app:flashFrame', (_event, { active }: { active: boolean }) => {
     if (!mainWindow) return;
     if (process.platform === 'darwin') {
-      // macOS: dùng dock.bounce('informational') → bounce 1 lần nhẹ nhàng
-      // Lưu bounceId để cancelDockBounce() có thể cancel khi focus lại
+      // macOS: uses dock.bounce('informational') → one gentle bounce
+      // Store bounceId so cancelDockBounce() can cancel it when the window regains focus
       if (active && app.dock) {
         dockBounceId = app.dock.bounce('informational');
       } else if (!active) {
@@ -600,19 +941,19 @@ function registerWindowControls() {
     }
   });
 
-  // ── Notification click → focus window + mở thread ───────────────
+  // ── Notification click → focus window + open thread ───────────────
   ipcMain.on('app:openThread', (_event, { zaloId, threadId, threadType }: { zaloId: string; threadId: string; threadType: number }) => {
     if (!mainWindow) return;
 
-    // Restore + focus: Windows không always reliable với focus() khi minimized
+    // Restore + focus: on Windows, focus() is not always reliable when minimized
     if (mainWindow.isMinimized()) mainWindow.restore();
     if (!mainWindow.isVisible()) mainWindow.show();
     mainWindow.setAlwaysOnTop(true);
     mainWindow.focus();
-    // Bỏ alwaysOnTop sau 200ms - chỉ cần để "kick" window lên foreground
+    // Remove alwaysOnTop after 200ms - only needed to "kick" the window to the foreground
     setTimeout(() => { try { mainWindow?.setAlwaysOnTop(false); } catch {} }, 200);
 
-    // Delay nhẹ để đảm bảo renderer sẵn sàng nhận IPC
+    // Short delay to make sure the renderer is ready to receive IPC
     setTimeout(() => {
       try {
         mainWindow?.webContents.send('app:openThread', { zaloId, threadId, threadType });
@@ -622,12 +963,12 @@ function registerWindowControls() {
 }
 
 /**
- * Xử lý deep link URL từ custom protocol deplao://
+ * Handle the deep link URL from the custom protocol deplao://
  *
- * Định dạng:
+ * Format:
  *   deplao://openChat?accountId=xxx&threadId=yyy&threadType=0&channel=zalo
  *
- * Hỗ trợ thêm action mới bằng cách mở rộng switch(action) bên dưới.
+ * Add a new action by extending the switch(action) below.
  */
 function handleDeepLink(url: string): void {
   try {
@@ -649,7 +990,7 @@ function handleDeepLink(url: string): void {
           return;
         }
 
-        // Gọi lại logic giống notification click → focus + gửi IPC
+        // Call the same logic as the notification click → focus + send IPC
         if (!mainWindow) return;
 
         if (mainWindow.isMinimized()) mainWindow.restore();
@@ -679,8 +1020,8 @@ function handleDeepLink(url: string): void {
 }
 
 /**
- * Auto-reconnect tất cả Telegram accounts khi app khởi động.
- * Tương tự reconnectAllFBAccounts nhưng cho Telegram Bot + User.
+ * Auto-reconnect all Telegram accounts when the app starts.
+ * Similar to reconnectAllFBAccounts, but for Telegram Bot + User.
  */
 async function reconnectAllTelegramAccounts(): Promise<void> {
   try {
@@ -701,7 +1042,7 @@ async function reconnectAllTelegramAccounts(): Promise<void> {
       const channel = acc.channel || 'zalo';
       try {
         if (channel === 'telegram_bot') {
-          const { startBot } = require('../src/services/telegram/TelegramBotChannelService');
+          const { startBot } = require('../src/services/telegram/bot/TelegramBotChannelService');
           startBot({
             accountId: acc.zalo_id,
             botToken: acc.cookies || '',
@@ -715,8 +1056,8 @@ async function reconnectAllTelegramAccounts(): Promise<void> {
             console.warn(`[main] Telegram User ${acc.zalo_id} has no session - skipping`);
             continue;
           }
-          // Kiểm tra session hợp lệ (GramJS session là base64 decode thành JSON)
-          // Nếu session bắt đầu bằng "U2Fsd" = encrypted blob chưa decrypt được → skip
+          // Check that the session is valid (a GramJS session is base64 that decodes to JSON)
+          // If the session starts with "U2Fsd" = an encrypted blob that could not be decrypted → skip
           if (stringSession.trimStart().startsWith('U2Fsd')) {
             console.warn(`[main] Telegram User ${acc.zalo_id} session is encrypted blob (decrypt failed) - needs re-login`);
             continue;
@@ -750,10 +1091,11 @@ async function reconnectAllTelegramAccounts(): Promise<void> {
 function startTelegramBotHealthCheck(): void {
   setInterval(() => {
     try {
-      const { isBotPolling, tryReconnectBot, getActiveBots } = require('../src/services/telegram/TelegramBotChannelService');
+      const { isBotPolling, isBotPollingConflict, tryReconnectBot, getActiveBots } = require('../src/services/telegram/bot/TelegramBotChannelService');
       const activeBots = getActiveBots();
       for (const bot of activeBots) {
         if (!isBotPolling(bot.accountId)) {
+          if (isBotPollingConflict(bot.accountId)) continue;
           console.log(`[main] Telegram Bot ${bot.accountId} not polling — attempting reconnect`);
           tryReconnectBot(bot.accountId);
         }
@@ -810,11 +1152,15 @@ async function startupAllWorkspaces(): Promise<void> {
         try {
           const decryptedCookies = decryptCookiesForStartup(acc.cookies || '');
           console.log(`[startupAllWorkspaces] ${acc.zalo_id}: raw prefix="${(acc.cookies || '').substring(0, 20)}" → decrypted prefix="${decryptedCookies.substring(0, 40)}" len=${decryptedCookies.length}`);
-          await loginService.connectUser({
+          const connected = await loginService.connectUser({
             cookies: decryptedCookies,
             imei: acc.imei || '',
             userAgent: acc.user_agent || acc.userAgent || '',
           });
+          if (!connected) {
+            console.warn(`[startupAllWorkspaces] Zalo ${acc.zalo_id} did not connect from workspace "${ws.name}"; its saved session may need to be signed in again.`);
+            continue;
+          }
           connectedZaloIds.add(acc.zalo_id);
           console.log(`[startupAllWorkspaces] Connected Zalo ${acc.zalo_id} from workspace "${ws.name}"`);
         } catch (err: any) {
@@ -834,122 +1180,314 @@ async function startupAllWorkspaces(): Promise<void> {
   HttpConnectionManager.getInstance().startHealthCheck(60_000);
 }
 
+// ─── Cloudflare (fixed address, R2 media, DB sync): optional, off by default ─────────────────
+// The module is required late: a load / init error in one module does not break app startup.
+type CloudLifecycleModule = { init(): Promise<void>; shutdown(): Promise<void> };
+let cloudModulesStarted = false;
+let cloudShutdownState: 'idle' | 'running' | 'done' = 'idle';
+
+/** Cloudflare only runs on the host machine (not on an employee machine). */
+function cloudAllowedHere(): boolean {
+  try {
+    return require('../src/utils/app/AppModeManager').default.getInstance().getMode() !== 'employee';
+  } catch {
+    return true;
+  }
+}
+
+function loadCloudModules(): Array<{ name: string; mod: CloudLifecycleModule }> {
+  const loaders: Array<[string, () => CloudLifecycleModule]> = [
+    ['tunnel', () => (require('../src/services/cloudflare/tunnel') as typeof import('../src/services/cloudflare/tunnel')).cloudTunnel],
+    ['media', () => (require('../src/services/cloudflare/media') as typeof import('../src/services/cloudflare/media')).cloudMedia],
+    ['db', () => (require('../src/services/cloudflare/dbsync') as typeof import('../src/services/cloudflare/dbsync')).cloudDb],
+    // Usage counter for storage (R2 / Google Drive): written to disk on quit (normally written in batches every ~15 s)
+    ['usage', () => {
+      const { cloudflare } = require('../src/services/cloudflare/CloudflareService') as typeof import('../src/services/cloudflare/CloudflareService');
+      return { init: async () => undefined, shutdown: async () => { cloudflare.usage.flush(); } };
+    }],
+  ];
+  const out: Array<{ name: string; mod: CloudLifecycleModule }> = [];
+  for (const [name, load] of loaders) {
+    try {
+      const mod = load();
+      if (mod) out.push({ name, mod });
+    } catch (err: any) {
+      console.error(`[main] Cloudflare ${name}: không nạp được module:`, err?.message || err);
+    }
+  }
+  return out;
+}
+
+/** Start the Cloudflare module (re-enables the tunnel / R2 queue / DB sync if they were on). Does not throw. */
+async function startCloudModules(): Promise<void> {
+  if (cloudModulesStarted || !cloudAllowedHere()) return;
+  cloudModulesStarted = true;
+  for (const { name, mod } of loadCloudModules()) {
+    try {
+      await mod.init();
+    } catch (err: any) {
+      console.error(`[main] Cloudflare ${name} init error:`, err?.message || err);
+    }
+  }
+}
+
+/** Stop the Cloudflare module on quit (deletes nothing on Cloudflare), waiting at most timeoutMs. */
+async function shutdownCloudModules(timeoutMs: number): Promise<void> {
+  const tasks = loadCloudModules().map(({ name, mod }) => Promise.resolve()
+    .then(() => mod.shutdown())
+    .catch((err: any) => console.warn(`[main] Cloudflare ${name} shutdown error:`, err?.message || err)));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), timeoutMs); });
+  const result = await Promise.race([Promise.all(tasks).then(() => 'done' as const), timeout]);
+  clearTimeout(timer);
+  if (result === 'timeout') console.warn(`[main] Cloudflare shutdown quá ${timeoutMs} ms — thoát tiếp`);
+}
+
+/**
+ * local-media://: a file that is not on the machine → asks the R2 media module (null when R2 is off / the file is not on R2). Does not throw.
+ * Short wait (4 s) when the UI still has the channel's CDN link to show instead: the image appears at once, and R2 keeps downloading in the background for next time;
+ * long wait (45 s) when the UI says R2 is the only source (CDN link expired / missing: `?cw=long`).
+ */
+const CLOUD_MEDIA_WAIT_SHORT_MS = 4_000;
+const CLOUD_MEDIA_WAIT_LONG_MS = 45_000;
+async function resolveMissingMediaFromCloud(absPath: string, waitMs: number): Promise<string | null> {
+  if (!cloudAllowedHere()) return null;
+  try {
+    const { cloudMedia } = require('../src/services/cloudflare/media') as typeof import('../src/services/cloudflare/media');
+    const resolved = await cloudMedia.resolveMissingMediaFile(absPath, { waitMs });
+    if (!resolved) return null;
+    return (await fs.promises.stat(resolved).then(() => true, () => false)) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * local-media:// on macOS / Linux: the host form of a standard URL lower-cases the first folder of the path ("/Users/me/a.jpg"
+ * arrives as "/users/me/a.jpg"). A case-insensitive disk finds it anyway; on a case-sensitive one, use the real name of
+ * that folder from "/". null when there is no other spelling.
+ */
+async function withRealRootFolderCase(absPath: string): Promise<string | null> {
+  const match = /^\/([^/]+)(\/.*)?$/.exec(absPath);
+  if (!match) return null;
+  const names = await fs.promises.readdir('/').catch(() => [] as string[]);
+  const real = names.find((name) => name !== match[1] && name.toLowerCase() === match[1].toLowerCase());
+  return real ? `/${real}${match[2] || ''}` : null;
+}
+
+/**
+ * Video diagnostics for video served via local-media: HEVC (Chromium cannot play it), moov not within the first 64 KB (not
+ * faststart, so <video> cannot read the info). Once per file per session, read asynchronously in the background. Before, it opened and read
+ * 64 KB synchronously on the main process for EVERY Range request of the video player.
+ */
+const checkedVideoContainers = new Set<string>();
+function checkVideoContainerOnce(absPath: string, fileSize: number): void {
+  if (checkedVideoContainers.has(absPath)) return;
+  if (checkedVideoContainers.size >= 2000) checkedVideoContainers.clear();
+  checkedVideoContainers.add(absPath);
+  void (async () => {
+    const handle = await fs.promises.open(absPath, 'r');
+    try {
+      const scanBuf = Buffer.alloc(Math.min(fileSize, 64 * 1024));
+      const { bytesRead } = await handle.read(scanBuf, 0, scanBuf.length, 0);
+      if (bytesRead < 12) return;
+      const brand = scanBuf.toString('ascii', 8, 12);
+      if (brand.includes('hvc1') || brand.includes('hev1')) {
+        console.warn(`[local-media] WARNING: HEVC/H.265 codec detected (brand=${brand}) - may not play in Chromium!`);
+      }
+      let offset = 0;
+      let moovFound = false;
+      while (offset < bytesRead - 8) {
+        const boxSize = scanBuf.readUInt32BE(offset);
+        if (scanBuf.toString('ascii', offset + 4, offset + 8) === 'moov') { moovFound = true; break; }
+        if (boxSize < 8) break; // invalid box
+        offset += boxSize;
+      }
+      if (!moovFound) {
+        console.warn(`[local-media] WARNING: moov atom NOT found in first 64KB of ${path.basename(absPath)} - file is NOT faststart.`);
+      }
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  })().catch((err: any) => console.warn(`[local-media] Could not read video header: ${err?.message || err}`));
+}
+
+/**
+ * before-quit: delays quitting by up to ~3 s so the Cloudflare module can stop cleanly (cloudflared, R2 queue, DB sync) while the DB
+ * is still open, then calls app.quit() again: the second before-quit run does the cleanup as before. true = quit was delayed.
+ */
+function deferQuitForCloudShutdown(event: { preventDefault(): void }): boolean {
+  if (!cloudModulesStarted || cloudShutdownState === 'done') return false;
+  event.preventDefault();
+  if (cloudShutdownState === 'running') return true;
+  cloudShutdownState = 'running';
+  shutdownCloudModules(3000).finally(() => {
+    cloudShutdownState = 'done';
+    app.quit();
+  });
+  return true;
+}
+
 app.whenReady().then(async () => {
+  // Main thread blocked ≥ 1 s (sync SQLite, long loops…) → Log "[Hiệu năng] …" (performance) to find the cause of "Not Responding".
+  startMainThreadWatchdog();
+  // RAM per process (main, windows, GPU…) → Log "[Hiệu năng] RAM Deplao …" (performance) every 30 minutes
+  startMemoryMonitor(() => app.getAppMetrics());
+  // Heavy DB reads (opening a conversation, searching messages, lists of images / files / conversations) run in the read worker, not blocking the main thread
+  dbReads.enable({ log: (msg) => Logger.warn(msg) });
+  // A resume wakes the Electron main process and background sync services, but
+  // Chromium's requests to Vite can remain suspended. The blank screen in dev
+  // is therefore a renderer recovery problem, not a stopped message listener.
+  // Heavy background work (DB base snapshot, media scan, Telegram message catch-up) waits until the machine wakes / unlocks, and stops when the machine
+  // goes to sleep midway: running it right at boot pushes the disk to 100 % and the app freezes (utils/startup/systemIdle.ts).
+  // powerMonitor does not report on some machines (Modern Standby): a 30-second tick detects that the machine just woke up
+  startWakeWatch();
+  // Sleep / wake in Settings → Logs, to line them up with "[Hiệu năng] Giao diện bận …" and "Luồng chính bị chặn …".
+  // On wake / unlock the main window is asked for a fresh picture and the time until it paints is logged (app/wakeRepaint).
+  const wakePaint = createWakePaintCheck({
+    now: () => Date.now(),
+    log: (message) => Logger.log(message),
+    warn: (message) => Logger.warn(message),
+    setTimer: (fn, ms) => { (setTimeout(fn, ms) as any).unref?.(); },
+  });
+  ipcMain.on(WAKE_PAINT_DONE, (event, id) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
+    wakePaint.painted(id);
+  });
+  let lastPowerLog = '';
+  onSystemPower((ev) => {
+    if (ev !== lastPowerLog) { // powerMonitor and the wake watch can both report the same wake
+      lastPowerLog = ev;
+      Logger.log(`[Hiệu năng] ${ev === 'suspend' ? 'Máy ngủ' : ev === 'unlock' ? 'Mở khoá màn hình' : 'Máy thức dậy'}`);
+    }
+    if (ev !== 'suspend') wakePaint.start(mainWindow);
+  });
+  // A GPU / utility process that crashed or was killed (e.g. the GPU process lost at wake) in Settings → Logs
+  app.on('child-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit') return;
+    Logger.warn(`[main] Child process gone: ${details.type}${details.name ? ` (${details.name})` : ''} ${details.reason} exitCode=${details.exitCode}`);
+  });
+  powerMonitor.on('suspend', () => {
+    noteSystemPower('suspend');
+    if (isDev) {
+      devRendererSystemSuspended = true;
+      console.log('[main] System suspend detected; monitoring Vite renderer on resume');
+    }
+  });
+  // Telegram User MTProto connections cannot notice a sleep by themselves:
+  // GramJS finds the dead socket only at its next ping and then backs off.
+  // Probe them on wake, in production as well as dev.
+  const notifyTelegramUserResume = (reason: 'resume' | 'unlock-screen') => {
+    try {
+      const { handleSystemResume } = require('../src/services/telegram/TelegramUserListener');
+      handleSystemResume(reason);
+    } catch (err: any) {
+      console.warn(`[main] Telegram resume handling failed: ${err?.message || err}`);
+    }
+  };
+  powerMonitor.on('unlock-screen', () => {
+    noteSystemPower('unlock');
+    notifyTelegramUserResume('unlock-screen');
+  });
+  powerMonitor.on('resume', () => {
+    noteSystemPower('resume');
+    notifyTelegramUserResume('resume');
+    if (!isDev) return;
+    devRendererSystemSuspended = false;
+    if (!devRendererSuspended) {
+      console.log('[main] System resume detected; Vite renderer was healthy, no reload needed');
+      return;
+    }
+    devRendererReloadAttempts = 0;
+    devRendererRecoveryStartedAt = 0;
+    // Let Vite's Node process and Windows loopback socket resume first.
+    console.log('[main] System resume detected; checking Vite renderer in 1500ms');
+    loadDevRenderer(devRendererSuspended ? 'system resume after suspended request' : 'system resume', 1500);
+  });
+
   // ── Register local-media:// protocol handler ───────────────────────────
   // Supports Range requests for video/audio streaming (seeking, partial load)
-  protocol.handle('local-media', (request) => {
+  protocol.handle('local-media', async (request) => {
     try {
-      let filePath = decodeURIComponent(new URL(request.url).pathname);
-      // Windows: strip leading slash → "D:/..." or "media/..."
-      if (process.platform === 'win32' && filePath.startsWith('/')) {
-        filePath = filePath.slice(1);
+      // local-media returns ACAO * and bypasses CSP: only the app's own pages may read it. Plugins, the internal browser,
+      // Telegram Mini apps… (Origin other than the app) are blocked so they cannot read any file on the machine.
+      if (require('../src/services/plugins/PluginProtocol').isBlockedMediaRequest(request.headers, (request as any).referrer, 'http://localhost:27799')) {
+        return new Response('Forbidden', { status: 403 });
       }
+      const requestUrl = new URL(request.url);
+      // Host form from Chromium ("local-media://d/dir/a.mp4") or slash form → "D:/dir/a.mp4", "media/…" (Windows), "/…"
+      let filePath = localMediaUrlToPath(request.url, { windows: process.platform === 'win32' });
+      // The UI's hint for when the file must come from R2: 'long' = no other source is left (channel CDN expired / missing).
+      const cloudWaitMs = requestUrl.searchParams.get('cw') === 'long' ? CLOUD_MEDIA_WAIT_LONG_MS : CLOUD_MEDIA_WAIT_SHORT_MS;
 
       const configFolder = path.dirname(FileStorageService.getBaseDir());
       // console.log(`[local-media] Request: url=${request.url} → filePath=${filePath} configFolder=${configFolder}`);
 
+      // Asynchronous file checks: existsSync / statSync / reading the start of the video on the main process for each image and each request
+      // video Range requests froze the whole app when the disk was busy (machine short on RAM for pagefile writes, other apps reading and writing a lot).
+      const statFile = (p: string) => fs.promises.stat(p).then((s) => (s.isFile() ? s : null), () => null);
+      let stat: fs.Stats | null;
       if (!path.isAbsolute(filePath)) {
         // Relative path: "media/zaloId/date/img.jpg" → configFolder/media/zaloId/...
         filePath = path.join(configFolder, filePath);
-        // console.log(`[local-media] Resolved relative → ${filePath}`);
-      } else if (!fs.existsSync(filePath)) {
-        // Absolute path but file not found (old drive/folder after move).
-        const normalized = filePath.replace(/\\/g, '/');
-        const mediaIdx = normalized.lastIndexOf('/media/');
-        if (mediaIdx >= 0) {
-          const relativePart = normalized.slice(mediaIdx + 1); // "media/zaloId/..."
-          filePath = path.join(configFolder, relativePart);
+        stat = await statFile(filePath);
+      } else {
+        stat = await statFile(filePath);
+        if (!stat && process.platform !== 'win32') {
+          // Host form lower-cases the first folder ("/Users/…" arrives as "/users/…"): match it on a case-sensitive disk
+          const realCase = await withRealRootFolderCase(filePath);
+          const found = realCase ? await statFile(realCase) : null;
+          if (found) { filePath = realCase!; stat = found; }
         }
-      }
-
-      if (!fs.existsSync(filePath)) {
-        // Fallback: file might be missing extension (DB migration bug)
-        // Try common extensions: .jpg, .png, .webp, .mp4, .ogg, .mp3
-        const exts = ['.jpg', '.png', '.webp', '.mp4', '.ogg', '.mp3'];
-        const dir = path.dirname(filePath);
-        const base = path.basename(filePath);
-        for (const ext of exts) {
-          const candidate = path.join(dir, base + ext);
-          if (fs.existsSync(candidate)) {
-            // console.log(`[local-media] Found with extension: ${candidate}`);
-            filePath = candidate;
-            break;
+        if (!stat) {
+          // Absolute path but file not found (old drive/folder after move).
+          const normalized = filePath.replace(/\\/g, '/');
+          const mediaIdx = normalized.lastIndexOf('/media/');
+          if (mediaIdx >= 0) {
+            const relativePart = normalized.slice(mediaIdx + 1); // "media/zaloId/..."
+            filePath = path.join(configFolder, relativePart);
+            stat = await statFile(filePath);
           }
         }
       }
 
-      if (!fs.existsSync(filePath)) {
-        // Fallback: check old Telegram media location (userData/telegram_media/)
-        const basename = path.basename(filePath);
-        const oldTelegramPath = path.join(app.getPath('userData'), 'telegram_media', basename);
-        if (fs.existsSync(oldTelegramPath)) {
-          filePath = oldTelegramPath;
+      if (!stat) {
+        // Fallback: file might be missing extension (DB migration bug)
+        const dir = path.dirname(filePath);
+        const base = path.basename(filePath);
+        for (const candidateExt of ['.jpg', '.png', '.webp', '.mp4', '.ogg', '.mp3']) {
+          const candidate = path.join(dir, base + candidateExt);
+          const found = await statFile(candidate);
+          if (found) { filePath = candidate; stat = found; break; }
         }
       }
 
-      if (!fs.existsSync(filePath)) {
-        console.warn(`[local-media] NOT FOUND: ${filePath} (original request: ${request.url})`);
+      if (!stat) {
+        // Fallback: check old Telegram media location (userData/telegram_media/)
+        const oldTelegramPath = path.join(app.getPath('userData'), 'telegram_media', path.basename(filePath));
+        const found = await statFile(oldTelegramPath);
+        if (found) { filePath = oldTelegramPath; stat = found; }
+      }
+
+      if (!stat) {
+        // R2 media (optional, off by default): files cleaned off the machine / a newly restored machine → download them again from R2.
+        const fromCloud = await resolveMissingMediaFromCloud(path.resolve(filePath), cloudWaitMs);
+        if (fromCloud) { filePath = fromCloud; stat = await statFile(filePath); }
+      }
+
+      if (!stat) {
+        // A stale DB reference is expected after media cleanup or moving the
+        // storage folder. Return 404 for the renderer fallback without flooding
+        // the Electron log once per visible avatar/message.
         return new Response('Not Found', { status: 404 });
       }
 
-      // console.log(`[local-media] Serving: ${filePath}`);
-
       const absPath = path.resolve(filePath);
-      const stat = fs.statSync(absPath);
       const fileSize = stat.size;
       const ext = path.extname(absPath).toLowerCase();
 
-      // ── Debug: check file header for MP4 validity ──
-      if (ext === '.mp4' || ext === '.webm' || ext === '.mov') {
-        try {
-          const headerBuf = Buffer.alloc(32);
-          const fd = fs.openSync(absPath, 'r');
-          fs.readSync(fd, headerBuf, 0, 32, 0);
-          fs.closeSync(fd);
-          // Check MP4 ftyp box: bytes 4-7 should be 'ftyp'
-          const boxSize = headerBuf.readUInt32BE(0);
-          const boxType = headerBuf.toString('ascii', 4, 8);
-          const brand = headerBuf.toString('ascii', 8, 12);
-          // console.log(`[local-media] File header: size=${fileSize} bytes, box=${boxType}, brand=${brand}, boxSize=${boxSize}`);
-          // Check for HEVC brand
-          if (brand.includes('hvc1') || brand.includes('hev1')) {
-            console.warn(`[local-media] WARNING: HEVC/H.265 codec detected (brand=${brand}) - may not play in Chromium!`);
-          }
-
-          // Scan for moov atom position (critical for <video> playback)
-          // moov should be before mdat for faststart, otherwise <video> can't read metadata
-          try {
-            const scanBuf = Buffer.alloc(Math.min(fileSize, 64 * 1024)); // scan first 64KB
-            const fdScan = fs.openSync(absPath, 'r');
-            fs.readSync(fdScan, scanBuf, 0, scanBuf.length, 0);
-            fs.closeSync(fdScan);
-            let moovOffset = -1;
-            let mdatOffset = -1;
-            let offset = 0;
-            while (offset < scanBuf.length - 8) {
-              const boxSize = scanBuf.readUInt32BE(offset);
-              const boxType = scanBuf.toString('ascii', offset + 4, offset + 8);
-              if (boxType === 'moov') { moovOffset = offset; break; }
-              if (boxType === 'mdat') { mdatOffset = offset; }
-              if (boxSize < 8) break; // invalid box
-              offset += boxSize;
-            }
-            if (moovOffset >= 0) {
-              // console.log(`[local-media] moov atom found at offset ${moovOffset} (faststart OK)`);
-            } else {
-              console.warn(`[local-media] WARNING: moov atom NOT found in first 64KB! File is NOT faststart.`);
-              console.warn(`[local-media] <video> will fail to read metadata. Need to transcode with: ffmpeg -i input.mp4 -c copy -movflags +faststart output.mp4`);
-            }
-            if (mdatOffset >= 0) {
-              // console.log(`[local-media] mdat atom found at offset ${mdatOffset}`);
-            }
-          } catch (e2: any) {
-            console.warn(`[local-media] Could not scan for moov: ${e2.message}`);
-          }
-        } catch (e: any) {
-          console.warn(`[local-media] Could not read header: ${e.message}`);
-        }
-      }
+      // Video diagnostics (HEVC, not faststart): once per file, read in the background, the response is not kept
+      if (ext === '.mp4' || ext === '.mov') checkVideoContainerOnce(absPath, fileSize);
       const mimeTypes: Record<string, string> = {
         '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
         '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo',
@@ -973,21 +1511,29 @@ app.whenReady().then(async () => {
         return new Response(null, { status: 204, headers: corsHeaders });
       }
 
+      // Asynchronous file streaming. Before, readFileSync read the WHOLE file on the main process for each request, and with video
+      // every Range request (the player sends many requests), so opening a conversation with many images / videos blocked the main
+      // process: IPC (messages, pinned messages…) and other images had to queue up and wait.
+      const fileBody = (range?: { start: number; end: number }) =>
+        Readable.toWeb(fs.createReadStream(absPath, range)) as unknown as ReadableStream;
+
       if (rangeHeader) {
         // Parse "bytes=start-end" or "bytes=start-"
         const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
         if (match) {
           const start = match[1] ? parseInt(match[1], 10) : 0;
-          const end = match[2] ? parseInt(match[2], 10) : fileSize - 1;
+          const end = Math.min(match[2] ? parseInt(match[2], 10) : fileSize - 1, fileSize - 1);
+          if (start > end) {
+            return new Response(null, {
+              status: 416,
+              headers: { 'Content-Range': `bytes */${fileSize}`, ...corsHeaders },
+            });
+          }
           const chunkSize = end - start + 1;
 
           // console.log(`[local-media] Range request: bytes=${start}-${end}/${fileSize} (chunk=${chunkSize})`);
 
-          // Use readFileSync + subarray for maximum compatibility with <video> element
-          const fullData = fs.readFileSync(absPath);
-          const chunk = fullData.subarray(start, end + 1);
-
-          return new Response(chunk, {
+          return new Response(fileBody({ start, end }), {
             status: 206,
             headers: {
               'Content-Type': contentType,
@@ -1001,9 +1547,7 @@ app.whenReady().then(async () => {
       }
 
       // ── Full file response (no Range header) ──
-      const data = fs.readFileSync(absPath);
-      const body = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      return new Response(body, {
+      return new Response(fileBody(), {
         status: 200,
         headers: {
           'Content-Type': contentType,
@@ -1024,20 +1568,27 @@ app.whenReady().then(async () => {
   // Initialize database
   await DatabaseService.getInstance().initialize();
 
-  // ── Migrate absolute local_paths → relative (runs once in background) ─────
-  setTimeout(() => {
-    try {
-      const migrated = DatabaseService.getInstance().migrateAllAbsolutePathsToRelative();
-      if (migrated > 0) {
-        DatabaseService.getInstance().forceFlush();
-        console.log(`[main] Startup migration: converted ${migrated} message(s) to relative paths`);
+  // ── Migrate absolute local_paths → relative ──────────────────────────────
+  // Defer this compatibility work until the renderer has had time to paint.
+  // DatabaseService records completion, so it never scans the message table on
+  // every app launch again.
+  let startupPathMigrationScheduled = false;
+  const runStartupPathMigration = () => {
+    if (startupPathMigrationScheduled) return;
+    startupPathMigrationScheduled = true;
+    setTimeout(() => {
+      try {
+        const migrated = DatabaseService.getInstance().migrateAllAbsolutePathsToRelative();
+        if (migrated > 0) {
+          console.log(`[main] Startup migration: converted ${migrated} message(s) to relative paths`);
+        }
+      } catch (e: any) {
+        console.warn(`[main] Startup path migration failed: ${e.message}`);
       }
-    } catch (e: any) {
-      console.warn(`[main] Startup path migration failed: ${e.message}`);
-    }
-  }, 2000);
+    }, 30_000).unref();
+  };
 
-  // ── Anti-debug: kiểm tra debugger attach (chỉ production/staging) ──────────
+  // ── Anti-debug: check whether a debugger is attached (production / staging only) ──────────
   if (!isDev) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const inspector = require('inspector') as typeof import('inspector');
@@ -1056,25 +1607,66 @@ app.whenReady().then(async () => {
   loadIcons();
 
   // ── Register deplao:// as default protocol client ─────────────────────
-  // Cho phép OS mở app khi click link deplao:// trong trình duyệt
+  // Let the OS open the app when a deplao:// link is clicked in the browser
   //
-  // ⚠️ Production: app đã đóng gói → setAsDefaultProtocolClient hoạt động đúng.
-  // ⚠️ Development: KHÔNG gọi setAsDefaultProtocolClient - dùng manual reg script
-  //    (xem hướng dẫn trong agents/references/deep-link-feature.md)
+  // ⚠️ Production: the app is packaged → setAsDefaultProtocolClient works correctly.
+  // ⚠️ Development: do NOT call setAsDefaultProtocolClient - use the manual registration script
+  //    (see the guide in agents/references/deep-link-feature.md)
   if (app.isPackaged) {
     if (!app.isDefaultProtocolClient('deplao')) {
       app.setAsDefaultProtocolClient('deplao');
     }
   }
 
+  // The OS launches the app at sign-in: runs in the background if the user chose that
+  try { startHiddenAtLogin = getAutoLaunch().startHidden(process.argv); } catch { startHiddenAtLogin = false; }
   createWindow();
   createTray();
   registerWindowControls();
+  // Launch at login: on by default (machines updated from an old build too), keeps the current run path
+  try {
+    const autoLaunch = getAutoLaunch().syncAtStartup();
+    Logger.log(`[main] Tự mở cùng máy: ${!autoLaunch.supported ? 'không áp dụng (bản dev)' : autoLaunch.enabled ? 'bật' : 'tắt'}`
+      + `${autoLaunch.blocked ? ' (hệ điều hành đang chặn)' : ''}`);
+  } catch (err: any) {
+    Logger.warn(`[main] Tự mở cùng máy lỗi: ${err?.message || err}`);
+  }
 
-  // ── Handle deep link từ initial launch (first instance) ──────────
-  // Khi click deplao:// link lần đầu:
-  //   - Production đúng: URL nằm ở process.argv[1] hoặc sau dấu `--`
-  //   - Dev / sai config: Electron nhận URL ở argv[1] thay vì main script path
+  // `ready-to-show` is a Chromium paint signal, not proof that React has
+  // mounted. Start network recovery only after the renderer itself reports a
+  // committed frame, otherwise a slow cold Vite load competes with Telegram,
+  // Zalo and Facebook recovery on the main process.
+  ipcMain.on('app:rendererReady', (event) => {
+    if (event.sender !== mainWindow?.webContents) return;
+    rendererReportedReady = true;
+    bootWatchdog?.ready();
+    console.log('[main] Renderer app mounted');
+    onRendererReportedReady?.();
+  });
+  // Boot screen still up after a while (preload): one line for Settings → Logs, so the next stuck start can be explained
+  ipcMain.on('app:bootSlow', (event, info: { waitedMs?: number; readyState?: string; appStarted?: boolean; online?: boolean } = {}) => {
+    if (event.sender !== mainWindow?.webContents) return;
+    Logger.warn(`[Khởi động] Giao diện chưa hiện sau ${Math.round(Number(info.waitedMs || 0) / 1000)} s`
+      + ` (trang: ${String(info.readyState || '?')}, app: ${info.appStarted ? 'đang chạy' : 'chưa chạy'}, mạng: ${info.online === false ? 'mất' : 'có'})`);
+  });
+  // The user pressed Tải lại on the boot screen
+  ipcMain.on('app:bootRetry', (event, info: { waitedMs?: number } = {}) => {
+    if (event.sender !== mainWindow?.webContents || !mainWindow || mainWindow.isDestroyed()) return;
+    Logger.warn(`[Khởi động] Người dùng bấm Tải lại sau ${Math.round(Number(info.waitedMs || 0) / 1000)} s`);
+    mainWindow.webContents.reload();
+  });
+  // Once the UI has loaded the conversation list → heavy background work only starts when the main thread is idle (catch-up sync of old messages
+  // Telegram…) - see src/utils/startup/startupSettle.ts. Running it right at app launch makes the app stutter.
+  ipcMain.on('app:uiSettled', (event) => {
+    if (event.sender !== mainWindow?.webContents) return;
+    console.log('[main] Renderer UI settled');
+    settleWhenMainIdle('renderer UI loaded');
+  });
+
+  // ── Handle the deep link from the initial launch (first instance) ──────────
+  // When a deplao:// link is clicked for the first time:
+  //   - Production (correct): the URL is in process.argv[1] or after a `--`
+  //   - Dev / wrong config: Electron receives the URL in argv[1] instead of the main script path
   const initialDeepLink = process.argv.find((arg) => arg.startsWith('deplao://'));
   if (initialDeepLink) {
     setTimeout(() => handleDeepLink(initialDeepLink), 3000);
@@ -1109,20 +1701,100 @@ app.whenReady().then(async () => {
   registerErpHrmIpc();
   registerLockScreenIpc();
   registerLibraryIpc();
-  // Auto-reconnect Facebook accounts - start ngay, không đợi 4s
-  reconnectAllFBAccounts().catch(err => {
-    console.error('[main] reconnectAllFBAccounts error:', err.message);
+  registerMobileSyncIpc();
+  registerCloudflareIpc();
+  registerApiIpc();
+  ApiPlatform.getInstance().configure({
+    handlers: ipcHandlerRegistry,
+    onBeforeSend: (channel, cb) => EventBroadcaster.onBeforeSend(channel, cb),
+    serverUrls: () => {
+      try {
+        const HttpRelayService = require('../src/services/http/HttpRelayService').default;
+        const st = HttpRelayService.getInstance().getStatus();
+        const urls = [`http://127.0.0.1:${st.port}/api`];
+        if (st.tunnelUrl) urls.unshift(`${String(st.tunnelUrl).replace(/\/+$/, '')}/api`);
+        return urls;
+      } catch {
+        return [];
+      }
+    },
   });
-  // Auto-reconnect Telegram accounts - start ngay, không đợi 4s
-  reconnectAllTelegramAccounts().catch(err => {
-    console.error('[main] reconnectAllTelegramAccounts error:', err.message);
-  });
-  // Start periodic health check for Telegram bots (every 60s)
-  startTelegramBotHealthCheck();
-  // Ordered startup: relay + Zalo for all local workspaces FIRST, then remote workspaces
-  setTimeout(() => startupAllWorkspaces().catch(err => {
-    console.error('[main] startupAllWorkspaces error:', err.message);
-  }), 3000);
+  // Events for the API/plugins: only registers the hook; writes nothing until someone uses the API.
+  ApiPlatform.getInstance().startEvents();
+  // Plugins: IPC + protocol deplao-plugin://; enabled plugins start after the window is shown.
+  registerPluginIpc();
+  // UI language: language picker IPC. A change rebuilds the tray menu (its labels are translated).
+  registerI18nIpc({ onLanguageChanged: () => { if (tray) tray.setContextMenu(buildTrayMenu()); } });
+  try {
+    const PluginsPlatform = require('../src/services/plugins/PluginsPlatform').default;
+    const { forkElectron } = require('../src/services/plugins/PluginSandbox');
+    const { handlePluginRequest } = require('../src/services/plugins/PluginProtocol');
+    PluginsPlatform.getInstance().init({
+      fork: forkElectron,
+      notifyRenderer: (channel: string, payload: any) => {
+        try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload); } catch {}
+      },
+    });
+    protocol.handle('deplao-plugin', (request) => handlePluginRequest(request as any, {
+      activeRecord: (id: string) => PluginsPlatform.getInstance().activeRecord(id),
+      devOrigin: 'http://localhost:27799',
+    }));
+    setTimeout(() => {
+      PluginsPlatform.getInstance().start().catch((err: any) => console.error('[main] plugins start:', err?.message || err));
+    }, 4500);
+  } catch (err: any) {
+    console.error('[main] plugins init error:', err?.message || err);
+  }
+  // Show the renderer before starting network listeners. At startup this account
+  // can have a large Telegram recovery queue and a Zalo WebSocket login; doing
+  // both while Chromium is still loading leaves the window hidden and makes the
+  // app appear stuck even though the main process is busy.
+  let connectorStartupStarted = false;
+  const startConnectorServices = () => {
+    if (connectorStartupStarted) return;
+    connectorStartupStarted = true;
+    console.log('[main] Renderer visible; starting channel connectors');
+    // If the renderer does not report that the UI has finished loading (app:uiSettled), start the background work anyway after 60 seconds
+    armStartupSettleFallback(60_000);
+
+    reconnectAllFBAccounts().catch(err => {
+      console.error('[main] reconnectAllFBAccounts error:', err.message);
+    });
+    reconnectAllTelegramAccounts().catch(err => {
+      console.error('[main] reconnectAllTelegramAccounts error:', err.message);
+    });
+    // One-time: Telegram messages sent before 26.10.3 carry the machine's clock time → re-sort them by the adjacent message on Telegram (after the app has settled).
+    // An employee machine only keeps a copy of Boss's DB → do not modify it.
+    try {
+      if (require('../src/utils/app/AppModeManager').default.getInstance().getMode() !== 'employee') {
+        require('../src/services/telegram/messages/telegramSentTimestampRepair').scheduleTelegramSentTimestampRepair();
+      }
+    } catch (err: any) {
+      console.error('[main] telegram sent timestamp repair schedule error:', err?.message || err);
+    }
+    startTelegramBotHealthCheck();
+    // Ordered startup: relay + Zalo for local workspaces, then remote workspaces.
+    setTimeout(() => startupAllWorkspaces().catch(err => {
+      console.error('[main] startupAllWorkspaces error:', err.message);
+    }), 500);
+    // Cloudflare (optional, off by default): after the DB + relay have started; does not block startup.
+    setTimeout(() => { void startCloudModules(); }, 5000);
+  };
+  onRendererReportedReady = () => {
+    startConnectorServices();
+    runStartupPathMigration();
+  };
+  if (rendererReportedReady) onRendererReportedReady();
+  // Keep a late fallback for a broken renderer, but give the renderer enough
+  // time to recover first. Starting all listeners at 8 seconds kept a blank
+  // window busy with recovery work and obscured the actual renderer failure.
+  setTimeout(() => {
+    if (!connectorStartupStarted) {
+      console.warn('[main] Connector startup fallback: renderer did not report ready');
+      startConnectorServices();
+      runStartupPathMigration();
+    }
+  }, 30_000).unref();
   // Resume any active CRM campaigns after restart
   setTimeout(() => CRMQueueService.getInstance().resumeActiveCampaigns(), 3000);
   // Initialize ERP Calendar reminders scheduler
@@ -1141,14 +1813,26 @@ app.whenReady().then(async () => {
   }, 3700);
   // Initialize Workflow Engine after a short delay to ensure DB is ready
   setTimeout(() => WorkflowEngineService.getInstance().initialize(), 2000);
-  // Initialize Integration Registry
-  setTimeout(() => {
-    IntegrationRegistry.initialize();
-    // Bridge integration:payment events → workflow trigger.payment
-    EventBroadcaster.onBeforeSend('integration:payment', (data: any) => {
-      WorkflowEngineService.getInstance()['triggerWorkflows']('trigger.payment', data);
-    });
-  }, 2500);
+  // Initialize Integration Registry. integration:payment → trigger.payment is registered automatically by WorkflowEngineService
+  // (rehookEvents): adding a hook here would run every payment workflow twice.
+  setTimeout(() => IntegrationRegistry.initialize(), 2500);
+  // Public API v1: auto-starts the API server if the user turned on "Tự bật khi mở app" (start when the app opens) (off by default).
+  setTimeout(async () => {
+    try {
+      const { getApiSettingBool } = require('../src/services/api/settings');
+      if (!getApiSettingBool('api_server_autostart')) return;
+      const AppModeManager = require('../src/utils/app/AppModeManager').default;
+      if (AppModeManager.getInstance().getMode() === 'employee') return;
+      const HttpRelayService = (await import('../src/services/http/HttpRelayService')).default;
+      const relay = HttpRelayService.getInstance();
+      if (relay.getStatus().running) return;
+      const res = await relay.start();
+      console.log('[main] API server autostart:', res?.success ? `port ${res.port}` : res?.error);
+    } catch (err: any) {
+      console.error('[main] API server autostart error:', err?.message || err);
+    }
+  }, 3600);
+
   // Initialize Webhook Gateway (port 9889)
   setTimeout(() => {
     WebhookGatewayService.getInstance().start().then(result => {
@@ -1158,7 +1842,7 @@ app.whenReady().then(async () => {
     });
   }, 3000);
 
-  // Initialize Tracking Service (chỉ chạy trong production build)
+  // Initialize Tracking Service (runs only in the production build)
   setTimeout(() => {
     try {
       TrackingService.getInstance().start();
@@ -1167,8 +1851,8 @@ app.whenReady().then(async () => {
     }
   }, 5000);
 
-  // ─── Media cleanup scheduler (tự động xoá media cũ) ─────────────────────
-  // Chạy mỗi ngày lúc 3:00 sáng, kiểm tra tất cả tài khoản có cấu hình auto-delete
+  // ─── Media cleanup scheduler (automatically deletes old media) ─────────────────────
+  // Runs every day at 3:00 AM and checks all accounts that have auto-delete configured
   const mediaCleanupJob = cron.schedule('0 3 * * *', async () => {
     console.log('[MediaCleanup] Running daily scheduled cleanup...');
     try {
@@ -1193,18 +1877,18 @@ app.whenReady().then(async () => {
   });
   console.log('[MediaCleanup] Scheduler initialized - runs daily at 3:00 AM');
 
-  // Check for updates — đợi renderer sẵn sàng rồi mới check
+  // Check for updates: wait for the renderer to be ready first
   if (!isDev) {
     autoUpdater.autoDownload = false;
     autoUpdater.autoInstallOnAppQuit = false;
 
-    // Đợi renderer load xong rồi mới check update (tránh race condition)
-    // IPC: renderer báo đã sẵn sàng nhận update events
+    // Wait for the renderer to finish loading before checking for updates (avoids a race condition)
+    // IPC: the renderer reports it is ready to receive update events
     ipcMain.once('update:renderer-ready', () => {
       console.log('[AutoUpdate] Renderer ready — checking for updates');
       autoUpdater.checkForUpdates();
     });
-    // Fallback: nếu renderer không báo sau 10s, tự check
+    // Fallback: if the renderer does not report back after 10s, check on its own
     setTimeout(() => {
       autoUpdater.checkForUpdates();
     }, 10_000);
@@ -1245,17 +1929,17 @@ app.whenReady().then(async () => {
     });
   }
 
-  // IPC từ renderer: trigger check for update
+  // IPC from the renderer: trigger check for update
   ipcMain.on('update:check', () => {
     if (!isDev) autoUpdater.checkForUpdates();
   });
 
-  // IPC từ renderer: trigger download (user confirmed)
+  // IPC from the renderer: trigger download (user confirmed)
   ipcMain.on('update:download', () => {
     if (!isDev) autoUpdater.downloadUpdate();
   });
 
-  // IPC từ renderer: install và restart
+  // IPC from the renderer: install and restart
   ipcMain.on('update:install', () => {
     if (!isDev) autoUpdater.quitAndInstall(false, true);
   });
@@ -1276,14 +1960,22 @@ app.on('activate', () => {
   else { mainWindow.show(); mainWindow.focus(); }
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  // Cloudflare: stop the tunnel / R2 queue / DB sync first (≤ ~3 s), then quit again and run the rest below as before.
+  if (deferQuitForCloudShutdown(event)) return;
   isQuitting = true;
 
-  // ── Cleanup background services giữ event loop ──────────────────────
-  // Nếu không dọn, CRM timers / cron / webhook server giữ process sống,
-  // app "tắt" rồi nhưng vẫn chạy ngầm trong Task Manager.
+  // Stop the plugin processes (deactivate ≤ 5 s in the background; the utilityProcess closes by itself when the app quits).
   try {
-    // Dừng tất cả CRM queue timers
+    const PluginsPlatform = require('../src/services/plugins/PluginsPlatform').default;
+    void PluginsPlatform.getInstance().stop();
+  } catch {}
+
+  // ── Clean up background services that keep the event loop alive ──────────────────────
+  // If they are not cleaned up, CRM timers / cron / the webhook server keep the process alive,
+  // the app "quits" but keeps running in the background in Task Manager.
+  try {
+    // Stop all CRM queue timers
     const crmTimers = CRMQueueService.getInstance() as any;
     if (crmTimers?.timers) {
       for (const [zaloId, timer] of crmTimers.timers) {
@@ -1294,7 +1986,7 @@ app.on('before-quit', () => {
   } catch {}
 
   try {
-    // Dừng tất cả workflow cron jobs
+    // Stop all workflow cron jobs
     const wfe = WorkflowEngineService.getInstance() as any;
     if (wfe?.cronJobs) {
       for (const [, job] of wfe.cronJobs) {
@@ -1305,12 +1997,12 @@ app.on('before-quit', () => {
   } catch {}
 
   try {
-    // Dừng webhook HTTP server
+    // Stop the webhook HTTP server
     IntegrationRegistry.stopWebhookServer();
   } catch {}
 
   try {
-    // Dừng webhook gateway
+    // Stop the webhook gateway
     WebhookGatewayService.getInstance().stop();
   } catch {}
 
@@ -1327,7 +2019,7 @@ app.on('before-quit', () => {
 
   try {
     // Stop all Telegram Bot polling and User listeners
-    const { stopAllBots } = require('../src/services/telegram/TelegramBotChannelService');
+    const { stopAllBots } = require('../src/services/telegram/bot/TelegramBotChannelService');
     stopAllBots();
   } catch {}
   try {
@@ -1347,11 +2039,11 @@ app.on('will-quit', () => {
 });
 
 // ─── Global error handlers ──────────────────────────────────────────────────
-// Không có handlers → unhandled error trong main process = treo im lặng,
-// app chạy ngầm mà renderer đã chết → user thấy trắng / không hiển thị gì.
+// With no handlers → an unhandled error in the main process = a silent hang,
+// the app keeps running in the background while the renderer has died → the user sees a blank window / nothing displayed.
 process.on('uncaughtException', (error) => {
   console.error('[main] Uncaught exception:', error);
-  // Không crash app - log rồi tiếp tục
+  // Do not crash the app - log it and continue
 });
 
 process.on('unhandledRejection', (reason) => {

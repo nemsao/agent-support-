@@ -1,13 +1,15 @@
 import EventBroadcaster from '../event/EventBroadcaster';
 import DatabaseService from '../database/DatabaseService';
-import ConnectionManager from '../../utils/ConnectionManager';
+import ConnectionManager from '../../utils/connection/ConnectionManager';
 import AccountSendQueue from './AccountSendQueue';
+import { recipientGapRangeMs } from './recipientPacing';
 import { FacebookService } from '../facebook/FacebookService';
-import { FacebookSendService } from '../facebook/FacebookSendService';
+import { FacebookSendService } from '../facebook/send/FacebookSendService';
+import { resolveThreadKind } from '../facebook/FacebookThreadKind';
 import Logger from '../../utils/Logger';
 import IntegrationRegistry from '../integrations/IntegrationRegistry';
 import * as TelegramUser from '../telegram/TelegramUserListener';
-import * as TelegramBot from '../telegram/TelegramBotChannelService';
+import * as TelegramBot from '../telegram/bot/TelegramBotChannelService';
 import axios from 'axios';
 import { v4 as uuidv4 } from 'uuid';
 import * as cron from 'node-cron';
@@ -15,9 +17,50 @@ import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import { google } from 'googleapis';
-import { parseStructuredResponse, isValidStructuredResponse } from '../../utils/aiUtils';
-import { CHANNEL } from '../../ui/lib/channelHelper';
+import { parseStructuredResponse, isValidStructuredResponse } from '../../shared/ai/aiUtils';
+import { CHANNEL } from '../../ui/lib/channels/channelHelper';
+import { Reactions } from 'zca-js';
+import { requestAICompletion } from '../ai/AIProviderAdapter';
 import AIConfigService from '../ai/AIConfigService';
+import { automationsPausedAfterRestore } from '../cloudflare/restoreGate';
+import {
+  parseIdList, isExcludedId, isThreadAllowed, isWithinActiveHours, classifyZaloMessageType, normalizeMessageTypes,
+  mentionsAccount, hasSenderRoleFilter, normalizeZaloUid, resolveZaloGroupRole, isRoleAllowed,
+  parseCooldownMs, zaloMessageText,
+} from './triggerFilters';
+import { posLookupNode, posLookupQuery, refusedPosLookup, vietnamLocalPhone } from './posLookupGuard';
+import { evaluateCondition, isBotCommandText, looseText, matchCategory, parseBotCommand, workflowLocale } from './workflowText';
+import { MAX_LOOP_ITERATIONS_PER_RUN, forEachBodyNodeIds, forEachItemLimit, forEachVariableName, parseForEachList } from './forEachLoop';
+import { paymentFromEvent } from '../integrations/paymentWebhook';
+import { matchesPosWebhookTrigger } from '../integrations/posWebhook';
+import { sameZaloReactionMeaning, zaloReactionEventFields } from '../../shared/zalo/zaloReactions';
+import { tr } from '../../shared/i18n';
+import { isLocalMediaUrl, localMediaUrlToPath } from '../../shared/media/localMediaUrl';
+
+// Workflow versions before reaction keys were introduced stored the six picker
+// options as numbers. Keep those workflows executable while sending the icon
+// value that zca-js and Zalo actually accept.
+const ZALO_WORKFLOW_REACTIONS: Record<string, string> = {
+  '1': Reactions.LIKE,
+  '2': Reactions.HEART,
+  '3': Reactions.HAHA,
+  '4': Reactions.WOW,
+  '5': Reactions.CRY,
+  '6': Reactions.ANGRY,
+  LIKE: Reactions.LIKE,
+  HEART: Reactions.HEART,
+  HAHA: Reactions.HAHA,
+  WOW: Reactions.WOW,
+  CRY: Reactions.CRY,
+  ANGRY: Reactions.ANGRY,
+};
+
+function resolveZaloWorkflowReaction(value: unknown): string | null {
+  const reaction = String(value ?? '').trim();
+  if (!reaction) return null;
+  return ZALO_WORKFLOW_REACTIONS[reaction.toUpperCase()]
+    || ((Object.values(Reactions) as string[]).includes(reaction) ? reaction : null);
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -26,6 +69,7 @@ export type NodeType =
   | 'trigger.reaction' | 'trigger.undo' | 'trigger.schedule' | 'trigger.manual'
   | 'trigger.labelAssigned' | 'trigger.telegramCommand'
   | 'zalo.sendMessage' | 'zalo.sendImage' | 'zalo.sendFile' | 'zalo.sendVoice'
+  | 'zalo.sendVideo' | 'zalo.sendSticker'
   | 'zalo.forwardMessage' | 'zalo.addReaction' | 'zalo.undoMessage'
   | 'zalo.sendTyping'
   | 'zalo.findUser' | 'zalo.getUserInfo' | 'zalo.sendFriendRequest'
@@ -35,15 +79,17 @@ export type NodeType =
   | 'zalo.assignLabel' | 'zalo.removeLabel'
   | 'zalo.changeAliasName'
   | 'logic.if' | 'logic.switch' | 'logic.wait' | 'logic.forEach'
+  | 'logic.forEachContact'
   | 'logic.setVariable' | 'logic.stopIf'
+  | 'action.forwardCrossChannel'
   | 'data.textFormat' | 'data.jsonParse' | 'data.dateFormat' | 'data.randomPick'
   | 'sheets.appendRow' | 'sheets.readValues' | 'sheets.updateCell'
   | 'ai.generateText' | 'ai.classify'
   | 'notify.telegram' | 'notify.discord' | 'notify.email' | 'notify.notion'
   | 'output.httpRequest' | 'output.log'
   // P0 integrations
-  | 'trigger.payment'
-  | 'trigger.webhook'
+  | 'trigger.payment' | 'trigger.posWebhook'
+  | 'trigger.webhook' | 'trigger.api'
   | 'kiotviet.lookupCustomer' | 'kiotviet.lookupOrder' | 'kiotviet.createOrder' | 'kiotviet.lookupProduct'
   | 'haravan.lookupCustomer' | 'haravan.lookupOrder' | 'haravan.createOrder' | 'haravan.lookupProduct'
   | 'sapo.lookupCustomer'    | 'sapo.lookupOrder'    | 'sapo.createOrder'    | 'sapo.lookupProduct'    | 'sapo.getInventory'
@@ -59,16 +105,28 @@ export type NodeType =
   | 'fb.action.markAsRead' | 'fb.action.forward' | 'fb.action.pin' | 'fb.action.unpin'
   | 'fb.action.createPoll' | 'fb.action.block' | 'fb.action.unsend' | 'fb.action.editMessage'
   | 'fb.action.changeName' | 'fb.action.changeEmoji' | 'fb.action.changeNickname'
-  | 'fb.action.sendImage'
+  | 'fb.action.sendImage' | 'fb.action.sendVideo' | 'fb.action.sendFile' | 'fb.action.sendAudio'
   // Telegram
   | 'tg.trigger.message' | 'tg.trigger.unsend' | 'tg.trigger.groupEvent'
   | 'tg.sendMessage' | 'tg.sendPhoto' | 'tg.sendFile' | 'tg.forwardMessage'
+  | 'tg.sendVideo' | 'tg.sendVoice'
   | 'tg.deleteMessage' | 'tg.editMessage' | 'tg.addReaction' | 'tg.pinMessage'
   | 'tg.sendPoll' | 'tg.sendSticker' | 'tg.sendTyping'
   | 'tg.banMember' | 'tg.promoteMember' | 'tg.addMember' | 'tg.removeMember'
   | 'tg.markAsRead' | 'tg.markTopicAsRead'
   | 'tg.blockUser' | 'tg.unblockUser'
-  | 'tg.changeGroupName' | 'tg.leaveGroup' | 'tg.exportInviteLink' | 'tg.createForumTopic';
+  | 'tg.changeGroupName' | 'tg.leaveGroup' | 'tg.exportInviteLink' | 'tg.createForumTopic'
+  // Telegram Bot
+  | 'tgbot.trigger.message' | 'tgbot.trigger.command' | 'tgbot.trigger.join' | 'tgbot.trigger.callback'
+  | 'tgbot.trigger.editedMessage' | 'tgbot.trigger.joinRequest' | 'tgbot.trigger.memberUpdate'
+  | 'tgbot.action.unbanMember' | 'tgbot.action.approveJoinRequest'
+  | 'tgbot.action.sendMessage' | 'tgbot.action.sendPhoto' | 'tgbot.action.sendVideo' | 'tgbot.action.sendFile'
+  | 'tgbot.action.sendMenu' | 'tgbot.action.sendForm' | 'tgbot.action.forward'
+  | 'tgbot.action.sendSticker' | 'tgbot.action.sendAudio' | 'tgbot.action.sendVoice' | 'tgbot.action.leaveChat'
+  | 'tgbot.action.editMessage' | 'tgbot.action.deleteMessage' | 'tgbot.action.pinMessage'
+  | 'tgbot.action.unpinMessage' | 'tgbot.action.addReaction' | 'tgbot.action.sendPoll'
+  | 'tgbot.action.sendChatAction' | 'tgbot.action.banMember' | 'tgbot.action.restrictMember'
+  | 'tgbot.action.answerCallback';
 
 export type WorkflowChannel = 'zalo' | 'facebook' | 'telegram_user' | 'telegram_bot';
 
@@ -85,6 +143,8 @@ export interface WorkflowEdge {
   source: string;
   sourceHandle?: string;
   target: string;
+  /** Visual-only interaction route; it executes only after a Bot callback. */
+  data?: { telegramInline?: boolean; [key: string]: any };
 }
 
 export interface Workflow {
@@ -95,7 +155,7 @@ export interface Workflow {
   channel: WorkflowChannel;
   /** @deprecated use pageIds */
   pageId?: string;
-  /** Danh sách zalo_id mà workflow này áp dụng. Rỗng = áp dụng cho tất cả pages. */
+  /** zalo_id list this workflow applies to. Empty = applies to all pages. */
   pageIds: string[];
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
@@ -113,6 +173,18 @@ export interface WorkflowRunLog {
   status: 'success' | 'error' | 'partial';
   errorMessage?: string;
   nodeResults: NodeResult[];
+  /** Dry-run (simulate): side effects were mocked, no real message was sent. */
+  simulated?: boolean;
+  /** Outbound messages produced by send nodes (for the mock chat). */
+  simulatedMessages?: SimulatedMessage[];
+}
+
+export interface SimulatedMessage {
+  nodeId: string;
+  label: string;
+  type: string;
+  text: string;
+  threadId?: string;
 }
 
 export interface NodeResult {
@@ -124,6 +196,8 @@ export interface NodeResult {
   output: Record<string, any>;
   durationMs: number;
   error?: string;
+  /** Iteration number (from 1) when the node sits inside the body of "Lặp qua danh sách" (loop over list); absent = the node runs once. */
+  iteration?: number;
 }
 
 interface ExecutionContext {
@@ -136,9 +210,111 @@ interface ExecutionContext {
   /** Full node list - used by renderTemplate to match $node.Label.field by label name */
   _wfNodes: WorkflowNode[];
   _wfName: string;
+  /** Id of this run (WorkflowRunLog.id); AI plugin providers receive it in the request origin. */
+  runId?: string;
+}
+
+/** State of one run, shared between the main node chain and the bodies of the logic.forEach loops. */
+interface WorkflowRunState {
+  status: 'success' | 'error' | 'partial';
+  errorMessage?: string;
+  nodeResults: NodeResult[];
+  simulate: boolean;
+  simulatedMessages: SimulatedMessage[];
+  /** Total number of loop iterations run so far (limit MAX_LOOP_ITERATIONS_PER_RUN). */
+  loopIterations: number;
+}
+
+/**
+ * Extract only correlation metadata for the Telegram User supergroup/channel
+ * ingress trace.  Never put the message body in this diagnostic: these lines
+ * are deliberately easy for a user to copy from the Electron terminal.
+ */
+function getTelegramChannelTrace(data: any): {
+  accountId: string;
+  chatId: string;
+  msgId: string;
+  peerKind: string;
+  msgType: string;
+  topicId: string;
+  isSelf: boolean;
+} | null {
+  const envelope = data?.message || data || {};
+  const msg = envelope?.data || data?.data || envelope || {};
+  const channel = data?.channel || envelope?.channel || msg?.channel || '';
+  const chatId = String(envelope?.threadId || data?.threadId || msg?.threadId || msg?.idTo || '');
+  if (channel !== 'telegram_user' || !chatId.startsWith('-100')) return null;
+  return {
+    accountId: String(data?.zaloId || data?.accountId || ''),
+    chatId,
+    msgId: String(msg?.msgId || data?.msgId || ''),
+    peerKind: msg?.isChannel ? 'channel' : 'supergroup_or_topic',
+    msgType: String(msg?.msgType || ''),
+    topicId: String(msg?.topicId || ''),
+    isSelf: !!(envelope?.isSelf || data?.isSelf || msg?.isSelf),
+  };
+}
+
+function logTelegramChannelTrace(stage: string, trace: ReturnType<typeof getTelegramChannelTrace>, extra: Record<string, unknown> = {}): void {
+  if (!trace) return;
+  const fields: Record<string, unknown> = { ...trace, ...extra };
+  const printable = Object.entries(fields)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key, value]) => `${key}=${value}`);
+  // Logger.log(`[TG:channel-workflow] ${stage} | ${printable.join(' ')}`);
+}
+
+/** Cooldown (cooldownMinutes): when the map exceeds the threshold, expired entries are removed (at most once per minute) */
+const COOLDOWN_PRUNE_THRESHOLD = 2000;
+const COOLDOWN_PRUNE_INTERVAL_MS = 60 * 1000;
+/** A workflow takes each live message once: how long, and how many, taken messages are remembered (see isRepeatedMessage) */
+const MESSAGE_REPEAT_MS = 10 * 60 * 1000;
+const MESSAGE_REPEAT_KEEP = 5000;
+/** Cache of Zalo group roles for the senderRole filter (key = zaloId:groupId) */
+const GROUP_ROLE_CACHE_TTL_MS = 10 * 60 * 1000;
+/** Short-lived memory of lookup errors, so getGroupInfo is not called repeatedly when a group sends many messages quickly */
+const GROUP_ROLE_FAILURE_TTL_MS = 30 * 1000;
+/** zca-js getGroupInfo has no timeout → limit it ourselves, so a hung lookup does not block that group forever */
+const GROUP_ROLE_LOOKUP_TIMEOUT_MS = 15 * 1000;
+const GROUP_ROLE_CACHE_MAX = 500;
+
+type ZaloGroupRoles = { creatorId: string; adminIds: string[] };
+
+// ─── Simulation (dry-run) ─────────────────────────────────────────────────────
+// These node types are pure (no side effect) so a simulated run executes them for
+// real to get the correct branch decisions; every other node type is mocked.
+
+const SIMULATE_REAL_TYPES = new Set<string>([
+  'logic.if', 'logic.switch', 'logic.setVariable', 'logic.stopIf', 'logic.forEach',
+  'data.textFormat', 'data.randomPick', 'data.dateFormat', 'data.jsonParse',
+]);
+
+const OUTBOUND_SEND_RE = /^(zalo|fb\.action|tg|tgbot\.action)\.(sendMessage|sendImage|sendPhoto|sendFile|sendVideo|sendVoice|sendAudio|sendSticker|sendGif|sendTextStyle|sendBusinessCard|sendBankCard|sendMenu|sendPoll|sendForm|forwardMessage)$/;
+
+/** Best-effort outbound text of a send node's rendered config. */
+function outboundText(cfg: Record<string, any>): string {
+  return String(cfg.message || cfg.caption || cfg.body || cfg.text || cfg.content || '').trim();
 }
 
 // ─── Service ─────────────────────────────────────────────────────────────────
+
+/** Per-recipient counts of a send node (continueOnError keeps going after a failed recipient). */
+type SendTally = { sent: number; failed: number; lastMsgId: string; lastError: string };
+const newSendTally = (): SendTally => ({ sent: 0, failed: 0, lastMsgId: '', lastError: '' });
+
+/** Zalo message types that carry a downloadable file (forwarding re-sends the local copy). */
+function isZaloMediaType(msgType: string): boolean {
+  return /^(chat\.(photo|video\.msg|video|voice|gif|doodle)|share\.file)$/i.test(String(msgType || '').trim());
+}
+
+/** Readable text of a Zalo link card ({ title, href, … }): its address, so forwarding never sends attachment JSON. */
+function zaloLinkText(raw: unknown): string {
+  let obj: any = raw;
+  if (typeof raw === 'string') {
+    try { obj = JSON.parse(raw); } catch { return ''; }
+  }
+  return obj && typeof obj === 'object' ? String(obj.href || '').trim() : '';
+}
 
 class WorkflowEngineService {
   private static instance: WorkflowEngineService;
@@ -149,6 +325,15 @@ class WorkflowEngineService {
   private debounceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   /** Buffered message events for debounce - key = workflowId:threadId */
   private debounceBuffers: Map<string, any[]> = new Map();
+  /** cooldownMinutes - key = workflowId:threadId → time when the cooldown ends (RAM only) */
+  private cooldownUntil: Map<string, number> = new Map();
+  private cooldownLastPruneAt = 0;
+  /** Live messages a workflow already took: "<trigger>|<workflow>|<channel>|<account>|<thread>|<msg id>" → when (RAM only) */
+  private recentMessages: Map<string, number> = new Map();
+  /** senderRole - looked-up Zalo group role, key = zaloId:groupId (failed = error, short-lived memory) */
+  private groupRoleCache: Map<string, ZaloGroupRoles & { at: number; failed?: boolean }> = new Map();
+  /** senderRole - getGroupInfo in progress, merges lookups with the same key */
+  private groupRoleInflight: Map<string, Promise<ZaloGroupRoles | null>> = new Map();
 
   public static getInstance(): WorkflowEngineService {
     if (!this.instance) this.instance = new WorkflowEngineService();
@@ -157,9 +342,7 @@ class WorkflowEngineService {
 
   public async initialize(): Promise<void> {
     this.loadWorkflows();
-    this.registerZaloEventListeners();
-    this.registerFacebookEventListeners();
-    this.registerTelegramEventListeners();
+    this.rehookEvents();
     this.registerCronJobs();
     // Sync Telegram bot pollers for trigger.telegramCommand
     try {
@@ -171,7 +354,7 @@ class WorkflowEngineService {
 
   private normalizeWorkflowChannel(channel?: string): WorkflowChannel {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { normalizeChannel } = require('../../configs/channelConfig');
+    const { normalizeChannel } = require('../../configs/channels/channelConfig');
     // Legacy 'telegram' → default to 'telegram_user' (MTProto)
     if (channel === 'telegram') return 'telegram_user';
     return normalizeChannel(channel) as WorkflowChannel;
@@ -182,16 +365,24 @@ class WorkflowEngineService {
     return ch === 'zalo' || ch === 'facebook' || ch === 'telegram_user' || ch === 'telegram_bot';
   }
 
+  /** Channel an event says it comes from ('' = not stated: Zalo events and channel-less triggers). */
+  private eventChannelOf(data: any): WorkflowChannel | '' {
+    const raw = data?.channel || data?.message?.channel || data?.message?.data?.channel || data?.data?.channel || '';
+    if (!raw || typeof raw !== 'string') return '';
+    const ch = this.normalizeWorkflowChannel(raw);
+    return ch === 'zalo' || ch === 'facebook' || ch === 'telegram_user' || ch === 'telegram_bot' ? ch : '';
+  }
+
   /**
-   * Resolve Facebook account ID về internal UUID để tìm đúng instance trong FacebookService.
-   * FacebookService.instances map dùng UUID làm key, nhưng workflow trigger gửi numeric FB UID.
-   * Nếu không resolve, getInstance() sẽ tạo instance mới + connect() mất ~10s không cần thiết.
+   * Resolve a Facebook account ID to its internal UUID so the right instance is found in FacebookService.
+   * FacebookService.instances is keyed by UUID, but the workflow trigger sends the numeric FB UID.
+   * Without resolving, getInstance() creates a new instance and connect() takes ~10s for nothing.
    */
   private resolveFBAccountId(rawId: string): string {
     if (!rawId) return '';
-    // Nếu đã là UUID (có dấu gạch ngang) → trả về nguyên
+    // If it is already a UUID (contains dashes) → return it unchanged
     if (rawId.includes('-')) return rawId;
-    // Nếu là Facebook UID (all digits) → tìm UUID từ DB
+    // If it is a Facebook UID (all digits) → look up the UUID in the DB
     if (/^\d+$/.test(rawId)) {
       try {
         const fbAcc = DatabaseService.getInstance().getFBAccountByFacebookId(rawId);
@@ -224,6 +415,26 @@ class WorkflowEngineService {
         Logger.error(`[WorkflowEngine] Failed to parse workflow ${row.id}: ${e.message}`);
       }
     }
+  }
+
+  /**
+   * When a background local workspace switches to another local workspace: reload all workflows + schedules of that workspace (before
+   * this, workflows were only loaded when the app opened → after a switch, the old workspace's workflows ran on the new workspace's DB).
+   * Not called when switching to / leaving an employee (remote) workspace: the local workspace's workflows keep running.
+   */
+  public reloadAll(): void {
+    for (const workflowId of Array.from(this.cronJobs.keys())) this.unregisterCron(workflowId);
+    for (const timer of this.debounceTimers.values()) clearTimeout(timer);
+    this.debounceTimers.clear();
+    this.debounceBuffers.clear();
+    this.cooldownUntil.clear();
+    this.loadWorkflows();
+    this.registerCronJobs();
+    try {
+      const { syncPollers } = require('./TelegramBotPollingService');
+      syncPollers();
+    } catch { /* ignore */ }
+    Logger.log(`[WorkflowEngine] Reloaded - ${this.workflows.size} workflows loaded`);
   }
 
   public reloadWorkflow(workflowId: string): void {
@@ -259,6 +470,7 @@ class WorkflowEngineService {
     this.unregisterCron(workflowId);
     // Clean up debounce timers/buffers for this workflow
     this.clearDebounceForWorkflow(workflowId);
+    this.clearCooldownForWorkflow(workflowId);
     // Sync Telegram pollers when workflow is removed
     try {
       const { syncPollers } = require('./TelegramBotPollingService');
@@ -278,7 +490,36 @@ class WorkflowEngineService {
     }
   }
 
+  /** Delete the cooldown entries of the workflow (key = workflowId:threadId) */
+  private clearCooldownForWorkflow(workflowId: string): void {
+    const prefix = workflowId + ':';
+    for (const key of this.cooldownUntil.keys()) {
+      if (key.startsWith(prefix)) this.cooldownUntil.delete(key);
+    }
+  }
+
   // ─── Event Listeners ──────────────────────────────────────────────────────
+
+  /** Hook registered with EventBroadcaster: remove it before registering again so the workflow does not run twice. */
+  private eventUnsubscribers: Array<() => void> = [];
+
+  private onEvent(channel: string, callback: (data: any) => void): void {
+    this.eventUnsubscribers.push(EventBroadcaster.onBeforeSend(channel, callback));
+  }
+
+  /**
+   * (Re-)register all trigger hooks. Called at startup and after a workspace change: workspace:switch calls
+   * EventBroadcaster.clearBeforeSendHooks(), and before this fix the workflows stopped receiving events until the app was reopened.
+   */
+  public rehookEvents(): void {
+    for (const unsubscribe of this.eventUnsubscribers) {
+      try { unsubscribe(); } catch { /* the hook was removed */ }
+    }
+    this.eventUnsubscribers = [];
+    this.registerZaloEventListeners();
+    this.registerFacebookEventListeners();
+    this.registerTelegramEventListeners();
+  }
 
   private registerZaloEventListeners(): void {
     const EVENT_MAP: Record<string, string> = {
@@ -289,9 +530,23 @@ class WorkflowEngineService {
       'event:undo':          'trigger.undo',
       'event:labelAssigned': 'trigger.labelAssigned',
       'integration:payment': 'trigger.payment',
+      'integration:posWebhook': 'trigger.posWebhook',
     };
     for (const [channel, triggerType] of Object.entries(EVENT_MAP)) {
-      EventBroadcaster.onBeforeSend(channel, (data: any) => {
+      this.onEvent(channel, (data: any) => {
+        if (channel === 'event:reaction') {
+          // The listener sends { zaloId, reaction }: the fields are nested in reaction.data. Own reactions and removals (✕) do not
+          // start "Khi có cảm xúc"
+          if (!data?.reaction) return;
+          const fields = zaloReactionEventFields(data);
+          if (!fields.react || fields.isSelf) return;
+          this.triggerWorkflows(triggerType, { ...data, ...fields });
+          return;
+        }
+        if (channel === 'event:message') {
+          this.triggerMessageOnce(triggerType, data);
+          return;
+        }
         this.triggerWorkflows(triggerType, data);
       });
     }
@@ -307,15 +562,15 @@ class WorkflowEngineService {
       'fb:onGroupEvent': 'fb.trigger.groupEvent',
     };
     for (const [channel, triggerType] of Object.entries(SIMPLE_EVENTS)) {
-      EventBroadcaster.onBeforeSend(channel, (data: any) => {
+      this.onEvent(channel, (data: any) => {
         this.triggerWorkflows(triggerType, data);
       });
     }
 
     // Message event - determine specific trigger type from attachment data
-    EventBroadcaster.onBeforeSend('fb:onMessage', (data: any) => {
+    this.onEvent('fb:onMessage', (data: any) => {
       // Always trigger the base text-message workflow
-      this.triggerWorkflows('fb.trigger.message', data);
+      this.triggerMessageOnce('fb.trigger.message', data);
 
       // Route to media-specific triggers based on attachment type
       const msg = data?.message || {};
@@ -323,13 +578,13 @@ class WorkflowEngineService {
       const attType = (att.attachmentType || '').toLowerCase();
 
       if (attType === 'image' || attType === 'photo') {
-        this.triggerWorkflows('fb.trigger.image', data);
+        this.triggerMessageOnce('fb.trigger.image', data);
       } else if (attType === 'video') {
-        this.triggerWorkflows('fb.trigger.video', data);
+        this.triggerMessageOnce('fb.trigger.video', data);
       } else if (attType === 'file' || attType === 'audio') {
-        this.triggerWorkflows('fb.trigger.file', data);
+        this.triggerMessageOnce('fb.trigger.file', data);
       } else if (attType === 'sticker') {
-        this.triggerWorkflows('fb.trigger.sticker', data);
+        this.triggerMessageOnce('fb.trigger.sticker', data);
       }
     });
   }
@@ -337,26 +592,79 @@ class WorkflowEngineService {
   /** Bridge Telegram events to workflow triggers */
   private registerTelegramEventListeners(): void {
     // Telegram messages come through the unified 'event:message' channel
-    EventBroadcaster.onBeforeSend('event:message', (data: any) => {
+    this.onEvent('event:message', (data: any) => {
       const ch = data?.channel || data?.message?.channel || data?.message?.data?.channel || data?.data?.channel;
-      if (ch === 'telegram_user' || ch === 'telegram_bot') {
-        this.triggerWorkflows('tg.trigger.message', data);
+      if (ch === 'telegram_user') {
+        logTelegramChannelTrace('HOOK_RECEIVED', getTelegramChannelTrace(data));
+        this.triggerMessageOnce('tg.trigger.message', data);
+      }
+      if (ch === 'telegram_bot') {
+        this.triggerMessageOnce('tgbot.trigger.message', data);
+        const msg = data?.message?.data || data?.data || {};
+        if (/^\/[A-Za-z][\w-]*/.test(String(msg.content || data?.content || ''))) {
+          this.triggerMessageOnce('tgbot.trigger.command', data);
+        }
       }
     });
     // Telegram message deletes (unsend)
-    EventBroadcaster.onBeforeSend('event:messagesDeleted', (data: any) => {
+    this.onEvent('event:messagesDeleted', (data: any) => {
       this.triggerWorkflows('tg.trigger.unsend', data);
     });
     // Telegram group events
-    EventBroadcaster.onBeforeSend('event:groupEvent', (data: any) => {
+    this.onEvent('event:groupEvent', (data: any) => {
       if (data.channel === 'telegram_user') {
         this.triggerWorkflows('tg.trigger.groupEvent', data);
       }
     });
+    // Bot inline keyboards are delivered as callback_query updates, not normal
+    // messages. Route buttons intentionally resume a node in the *same*
+    // workflow; they never start an unrelated workflow.
+    this.onEvent('event:telegramBotCallback', (data: any) => {
+      const callbackData = String(data?.callbackData || '');
+      const route = callbackData.match(/^dlw:n:([a-zA-Z0-9_-]+)$/);
+      if (route) {
+        const routeId = route[1];
+        for (const wf of this.workflows.values()) {
+          if (!wf.enabled || !this.isRunnableWorkflow(wf)) continue;
+          if (wf.pageIds.length && !wf.pageIds.includes(String(data.accountId || data.zaloId || ''))) continue;
+          const sender = wf.nodes.find(node => node.type === 'tgbot.action.sendMessage' &&
+            (node.config?.keyboard?.rows || []).some((row: any) =>
+              (Array.isArray(row) ? row : [row]).some((button: any) =>
+                button?.id === routeId && button?.action === 'node' && button?.targetNodeId,
+              ),
+            ),
+          );
+          if (!sender) continue;
+          const button = (sender.config.keyboard.rows as any[][])
+            .flat().find((item: any) => item?.id === routeId && item?.action === 'node');
+          if (button?.targetNodeId && wf.nodes.some(node => node.id === button.targetNodeId)) {
+            this.executeWorkflow(wf, data, 'tgbot.trigger.callback', button.targetNodeId).catch(err =>
+              Logger.error(`[WorkflowEngine] Telegram Bot inline route failed: ${err.message}`),
+            );
+            return;
+          }
+        }
+        Logger.warn(`[WorkflowEngine] Telegram Bot inline route not found: ${routeId}`);
+        return;
+      }
+      this.triggerWorkflows('tgbot.trigger.callback', data);
+    });
+    this.onEvent('event:telegramBotMembership', (data: any) => {
+      this.triggerWorkflows('tgbot.trigger.join', data);
+    });
+    this.onEvent('event:telegramBotEditedMessage', (data: any) => {
+      this.triggerWorkflows('tgbot.trigger.editedMessage', data);
+    });
+    this.onEvent('event:telegramBotJoinRequest', (data: any) => {
+      this.triggerWorkflows('tgbot.trigger.joinRequest', data);
+    });
+    this.onEvent('event:telegramBotMemberUpdate', (data: any) => {
+      this.triggerWorkflows('tgbot.trigger.memberUpdate', data);
+    });
   }
 
   /**
-   * Gọi từ main process khi renderer emit 'workflow:labelEvent'.
+   * Called from the main process when the renderer emits 'workflow:labelEvent'.
    * Bridge: renderer (ChatHeader) → ipcMain → engine.
    */
   public triggerLabelEvent(data: {
@@ -390,6 +698,11 @@ class WorkflowEngineService {
 
     const tz = scheduleNode.config.timezone || 'Asia/Ho_Chi_Minh';
     const task = cron.schedule(expr, () => {
+      // Just restored the DB from Cloudflare: wait for the user to confirm the old machine is off (avoids two machines running the schedules at once).
+      if (automationsPausedAfterRestore()) {
+        Logger.warn(`[WorkflowEngine] Cron "${wf.name}" skipped: automations paused after restore`);
+        return;
+      }
       this.executeWorkflow(wf, {}, 'trigger.schedule').catch(err => {
         Logger.error(`[WorkflowEngine] Cron error in "${wf.name}": ${err.message}`);
       });
@@ -405,92 +718,381 @@ class WorkflowEngineService {
 
   // ─── Trigger matching ─────────────────────────────────────────────────────
 
-  private triggerWorkflows(triggerType: string, eventData: any): void {
-    for (const wf of this.workflows.values()) {
-      if (!wf.enabled) continue;
-      if (!this.isRunnableWorkflow(wf)) continue;
-      const triggerNode = wf.nodes.find(n => n.type === triggerType);
-      if (!triggerNode) continue;
-      // pageIds: rỗng = áp dụng cho tất cả; có giá trị = chỉ chạy cho page khớp
-      if (wf.pageIds.length > 0) {
-        const accountId = eventData.zaloId || eventData.fbAccountId || '';
-        if (accountId && !wf.pageIds.includes(accountId)) continue;
+  /**
+   * Message triggers of live events: a workflow runs once per message. The ingress announces a stored message again so the
+   * UI can refresh it (Telegram: the second handler's pass over a live channel update, a replay that merged attachments, the
+   * echo of a message sent from here; Facebook: the second source repairing an empty copy), and each announcement used to
+   * run the workflows again, e.g. an auto-reply sent twice. Manual, webhook, API and plugin runs do not come through here.
+   */
+  private triggerMessageOnce(triggerType: string, data: any): void {
+    // Flagged by the ingress: already stored, so the workflows had it when it was first stored (maybe before a restart)
+    if (data?.message?._repeat === true) return;
+    this.triggerWorkflows(triggerType, data, undefined, this.messageEventRef(triggerType, data));
+  }
+
+  /**
+   * true = the workflow already took this message (key = trigger + workflow + messageEventRef) within MESSAGE_REPEAT_MS.
+   * Recorded only when the workflow matched, so one the first copy did not match still gets a later copy: a Facebook keyword
+   * or image trigger reaching only the repaired copy, which carries the real text / attachment.
+   */
+  private isRepeatedMessage(key: string): boolean {
+    const now = Date.now();
+    const seen = this.recentMessages.get(key);
+    if (seen !== undefined && now - seen < MESSAGE_REPEAT_MS) return true;
+    this.recentMessages.delete(key);
+    this.recentMessages.set(key, now);
+    if (this.recentMessages.size > MESSAGE_REPEAT_KEEP) {
+      // Insertion order is age order: drop the oldest until the map is under the cap and the rest is recent
+      for (const [entryKey, at] of this.recentMessages) {
+        if (this.recentMessages.size <= MESSAGE_REPEAT_KEEP && now - at < MESSAGE_REPEAT_MS) break;
+        this.recentMessages.delete(entryKey);
       }
-      if (!this.matchesTriggerFilter(triggerNode, eventData)) continue;
+    }
+    return false;
+  }
 
-      // ─── Debounce for message triggers: gom tin nhắn liên tiếp ────────
-      const debounceSeconds = Number(triggerNode.config.debounceSeconds || 0);
-      if ((triggerType === 'trigger.message' || triggerType === 'fb.trigger.message' || triggerType === 'tg.trigger.message') && debounceSeconds > 0) {
-        const envelope = eventData.message || eventData;
-        const msg = envelope.data || eventData.data || envelope;
-        const threadId = (msg as any).threadId || envelope.threadId || eventData.threadId || '';
-        const debounceKey = `${wf.id}:${threadId}`;
+  /** "<channel>|<account>|<thread>|<msg id>" of a message event; '' when it names no message (then it is never a repeat). */
+  private messageEventRef(triggerType: string, data: any): string {
+    if (triggerType.startsWith('fb.')) {
+      const msgId = String(data?.message?.messageID || '').trim();
+      return msgId ? `facebook|${data?.fbAccountId || ''}|${this.getFacebookThreadId(data)}|${msgId}` : '';
+    }
+    const envelope = data?.message || {};
+    const msg = envelope.data || data?.data || {};
+    const msgId = String(msg.msgId || '').trim();
+    if (!msgId) return '';
+    const account = String(data?.zaloId || data?.accountId || '');
+    // Telegram message ids are only unique within a chat
+    const thread = String(envelope.threadId || data?.threadId || msg.idTo || '');
+    return `${this.eventChannelOf(data) || 'zalo'}|${account}|${thread}|${msgId}`;
+  }
 
-        // Buffer the event
-        if (!this.debounceBuffers.has(debounceKey)) {
-          this.debounceBuffers.set(debounceKey, []);
+  /** messageRef: set for live message events (triggerMessageOnce), each matching workflow then takes the message once. */
+  private triggerWorkflows(triggerType: string, eventData: any, targetWorkflowId?: string, messageRef?: string): void {
+    if (automationsPausedAfterRestore()) return;
+    const telegramChannelTrace = triggerType === 'tg.trigger.message'
+      ? getTelegramChannelTrace(eventData)
+      : null;
+    logTelegramChannelTrace('TRIGGER_DISPATCH', telegramChannelTrace, {
+      triggerType,
+      loadedWorkflows: this.workflows.size,
+    });
+    for (const wf of this.workflows.values()) {
+      if (targetWorkflowId && wf.id !== targetWorkflowId) continue;
+      if (!wf.enabled) {
+        logTelegramChannelTrace('WORKFLOW_SKIPPED', telegramChannelTrace, { workflowId: wf.id, reason: 'disabled' });
+        continue;
+      }
+      if (!this.isRunnableWorkflow(wf)) {
+        logTelegramChannelTrace('WORKFLOW_SKIPPED', telegramChannelTrace, { workflowId: wf.id, reason: 'unsupported_channel', workflowChannel: wf.channel || '-' });
+        continue;
+      }
+      const triggerNode = wf.nodes.find(n => n.type === triggerType);
+      if (!triggerNode) {
+        logTelegramChannelTrace('WORKFLOW_SKIPPED', telegramChannelTrace, { workflowId: wf.id, reason: 'trigger_not_present' });
+        continue;
+      }
+      // An event of one channel never starts a workflow of another channel: Zalo and Telegram share event names
+      // (event:message, event:groupEvent), so a Zalo workflow set for "all accounts" used to run on Telegram messages too
+      // and answer through the Zalo API. Events without a channel (schedule, webhook, payment…) are not affected.
+      const eventChannel = this.eventChannelOf(eventData);
+      if (eventChannel && this.normalizeWorkflowChannel(wf.channel) !== eventChannel) {
+        logTelegramChannelTrace('WORKFLOW_SKIPPED', telegramChannelTrace, { workflowId: wf.id, reason: 'other_channel', workflowChannel: wf.channel || '-' });
+        continue;
+      }
+      // pageIds: empty = applies to all; has values = only runs for the matching pages
+      if (wf.pageIds.length > 0) {
+        const accountId = eventData.zaloId || eventData.fbAccountId || eventData.accountId || '';
+        if (accountId && !wf.pageIds.includes(accountId)) {
+          logTelegramChannelTrace('WORKFLOW_SKIPPED', telegramChannelTrace, { workflowId: wf.id, reason: 'account_filter', configuredAccounts: wf.pageIds.join(',') });
+          continue;
         }
-        this.debounceBuffers.get(debounceKey)!.push(eventData);
-
-        // Clear existing timer and set new one
-        const existingTimer = this.debounceTimers.get(debounceKey);
-        if (existingTimer) clearTimeout(existingTimer);
-
-        const timer = setTimeout(() => {
-          this.debounceTimers.delete(debounceKey);
-          const buffered = this.debounceBuffers.get(debounceKey) || [];
-          this.debounceBuffers.delete(debounceKey);
-
-          if (buffered.length === 0) return;
-
-          // Merge all buffered messages: take the LAST event as base, combine contents
-          const lastEvent = buffered[buffered.length - 1];
-          if (buffered.length > 1) {
-            // Extract content from each buffered message and join
-            const mergedContents: string[] = [];
-            for (const evt of buffered) {
-              const m = evt.data || evt.message || {};
-              const md = (m as any).data || {};
-              const rawContent = md.content || (m as any).content || evt.content;
-              const text = String((rawContent as any)?.msg || (typeof rawContent === 'string' ? rawContent : '') || '').trim();
-              if (text) mergedContents.push(text);
-            }
-            // Inject merged content into last event's message data
-            const lastMsg = lastEvent.data || lastEvent.message || {};
-            const lastMsgData = (lastMsg as any).data || {};
-            const mergedText = mergedContents.join('\n');
-            if (lastMsgData.content && typeof lastMsgData.content === 'object') {
-              lastMsgData.content = { ...lastMsgData.content, msg: mergedText };
-            } else {
-              lastMsgData.content = mergedText;
-            }
-            Logger.info(`[WorkflowEngine] Debounce merged ${buffered.length} messages for "${wf.name}": "${mergedText.substring(0, 200)}"`);
-          }
-
-          this.executeWorkflow(wf, lastEvent, triggerType).catch(err => {
-            Logger.error(`[WorkflowEngine] Error in workflow "${wf.name}" (debounced): ${err.message}`);
-          });
-        }, debounceSeconds * 1000);
-
-        this.debounceTimers.set(debounceKey, timer);
-
-        // Cap debounce entries to prevent unbounded memory growth
-        if (this.debounceTimers.size > 500) {
-          const oldestKey = this.debounceTimers.keys().next().value;
-          if (oldestKey) {
-            clearTimeout(this.debounceTimers.get(oldestKey)!);
-            this.debounceTimers.delete(oldestKey);
-            this.debounceBuffers.delete(oldestKey);
-          }
-        }
-
-        Logger.info(`[WorkflowEngine] Debounce: buffered message for "${wf.name}" (${debounceKey}), wait ${debounceSeconds}s`);
+      }
+      if (!this.matchesTriggerFilter(triggerNode, eventData)) {
+        logTelegramChannelTrace('WORKFLOW_SKIPPED', telegramChannelTrace, { workflowId: wf.id, reason: 'trigger_filter', triggerNodeId: triggerNode.id });
+        continue;
+      }
+      // Already took this message (an announcement of a stored message): checked before senderRole, whose answer is the same
+      if (messageRef && this.isRepeatedMessage(`${triggerType}|${wf.id}|${messageRef}`)) {
+        logTelegramChannelTrace('WORKFLOW_SKIPPED', telegramChannelTrace, { workflowId: wf.id, reason: 'repeated_message' });
         continue;
       }
 
-      this.executeWorkflow(wf, eventData, triggerType).catch(err => {
-        Logger.error(`[WorkflowEngine] Error in workflow "${wf.name}": ${err.message}`);
+      logTelegramChannelTrace('WORKFLOW_MATCHED', telegramChannelTrace, {
+        workflowId: wf.id,
+        triggerNodeId: triggerNode.id,
+        debounceSeconds: Number(triggerNode.config.debounceSeconds || 0),
       });
+
+      // senderRole (owner / deputy / member) needs getGroupInfo → checked asynchronously,
+      // only dispatch when the sender's role matches. Personal messages were already excluded in matchesTriggerFilter.
+      if (triggerType === 'trigger.message' && hasSenderRoleFilter(triggerNode.config?.senderRole)) {
+        this.matchesSenderRole(triggerNode, eventData)
+          .then(allowed => {
+            if (!allowed) return;
+            // The workflow may have been disabled / deleted while waiting for getGroupInfo
+            if (!this.workflows.get(wf.id)?.enabled) return;
+            this.dispatchMatchedWorkflow(wf, triggerNode, triggerType, eventData);
+          })
+          .catch(err => {
+            Logger.warn(`[WorkflowEngine] senderRole check failed for "${wf.name}": ${err?.message || err}`);
+          });
+        continue;
+      }
+
+      this.dispatchMatchedWorkflow(wf, triggerNode, triggerType, eventData);
+    }
+  }
+
+  /**
+   * Processing after the workflow matched the trigger (matchesTriggerFilter + senderRole):
+   * cooldown → debounce (batch consecutive messages) or run immediately.
+   */
+  private dispatchMatchedWorkflow(wf: Workflow, triggerNode: WorkflowNode, triggerType: string, eventData: any): void {
+    // ─── Cooldown: already ran for this conversation within the last N minutes → skip ────
+    // With debounce: check when the message arrives (before batching), record the timestamp when the batched run actually starts.
+    const cooldown = this.getMessageCooldown(wf, triggerNode, triggerType, eventData);
+    if (cooldown) {
+      const until = this.cooldownUntil.get(cooldown.key);
+      const now = Date.now();
+      if (until !== undefined && now < until) {
+        const remainSeconds = Math.ceil((until - now) / 1000);
+        Logger.info(`[WorkflowEngine] Cooldown: skip "${wf.name}" (${cooldown.key}), còn ${remainSeconds}s`);
+        return;
+      }
+    }
+
+    // ─── Debounce for message triggers: batch consecutive messages ────────
+    const debounceSeconds = Number(triggerNode.config.debounceSeconds || 0);
+    if ((triggerType === 'trigger.message' || triggerType === 'fb.trigger.message' || triggerType === 'tg.trigger.message' || triggerType === 'tgbot.trigger.message') && debounceSeconds > 0) {
+      const envelope = eventData.message || eventData;
+      const msg = envelope.data || eventData.data || envelope;
+      // fb:onMessage has no threadId (the conversation id is in message.replyToID) → previously all conversations
+      // used one shared key on Facebook, so the previous conversation's messages were dropped. Zalo / Telegram keep their reading.
+      const threadId = triggerType === 'fb.trigger.message' || triggerType === 'tgbot.trigger.message'
+        ? this.getMessageThreadId(triggerType, eventData)
+        : ((msg as any).threadId || envelope.threadId || eventData.threadId || '');
+      const debounceKey = `${wf.id}:${threadId}`;
+
+      // Buffer the event
+      if (!this.debounceBuffers.has(debounceKey)) {
+        this.debounceBuffers.set(debounceKey, []);
+      }
+      this.debounceBuffers.get(debounceKey)!.push(eventData);
+
+      // Clear existing timer and set new one
+      const existingTimer = this.debounceTimers.get(debounceKey);
+      if (existingTimer) clearTimeout(existingTimer);
+
+      const timer = setTimeout(() => {
+        this.debounceTimers.delete(debounceKey);
+        const buffered = this.debounceBuffers.get(debounceKey) || [];
+        this.debounceBuffers.delete(debounceKey);
+
+        if (buffered.length === 0) return;
+
+        // Merge all buffered messages: take the LAST event as base, combine contents
+        const lastEvent = buffered[buffered.length - 1];
+        if (buffered.length > 1) {
+          // Extract content from each buffered message and join
+          const mergedContents: string[] = [];
+          for (const evt of buffered) {
+            const m = evt.data || evt.message || {};
+            const md = (m as any).data || {};
+            const rawContent = md.content || (m as any).content || evt.content;
+            const text = String((rawContent as any)?.msg || (typeof rawContent === 'string' ? rawContent : '') || '').trim();
+            if (text) mergedContents.push(text);
+          }
+          // Inject merged content into last event's message data
+          const lastMsg = lastEvent.data || lastEvent.message || {};
+          const lastMsgData = (lastMsg as any).data || {};
+          const mergedText = mergedContents.join('\n');
+          if (lastMsgData.content && typeof lastMsgData.content === 'object') {
+            lastMsgData.content = { ...lastMsgData.content, msg: mergedText };
+          } else {
+            lastMsgData.content = mergedText;
+          }
+          Logger.info(`[WorkflowEngine] Debounce merged ${buffered.length} messages for "${wf.name}": "${mergedText.substring(0, 200)}"`);
+        }
+
+        if (cooldown) this.markCooldown(cooldown.key, cooldown.ms);
+        this.executeWorkflow(wf, lastEvent, triggerType).catch(err => {
+          Logger.error(`[WorkflowEngine] Error in workflow "${wf.name}" (debounced): ${err.message}`);
+        });
+      }, debounceSeconds * 1000);
+
+      this.debounceTimers.set(debounceKey, timer);
+
+      // Cap debounce entries to prevent unbounded memory growth
+      if (this.debounceTimers.size > 500) {
+        const oldestKey = this.debounceTimers.keys().next().value;
+        if (oldestKey) {
+          clearTimeout(this.debounceTimers.get(oldestKey)!);
+          this.debounceTimers.delete(oldestKey);
+          this.debounceBuffers.delete(oldestKey);
+        }
+      }
+
+      Logger.info(`[WorkflowEngine] Debounce: buffered message for "${wf.name}" (${debounceKey}), wait ${debounceSeconds}s`);
+      return;
+    }
+
+    if (cooldown) this.markCooldown(cooldown.key, cooldown.ms);
+    this.executeWorkflow(wf, eventData, triggerType).catch(err => {
+      Logger.error(`[WorkflowEngine] Error in workflow "${wf.name}": ${err.message}`);
+    });
+  }
+
+  /**
+   * cooldownMinutes of the message trigger → { key: `${workflowId}:${threadId}`, ms }.
+   * null = off (not configured / another trigger / conversation cannot be determined).
+   */
+  private getMessageCooldown(wf: Workflow, triggerNode: WorkflowNode, triggerType: string, eventData: any): { key: string; ms: number } | null {
+    if (triggerType !== 'trigger.message' && triggerType !== 'fb.trigger.message' && triggerType !== 'tg.trigger.message' && triggerType !== 'tgbot.trigger.message') return null;
+    const ms = parseCooldownMs(triggerNode.config?.cooldownMinutes);
+    if (ms <= 0) return null;
+    const threadId = this.getMessageThreadId(triggerType, eventData);
+    return threadId ? { key: `${wf.id}:${threadId}`, ms } : null;
+  }
+
+  /** Thread id of the message event - read the same way as matchesTriggerFilter in each channel */
+  private getMessageThreadId(triggerType: string, data: any): string {
+    if (!data) return '';
+    if (triggerType === 'fb.trigger.message') return this.getFacebookThreadId(data);
+    if (triggerType === 'tgbot.trigger.message') {
+      const envelope = data.message || data;
+      const msg = envelope.data || data.data || envelope;
+      return String(data.chatId || envelope.threadId || data.threadId || msg.idTo || '').trim();
+    }
+    if (triggerType === 'tg.trigger.message') {
+      const envelope = data.message || data;
+      const msg = envelope.data || data.data || envelope;
+      return String(data.threadId || envelope.threadId || msg.threadId || msg.chatId || '').trim();
+    }
+    // trigger.message (Zalo): message.threadId = user id (1-1) or group id
+    const msg = data.data || data.message || {};
+    return String((msg as any).threadId || data.threadId || '').trim();
+  }
+
+  /**
+   * Thread id of the fb:onMessage event. FBMQTTMessage has no threadId but carries the conversation id in
+   * message.replyToID ('0' = unknown) → same fallback chain as $trigger.threadId (flattenTriggerData).
+   */
+  private getFacebookThreadId(data: any): string {
+    const msg = data?.message || {};
+    const threadId = String(data?.threadId || msg.threadId || msg.replyToID || '').trim();
+    return threadId === '0' ? '' : threadId;
+  }
+
+  /**
+   * Record the cooldown end time (when the workflow starts running + N minutes). When the map gets too big, remove the
+   * expired entries - scan them all, because expiry times do not follow insertion order (N differs).
+   */
+  private markCooldown(key: string, cooldownMs: number): void {
+    const now = Date.now();
+    this.cooldownUntil.set(key, now + cooldownMs);
+    if (this.cooldownUntil.size <= COOLDOWN_PRUNE_THRESHOLD) return;
+    if (now - this.cooldownLastPruneAt < COOLDOWN_PRUNE_INTERVAL_MS) return;
+    this.cooldownLastPruneAt = now;
+    for (const [entryKey, until] of this.cooldownUntil) {
+      if (until <= now) this.cooldownUntil.delete(entryKey);
+    }
+  }
+
+  /**
+   * senderRole (Zalo trigger.message, group messages): the sender's role comes from getGroupInfo of
+   * the SAME account that received the message. Lookup error / missing data → false (does not trigger).
+   */
+  private async matchesSenderRole(triggerNode: WorkflowNode, data: any): Promise<boolean> {
+    const msg = data?.data || data?.message || {};          // UserMessage | GroupMessage
+    const msgData = (msg as any).data || {};                 // TMessage - uidFrom, mentions ...
+    // 'event:message' also carries Telegram messages → the Zalo group role does not apply
+    const channel = data?.channel || (msg as any).channel || msgData.channel;
+    if (channel && channel !== CHANNEL.ZALO) return false;
+    const zaloId = String(data?.zaloId || '').trim();
+    const groupId = String((msg as any).threadId || data?.threadId || '').trim();
+    const senderId = normalizeZaloUid(msgData.uidFrom || (msg as any).uidFrom || data?.fromId);
+    if (!zaloId || !groupId || !senderId) {
+      Logger.warn(`[WorkflowEngine] senderRole: thiếu dữ liệu (account=${zaloId || '-'}, group=${groupId || '-'}, sender=${senderId || '-'}) → không kích hoạt`);
+      return false;
+    }
+    const roles = await this.getZaloGroupRoles(zaloId, groupId);
+    if (!roles) return false;
+    const role = resolveZaloGroupRole(senderId, roles.creatorId, roles.adminIds);
+    return isRoleAllowed(role, String(triggerNode.config?.senderRole ?? ''));
+  }
+
+  /** Group creatorId / adminIds: cached for 10 minutes per zaloId:groupId, duplicate calls are merged */
+  private getZaloGroupRoles(zaloId: string, groupId: string): Promise<ZaloGroupRoles | null> {
+    const key = `${zaloId}:${groupId}`;
+    const cached = this.groupRoleCache.get(key);
+    if (cached) {
+      const ttl = cached.failed ? GROUP_ROLE_FAILURE_TTL_MS : GROUP_ROLE_CACHE_TTL_MS;
+      const age = Date.now() - cached.at;
+      if (age < ttl) {
+        if (cached.failed) {
+          // Do not call getGroupInfo again in a burst (Zalo limits the API), but still record the reason each message was skipped
+          Logger.warn(`[WorkflowEngine] senderRole: tra cứu nhóm ${groupId} (tài khoản ${zaloId}) vừa lỗi ${Math.round(age / 1000)}s trước, thử lại sau ${Math.ceil((ttl - age) / 1000)}s → không kích hoạt`);
+          return Promise.resolve(null);
+        }
+        return Promise.resolve({ creatorId: cached.creatorId, adminIds: cached.adminIds });
+      }
+      this.groupRoleCache.delete(key);
+    }
+    const inflight = this.groupRoleInflight.get(key);
+    if (inflight) return inflight;
+
+    const lookup = this.fetchZaloGroupRoles(zaloId, groupId)
+      .then(roles => {
+        this.rememberZaloGroupRoles(key, roles);
+        return roles;
+      })
+      .finally(() => {
+        this.groupRoleInflight.delete(key);
+      });
+    this.groupRoleInflight.set(key, lookup);
+    return lookup;
+  }
+
+  private async fetchZaloGroupRoles(zaloId: string, groupId: string): Promise<ZaloGroupRoles | null> {
+    // Do not use getApi(): getApi falls back to another account → wrong role / wrong group
+    const api = ConnectionManager.getConnection(zaloId)?.api;
+    if (!api) {
+      Logger.warn(`[WorkflowEngine] senderRole: tài khoản ${zaloId} chưa kết nối → không kích hoạt (nhóm ${groupId})`);
+      return null;
+    }
+    try {
+      // zca-js: GroupInfoResponse.gridInfoMap[groupId] = GroupInfo { creatorId, adminIds, ... }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timeout ${GROUP_ROLE_LOOKUP_TIMEOUT_MS / 1000}s`)), GROUP_ROLE_LOOKUP_TIMEOUT_MS);
+      });
+      const res: any = await Promise.race([api.getGroupInfo(groupId), timeout])
+        .finally(() => { if (timer) clearTimeout(timer); });
+      const info: any = res?.gridInfoMap?.[groupId] || res?.changed_groups?.[groupId];
+      const creatorId = normalizeZaloUid(info?.creatorId || info?.creator);
+      if (!info || !creatorId) {
+        Logger.warn(`[WorkflowEngine] senderRole: getGroupInfo(${groupId}) không có creatorId → không kích hoạt`);
+        return null;
+      }
+      const rawAdminIds: unknown[] = Array.isArray(info.adminIds) ? info.adminIds : (Array.isArray(info.subAdmins) ? info.subAdmins : []);
+      const adminIds = rawAdminIds.map(id => normalizeZaloUid(id)).filter(Boolean);
+      return { creatorId, adminIds };
+    } catch (err: any) {
+      Logger.warn(`[WorkflowEngine] senderRole: getGroupInfo(${groupId}) lỗi (tài khoản ${zaloId}): ${err?.message || err} → không kích hoạt`);
+      return null;
+    }
+  }
+
+  private rememberZaloGroupRoles(key: string, roles: ZaloGroupRoles | null): void {
+    this.groupRoleCache.delete(key);
+    this.groupRoleCache.set(key, roles
+      ? { creatorId: roles.creatorId, adminIds: roles.adminIds, at: Date.now() }
+      : { creatorId: '', adminIds: [], at: Date.now(), failed: true });
+    while (this.groupRoleCache.size > GROUP_ROLE_CACHE_MAX) {
+      const oldestKey = this.groupRoleCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.groupRoleCache.delete(oldestKey);
     }
   }
 
@@ -586,8 +1188,68 @@ class WorkflowEngineService {
     };
   }
 
+  /**
+   * Public API v1 / plugin: fires an event for the trigger.api node. Goes through triggerWorkflows
+   * (same pageIds filter, debounce and cooldown as every trigger) and returns the matching workflows.
+   */
+  public triggerApiEvent(eventName: string, payload: any, meta: { keyId?: string; accountId?: string; source?: string } = {}): { matched: number; workflowIds: string[] } {
+    const data = {
+      eventName: String(eventName || ''),
+      payload: payload ?? {},
+      keyId: meta.keyId || '',
+      source: meta.source || 'api',
+      accountId: meta.accountId || '',
+      zaloId: meta.accountId || '',
+      receivedAt: Date.now(),
+    };
+    const matched: string[] = [];
+    for (const wf of this.workflows.values()) {
+      if (!wf.enabled || !this.isRunnableWorkflow(wf)) continue;
+      const node = wf.nodes.find(n => n.type === 'trigger.api');
+      if (!node || !this.matchesTriggerFilter(node, data)) continue;
+      if (wf.pageIds.length > 0 && data.zaloId && !wf.pageIds.includes(data.zaloId)) continue;
+      matched.push(wf.id);
+    }
+    this.triggerWorkflows('trigger.api', data);
+    return { matched: matched.length, workflowIds: matched };
+  }
+
+  /**
+   * A plugin fires its own trigger (deplao.workflow.trigger). The payload fields sit at the top
+   * level so they can be used as {{ $trigger.<field> }}; accountId (if present) is used to filter the workflow's accounts.
+   */
+  public triggerPluginEvent(type: string, payload: any, meta: { pluginId: string }): { matched: number; workflowIds: string[] } {
+    const body = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : { value: payload };
+    const accountId = String(body.accountId || body.zaloId || '');
+    const data = { ...body, payload: body, pluginId: meta.pluginId, accountId, zaloId: accountId, receivedAt: Date.now() };
+    const matched: string[] = [];
+    for (const wf of this.workflows.values()) {
+      if (!wf.enabled || !this.isRunnableWorkflow(wf)) continue;
+      const node = wf.nodes.find(n => n.type === type);
+      if (!node || !this.matchesTriggerFilter(node, data)) continue;
+      if (wf.pageIds.length > 0 && accountId && !wf.pageIds.includes(accountId)) continue;
+      matched.push(wf.id);
+    }
+    this.triggerWorkflows(type, data);
+    return { matched: matched.length, workflowIds: matched };
+  }
+
   private matchesTriggerFilter(triggerNode: WorkflowNode, data: any): boolean {
     const cfg = triggerNode.config;
+
+    // Trigger contributed by a plugin (contributes.triggers)
+    if ((cfg as any)?.__plugin && (cfg as any)?.__kind === 'trigger') {
+      return require('../plugins/PluginNodeRegistry').default.getInstance().matchesTrigger(cfg, data);
+    }
+
+    // Public API v1: POST /api/v1/workflows/events/{eventName}
+    if (triggerNode.type === 'trigger.api') {
+      const wanted = String(cfg?.eventName || '').trim();
+      if (wanted && wanted !== String(data?.eventName || '')) return false;
+      const requiredKey = String(cfg?.requiredKeyId || '').trim();
+      if (requiredKey && requiredKey !== String(data?.keyId || '')) return false;
+      return true;
+    }
 
     if (triggerNode.type === 'trigger.message') {
       // data = { zaloId, message } where message is a zca-js UserMessage | GroupMessage:
@@ -609,7 +1271,8 @@ class WorkflowEngineService {
       if (cfg.onlyOwn && !((msg as any).isSelf || data.isSelf)) return false;
       if (cfg.keyword) {
         const rawContent = msgData.content || (msg as any).content || data.content;
-        const content = String((rawContent as any)?.msg || (typeof rawContent === 'string' ? rawContent : '') || '').toLowerCase();
+        // Link cards keep the typed text in content.title, so "/lenh https://…" can match a keyword too
+        const content = zaloMessageText(rawContent, msgData.msgType || (msg as any).msgType).toLowerCase();
         const kws: string[] = String(cfg.keyword).split(',').map((s: string) => s.trim().toLowerCase()).filter(Boolean);
         const mode = cfg.keywordMode || 'contains_any';
         if (mode === 'contains_any' && !kws.some(k => content.includes(k))) return false;
@@ -620,6 +1283,21 @@ class WorkflowEngineService {
           try { if (!new RegExp(cfg.keyword, 'i').test(content)) return false; } catch { return false; }
         }
       }
+      // ── Extended filters: only take effect when configured (old workflows are unchanged) ──
+      // senderRole ≠ 'all' only applies to group messages → personal messages do not trigger.
+      // The actual role (getGroupInfo) is checked asynchronously in triggerWorkflows.
+      if (hasSenderRoleFilter(cfg.senderRole) && !isGroup) return false;
+      if (isExcludedId(cfg.excludeSenderIds, msgData.uidFrom || (msg as any).uidFrom || data.fromId)) return false;
+      if (!isThreadAllowed(cfg.includeThreadIds, cfg.excludeThreadIds, (msg as any).threadId || data.threadId)) return false;
+      if ((cfg.onlyWhenMentioned === true || cfg.onlyWhenMentioned === 'true') && isGroup
+        && !mentionsAccount(msgData.mentions, String(data.zaloId || ''))) return false;
+      const messageTypes = normalizeMessageTypes(cfg.messageTypes);
+      if (messageTypes.length > 0) {
+        const rawContent = msgData.content || (msg as any).content || data.content;
+        const messageKind = classifyZaloMessageType(msgData.msgType || (msg as any).msgType, rawContent);
+        if (!messageTypes.includes(messageKind)) return false;
+      }
+      if (!isWithinActiveHours(cfg.activeHours, Date.now())) return false;
     }
 
     if (triggerNode.type === 'trigger.groupEvent') {
@@ -630,7 +1308,8 @@ class WorkflowEngineService {
     if (triggerNode.type === 'trigger.reaction') {
       if (cfg.threadId && data.threadId !== cfg.threadId) return false;
       if (cfg.reactionType && cfg.reactionType !== 'any') {
-        if (String(data.react || data.reactionType || '') !== String(cfg.reactionType)) return false;
+        // By meaning: workflows saved 😂 (Haha) / 😢 (Buồn), Zalo's reactions now arrive as 😆 / 😭
+        if (!sameZaloReactionMeaning(String(data.react || data.reactionType || ''), String(cfg.reactionType))) return false;
       }
     }
 
@@ -664,16 +1343,24 @@ class WorkflowEngineService {
     }
 
     if (triggerNode.type === 'trigger.payment') {
-      const tx = data.transaction || data;
+      // Casso (amount) and SePay (transferAmount / transferType) are already normalized in IntegrationRegistry
+      const payment = paymentFromEvent(data);
+      // "Khi nhận thanh toán" (on payment received) only for incoming money
+      if (payment.direction === 'out') return false;
       // Filter by integration id
       if (cfg.integrationId && data.integrationId !== cfg.integrationId) return false;
       // Filter by minimum amount
-      if (cfg.minAmount && Number(tx.amount || tx.in || 0) < Number(cfg.minAmount)) return false;
-      // Filter by description keyword
+      if (cfg.minAmount && payment.amount < Number(cfg.minAmount)) return false;
+      // Filter by description keyword (SePay: both the transfer content and the bank's full description)
       if (cfg.descContains) {
-        const desc = String(tx.description || tx.memo || tx.content || '').toLowerCase();
+        const desc = `${payment.description}\n${payment.bankDescription}`.toLowerCase();
         if (!desc.includes(String(cfg.descContains).toLowerCase())) return false;
       }
+    }
+
+    if (triggerNode.type === 'trigger.posWebhook') {
+      // Only verified webhooks (IntegrationRegistry → posWebhook.ts); filter by platform / connection / data type / event / status
+      if (data?.verified !== true || !matchesPosWebhookTrigger(cfg, data)) return false;
     }
 
     if (triggerNode.type === 'trigger.webhook') {
@@ -690,13 +1377,110 @@ class WorkflowEngineService {
       if (cfg.chatIdFilter && cfg.chatIdFilter !== data.chatId) return false;
     }
 
+    // Telegram Bot callback filter.  A workflow selected directly by an inline
+    // button is already narrowed by id; this filter is for generic callbacks.
+    if (triggerNode.type === 'tgbot.trigger.callback') {
+      if (cfg.accountId && String(cfg.accountId) !== String(data.accountId || data.zaloId || '')) return false;
+      if (cfg.chatId && String(cfg.chatId) !== String(data.chatId || data.threadId || '')) return false;
+      if (cfg.callbackData && String(cfg.callbackData) !== String(data.callbackData || '')) return false;
+    }
+
+    if (triggerNode.type === 'tgbot.trigger.message' || triggerNode.type === 'tgbot.trigger.command') {
+      const envelope = data.message || data;
+      const msg = envelope.data || data.data || envelope;
+      const content = String(msg.content || data.content || '');
+      if (cfg.accountId && String(cfg.accountId) !== String(data.zaloId || data.accountId || '')) return false;
+      if (cfg.chatId && String(cfg.chatId) !== String(envelope.threadId || data.threadId || msg.idTo || '')) return false;
+      if (cfg.ignoreOwn !== false && (data.isSelf || envelope.isSelf || msg.isSelf)) return false;
+      const chatType = String(msg.chatType || data.chatType || (msg.isChannel ? 'channel' : '')).toLowerCase();
+      if (cfg.chatScope === 'private' && chatType !== 'private') return false;
+      if (cfg.chatScope === 'group' && !['group', 'supergroup'].includes(chatType)) return false;
+      if (cfg.chatScope === 'channel' && chatType !== 'channel') return false;
+      // Chat allow / deny lists (absent = every chat, as before); same chat id as the chatId filter above
+      if (!isThreadAllowed(cfg.includeThreadIds, cfg.excludeThreadIds, envelope.threadId || data.threadId || msg.idTo)) return false;
+      if (triggerNode.type === 'tgbot.trigger.command') {
+        const command = content.trim().split(/\s+/)[0].replace(/@[^\s]+$/, '').replace(/^\//, '').toLowerCase();
+        const commands = [cfg.command, ...String(cfg.aliases || '').split(',')]
+          .map((item: string) => item.trim().replace(/^\//, '').toLowerCase()).filter(Boolean);
+        if (commands.length && !commands.includes(command)) return false;
+        if (cfg.argumentContains && !content.trim().split(/\s+/).slice(1).join(' ').toLowerCase().includes(String(cfg.argumentContains).toLowerCase())) return false;
+        const allowed = String(cfg.authorizedUsers || '').split(',').map((item: string) => item.trim()).filter(Boolean);
+        if (allowed.length && !allowed.includes(String(msg.uidFrom || data.fromId || ''))) return false;
+      }
+      if (triggerNode.type === 'tgbot.trigger.message') {
+        if (cfg.fromId && String(cfg.fromId) !== String(msg.uidFrom || data.fromId || '')) return false;
+        if (cfg.messageTypes && cfg.messageTypes !== 'all' && String(msg.msgType || data.msgType || 'text') !== cfg.messageTypes) return false;
+        const keywords = String(cfg.keyword ?? '').split(',').map((item: string) => item.trim().toLowerCase()).filter(Boolean);
+        // /commands belong to "Khi user gửi lệnh cho Bot": answering them here too gave customers two replies. A keyword
+        // that itself starts with "/" (or the option turned off) still lets this trigger take commands.
+        if (isBotCommandText(content) && cfg.ignoreCommands !== false && !keywords.some((item: string) => item.startsWith('/'))) return false;
+        if (keywords.length) {
+          const normalized = content.toLowerCase();
+          const mode = cfg.keywordMode || 'contains_any';
+          const matched = mode === 'contains_all' ? keywords.every((item: string) => normalized.includes(item))
+            : mode === 'exact' ? keywords.some((item: string) => normalized === item)
+            : mode === 'starts_with' ? keywords.some((item: string) => normalized.startsWith(item))
+            : keywords.some((item: string) => normalized.includes(item));
+          if (!matched) return false;
+        }
+      }
+    }
+
+    if (triggerNode.type === 'tgbot.trigger.join') {
+      if (cfg.accountId && String(cfg.accountId) !== String(data.accountId || data.zaloId || '')) return false;
+      if (cfg.chatId && String(cfg.chatId) !== String(data.chatId || data.threadId || '')) return false;
+      if (cfg.eventType && cfg.eventType !== 'all' && cfg.eventType !== data.eventType) return false;
+    }
+
+    if (triggerNode.type === 'tgbot.trigger.joinRequest') {
+      if (cfg.accountId && String(cfg.accountId) !== String(data.accountId || data.zaloId || '')) return false;
+      if (cfg.chatId && String(cfg.chatId) !== String(data.chatId || data.threadId || '')) return false;
+    }
+
+    if (triggerNode.type === 'tgbot.trigger.memberUpdate') {
+      if (cfg.accountId && String(cfg.accountId) !== String(data.accountId || data.zaloId || '')) return false;
+      if (cfg.chatId && String(cfg.chatId) !== String(data.chatId || data.threadId || '')) return false;
+      if (cfg.eventType && cfg.eventType !== 'all' && cfg.eventType !== data.eventType) return false;
+      // Other bots joining (e.g. a moderation bot) are usually not people to greet
+      if (cfg.ignoreBots !== false && data.isBot) return false;
+    }
+
+    if (triggerNode.type === 'tgbot.trigger.editedMessage') {
+      const envelope = data.message || data;
+      const msg = envelope.data || data.data || envelope;
+      const content = String(msg.content || data.content || '');
+      if (cfg.accountId && String(cfg.accountId) !== String(data.accountId || data.zaloId || '')) return false;
+      if (cfg.chatId && String(cfg.chatId) !== String(data.chatId || data.threadId || msg.idTo || '')) return false;
+      const chatType = String(msg.chatType || data.chatType || '').toLowerCase();
+      if (cfg.chatScope === 'private' && chatType !== 'private') return false;
+      if (cfg.chatScope === 'group' && !['group', 'supergroup'].includes(chatType)) return false;
+      if (cfg.chatScope === 'channel' && chatType !== 'channel') return false;
+      if (cfg.keyword) {
+        const keywords = String(cfg.keyword).split(',').map((item: string) => item.trim().toLowerCase()).filter(Boolean);
+        const normalized = content.toLowerCase();
+        const mode = cfg.keywordMode || 'contains_any';
+        const matched = mode === 'contains_all' ? keywords.every((item: string) => normalized.includes(item))
+          : mode === 'exact' ? keywords.some((item: string) => normalized === item)
+          : mode === 'starts_with' ? keywords.some((item: string) => normalized.startsWith(item))
+          : keywords.some((item: string) => normalized.includes(item));
+        if (!matched) return false;
+      }
+    }
+
     // ── Facebook trigger matching ───────────────────────────────────────────
     if (triggerNode.type === 'fb.trigger.message') {
       // Filter by threadId
       if (cfg.threadId && data.threadId !== cfg.threadId) return false;
-      // Filter by threadType (DM vs Group) - Facebook group threads often have '_' in ID
+      // Filter by threadType using the source's explicit discriminator. Both
+      // Facebook users and groups may have a numeric ID, so ID shape is never
+      // a safe routing signal here.
       if (cfg.threadType !== undefined && cfg.threadType !== 'all') {
-        const isGroup = !!(data.threadId && data.threadId.includes('_'));
+        const sourceType = data.typeChat ?? data.message?.type;
+        const isGroup = sourceType === null || sourceType === 'group';
+        const isUser = sourceType === 'user';
+        // Do not guess when a legacy event has no discriminator. This is
+        // preferable to firing a "group only" workflow for a personal chat.
+        if (!isGroup && !isUser) return false;
         if (String(cfg.threadType) === '0' && isGroup) return false;
         if (String(cfg.threadType) === '1' && !isGroup) return false;
       }
@@ -723,7 +1507,19 @@ class WorkflowEngineService {
         if (mode === 'contains_all' && !kws.every(k => content.includes(k))) return false;
         if (mode === 'equals' && !kws.includes(content)) return false;
         if (mode === 'starts_with' && !kws.some(k => content.startsWith(k))) return false;
+        if (mode === 'regex') {
+          try {
+            if (!(new RegExp(String(cfg.keyword), 'i')).test(content)) return false;
+          } catch {
+            // An invalid user pattern must not turn the filter into match-all.
+            return false;
+          }
+        }
       }
+      // ── Extended filters (excludeSenderIds / includeThreadIds / excludeThreadIds / activeHours) ──
+      if (isExcludedId(cfg.excludeSenderIds, data.fromId || (data.message || {}).userID)) return false;
+      if (!isThreadAllowed(cfg.includeThreadIds, cfg.excludeThreadIds, this.getFacebookThreadId(data))) return false;
+      if (!isWithinActiveHours(cfg.activeHours, Date.now())) return false;
     }
 
     // ── Facebook media attachment triggers ────────────────────────────────
@@ -800,6 +1596,10 @@ class WorkflowEngineService {
         if (mode === 'exact' && !kws.includes(content)) return false;
         if (mode === 'starts_with' && !kws.some(k => content.startsWith(k))) return false;
       }
+      // ── Extended filters (excludeSenderIds / includeThreadIds / excludeThreadIds / activeHours) ──
+      if (isExcludedId(cfg.excludeSenderIds, data.fromId || msg.fromId || msg.senderId || msg.uidFrom)) return false;
+      if (!isThreadAllowed(cfg.includeThreadIds, cfg.excludeThreadIds, data.threadId || envelope.threadId || msg.threadId || msg.chatId)) return false;
+      if (!isWithinActiveHours(cfg.activeHours, Date.now())) return false;
     }
 
     // ── Telegram unsend trigger ──────────────────────────────────────────
@@ -830,15 +1630,28 @@ class WorkflowEngineService {
   public async executeWorkflow(
     wf: Workflow,
     triggerData: any,
-    triggeredBy: string = 'manual'
+    triggeredBy: string = 'manual',
+    startNodeId?: string,
+    opts?: { simulate?: boolean },
   ): Promise<WorkflowRunLog> {
     if (!this.isRunnableWorkflow(wf)) {
-      throw new Error('Workflow không hỗ trợ chạy (channel unknown)');
+      throw new Error(tr('Workflow không hỗ trợ chạy (channel unknown)'));
     }
 
+    const simulate = opts?.simulate === true;
     const runId = uuidv4();
     const startedAt = Date.now();
     const nodeResults: NodeResult[] = [];
+    const simulatedMessages: SimulatedMessage[] = [];
+
+    const telegramChannelTrace = triggeredBy === 'tg.trigger.message'
+      ? getTelegramChannelTrace(triggerData)
+      : null;
+    logTelegramChannelTrace('WORKFLOW_EXECUTION_STARTED', telegramChannelTrace, {
+      workflowId: wf.id,
+      runId,
+      startNodeId: startNodeId || '-',
+    });
 
     // Flatten trigger data for template access
     const flatTrigger = this.flattenTriggerData(triggerData, triggeredBy);
@@ -847,113 +1660,268 @@ class WorkflowEngineService {
       trigger: flatTrigger,
       nodes: {},
       variables: {},
-      pageId: wf.pageIds[0] || wf.pageId || triggerData?.zaloId || '',
+      pageId: this.resolveRunAccount(wf, triggerData),
       skippedNodes: new Set(),
       _wfNodes: wf.nodes,
       _wfName: wf.name,
+      runId,
     };
 
-    const order = this.topologicalSort(wf);
-    let status: 'success' | 'error' | 'partial' = 'success';
-    let errorMessage: string | undefined;
-
-    for (const nodeId of order) {
-      const node = wf.nodes.find(n => n.id === nodeId);
-      if (!node) continue;
-      const t0 = Date.now();
-
-      if (context.skippedNodes.has(nodeId)) {
-        nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'skipped', input: {}, output: { _skipped: true }, durationMs: 0 });
-        // Propagate skip to downstream nodes
-        this.markDownstreamSkipped(nodeId, wf, context.skippedNodes);
-        continue;
-      }
-
-      let renderedConfig: Record<string, any> = {};
-      try {
-        renderedConfig = this.renderConfig(node.config, context);
-        if (node.type === 'zalo.sendMessage') {
-          Logger.info(`[WorkflowEngine] sendMessage BEFORE: raw="${(node.config.message || '').substring(0, 300)}" → rendered="${(renderedConfig.message || '').substring(0, 300)}"`);
-        }
-        const output = await this.executeNode(node, renderedConfig, context, wf);
-        context.nodes[nodeId] = { output };
-        if (node.type === 'ai.generateText') {
-          Logger.info(`[WorkflowEngine] AI chat output stored: keys=${output ? Object.keys(output).join(',') : 'null'}, result="${typeof output === 'object' && output ? (output.result || '').substring(0, 200) : String(output).substring(0, 200)}"`);
-        }
-
-        // If this is an IF node, mark the wrong branch as skipped
-        if (node.type === 'logic.if') {
-          const result = output.result as boolean;
-          for (const edge of wf.edges.filter(e => e.source === nodeId)) {
-            if (edge.sourceHandle === 'true' && !result) {
-              context.skippedNodes.add(edge.target);
-              this.markDownstreamSkipped(edge.target, wf, context.skippedNodes);
-            }
-            if (edge.sourceHandle === 'false' && result) {
-              context.skippedNodes.add(edge.target);
-              this.markDownstreamSkipped(edge.target, wf, context.skippedNodes);
-            }
-          }
-        }
-
-        // switch node: mark all non-matching cases
-        if (node.type === 'logic.switch') {
-          const matchedHandle = output.matchedHandle as string;
-          for (const edge of wf.edges.filter(e => e.source === nodeId)) {
-            if (edge.sourceHandle !== matchedHandle) {
-              context.skippedNodes.add(edge.target);
-              this.markDownstreamSkipped(edge.target, wf, context.skippedNodes);
-            }
-          }
-        }
-
-        nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'success', input: this.truncateData(renderedConfig), output: this.truncateData(output), durationMs: Date.now() - t0 });
-      } catch (err: any) {
-        // logic.stopIf signals a graceful stop - treat as success, halt loop
-        if (err.message === '__STOP__') {
-          nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'success', input: this.truncateData(renderedConfig), output: { stopped: true }, durationMs: Date.now() - t0 });
-          break;
-        }
-        // Build rich error output from axios/HTTP errors
-        const errorOutput: Record<string, any> = {};
-        errorOutput._errorType = 'execution_error';
-        if (err.response) {
-          errorOutput._errorType = 'http_error';
-          errorOutput._httpStatus = err.response.status;
-          errorOutput._httpStatusText = err.response.statusText;
-          errorOutput._responseData = this.truncateData(err.response.data);
-          errorOutput._responseHeaders = err.response.headers;
-        } else if (err.request) {
-          errorOutput._errorType = 'network_error';
-          errorOutput._requestSummary = `${err.request.method || ''} ${err.request.url || ''}`;
-        }
-        if (err.code) errorOutput._errorCode = err.code;
-        if (err.message) errorOutput._errorMessage = err.message;
-        if (err.stack) errorOutput._stackTrace = err.stack.split('\n').slice(0, 6).join('\n');
-        nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'error', input: this.truncateData(renderedConfig), output: this.truncateData(errorOutput), durationMs: Date.now() - t0, error: err.message });
-        if (node.config.continueOnError) {
-          status = 'partial';
-        } else {
-          status = 'error';
-          errorMessage = `Node "${node.label || node.type}" lỗi: ${err.message}`;
-          break;
-        }
-      }
-    }
+    const sortedOrder = this.topologicalSort(wf);
+    const routeNodes = startNodeId ? this.getReachableWorkflowNodes(wf, startNodeId) : null;
+    // The normal run never enters the branches of Telegram Bot inline buttons: they wait for the button press
+    const buttonOnly = startNodeId ? null : this.inlineButtonOnlyNodes(wf, triggeredBy);
+    const order = routeNodes
+      ? sortedOrder.filter(nodeId => routeNodes.has(nodeId))
+      : sortedOrder.filter(nodeId => !buttonOnly?.has(nodeId));
+    const run: WorkflowRunState = { status: 'success', nodeResults, simulate, simulatedMessages, loopIterations: 0 };
+    await this.runNodeSequence(order, wf, context, run);
+    const { status, errorMessage } = run;
 
     const log: WorkflowRunLog = {
       id: runId, workflowId: wf.id, workflowName: wf.name,
       triggeredBy, startedAt, finishedAt: Date.now(),
       status, errorMessage, nodeResults,
+      ...(simulate ? { simulated: true, simulatedMessages } : {}),
     };
 
-    DatabaseService.getInstance().saveWorkflowRunLog(log);
-    EventBroadcaster.emit('workflow:executed', { workflowId: wf.id, runId, status });
+    if (!simulate) {
+      DatabaseService.getInstance().saveWorkflowRunLog(log);
+      EventBroadcaster.emit('workflow:executed', { workflowId: wf.id, runId, status });
+    }
+    logTelegramChannelTrace('WORKFLOW_EXECUTION_FINISHED', telegramChannelTrace, {
+      workflowId: wf.id,
+      runId,
+      status,
+      nodeCount: nodeResults.length,
+      durationMs: log.finishedAt - startedAt,
+      error: errorMessage || '-',
+    });
     return log;
   }
 
+  /**
+   * Account a run sends from: the account that received the event when it belongs to the workflow (a workflow set up for
+   * several accounts used to always answer from the first one, i.e. from an account that is not in the conversation),
+   * otherwise the workflow's first account (schedule, manual, webhook…).
+   */
+  private resolveRunAccount(wf: Workflow, triggerData: any): string {
+    const eventAccount = String(triggerData?.zaloId || triggerData?.fbAccountId || triggerData?.accountId || '').trim();
+    if (eventAccount && (!wf.pageIds.length || wf.pageIds.includes(eventAccount))) return eventAccount;
+    return wf.pageIds[0] || wf.pageId || eventAccount || '';
+  }
+
+  /**
+   * Runs the nodes in topological order. When the "Lặp qua danh sách" (loop over list, logic.forEach) node finishes, the nodes wired from its
+   * "Mỗi phần tử" (for each item, forEachBodyNodeIds) port run again for each item, then this chain runs the remaining nodes. The
+   * "Xong" (done) branch runs once. Returns false when the workflow must stop (Stop workflow if…, or a node error without "tiếp tục khi lỗi" (continue on error) enabled).
+   */
+  private async runNodeSequence(order: string[], wf: Workflow, ctx: ExecutionContext, run: WorkflowRunState, iteration?: number): Promise<boolean> {
+    const loopHandled = new Set<string>();
+    for (const nodeId of order) {
+      if (loopHandled.has(nodeId)) continue;
+      const node = wf.nodes.find(n => n.id === nodeId);
+      if (!node) continue;
+      const step = await this.runWorkflowNode(node, wf, ctx, run, iteration);
+      if (step === 'halt') return false;
+      if (node.type !== 'logic.forEach' || step === 'skipped') continue;
+      const bodyIds = forEachBodyNodeIds(wf.edges, nodeId);
+      const body = order.filter(id => bodyIds.has(id));
+      if (step === 'failed') {
+        // Loop node failed but "tiếp tục khi lỗi" (continue on error) is on: no list → the loop body does not run, the "Xong" branch still runs
+        for (const id of body) ctx.skippedNodes.add(id);
+        continue;
+      }
+      body.forEach(id => loopHandled.add(id));
+      if (!(await this.runForEachLoop(node, body, wf, ctx, run))) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Loop body for each item of the forEach node that just ran (output.items, up to the "Tối đa" (max) field / 100 items).
+   * Each pass: {{ $var.<variable name> }} = the item, {{ $var.<variable name>Index }} = the position from 1; skipped branches (IF / Switch)
+   * and node results from the previous pass are cleared. Other variables saved inside the loop (save value to variable node) remain after the loop
+   * for the "Xong" branch to use (e.g. join a list, then send one message).
+   */
+  private async runForEachLoop(node: WorkflowNode, body: string[], wf: Workflow, ctx: ExecutionContext, run: WorkflowRunState): Promise<boolean> {
+    const output = ctx.nodes[node.id]?.output || {};
+    const items: any[] = Array.isArray(output.items) ? output.items.slice(0, forEachItemLimit(node.config?.maxItems)) : [];
+    if (items.length === 0) {
+      for (const id of body) {
+        const bodyNode = wf.nodes.find(n => n.id === id);
+        if (bodyNode) {
+          run.nodeResults.push({
+            nodeId: id, nodeType: bodyNode.type, label: bodyNode.label, status: 'skipped', input: {},
+            output: { _skipped: true, reason: tr('Danh sách rỗng - không có phần tử để lặp') }, durationMs: 0,
+          });
+        }
+      }
+      return true;
+    }
+
+    const itemVar = forEachVariableName(node.config?.itemVariable);
+    const indexVar = `${itemVar}Index`;
+    const saved = [itemVar, indexVar].map(key => ({
+      key, had: Object.prototype.hasOwnProperty.call(ctx.variables, key), value: ctx.variables[key],
+    }));
+    const baseSkipped = new Set(ctx.skippedNodes);
+    // Same rule as forEachRecipient: workflow disabled / deleted while looping → stop, do not run the remaining items
+    const existedAtStart = this.workflows.has(wf.id);
+    const stopped = (): boolean => {
+      const live = this.workflows.get(wf.id);
+      return live ? (wf.enabled && !live.enabled) : existedAtStart;
+    };
+    try {
+      for (let i = 0; i < items.length; i++) {
+        if (i > 0 && stopped()) {
+          run.status = 'error';
+          run.errorMessage = tr('Node "{{v1}}": workflow đã tắt hoặc bị xoá — dừng lặp, còn {{v2}}/{{count}} phần tử chưa chạy', { v1: node.label || node.type, v2: items.length - i, count: items.length });
+          return false;
+        }
+        if (++run.loopIterations > MAX_LOOP_ITERATIONS_PER_RUN) {
+          run.status = 'error';
+          run.errorMessage = tr('Node "{{v1}}" lỗi: vượt quá {{MAX_LOOP_ITERATIONS_PER_RUN}} lượt lặp trong một lần chạy', { v1: node.label || node.type, MAX_LOOP_ITERATIONS_PER_RUN });
+          return false;
+        }
+        ctx.variables[itemVar] = items[i];
+        ctx.variables[indexVar] = i + 1;
+        ctx.skippedNodes = new Set(baseSkipped);
+        for (const id of body) delete ctx.nodes[id];
+        if (!(await this.runNodeSequence(body, wf, ctx, run, i + 1))) return false;
+      }
+      return true;
+    } finally {
+      ctx.skippedNodes = baseSkipped;
+      for (const entry of saved) {
+        if (entry.had) ctx.variables[entry.key] = entry.value;
+        else delete ctx.variables[entry.key];
+      }
+    }
+  }
+
+  /**
+   * Runs one node: skips it if it sits on a branch that does not run, renders the config, runs it (or simulates it), saves the result, and marks
+   * the not-run branches of IF / Switch. 'halt' = stop the whole workflow (Stop workflow if…, or an error without "tiếp tục khi lỗi" (continue on error) enabled),
+   * 'failed' = the node failed but the workflow keeps going (partial status).
+   */
+  private async runWorkflowNode(
+    node: WorkflowNode,
+    wf: Workflow,
+    context: ExecutionContext,
+    run: WorkflowRunState,
+    iteration?: number,
+  ): Promise<'ran' | 'skipped' | 'failed' | 'halt'> {
+    const nodeId = node.id;
+    const nodeResults = run.nodeResults;
+    const loopTag = iteration ? { iteration } : {};
+    const t0 = Date.now();
+
+    if (context.skippedNodes.has(nodeId)) {
+      nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'skipped', input: {}, output: { _skipped: true }, durationMs: 0, ...loopTag });
+      // Propagate skip to downstream nodes
+      this.markDownstreamSkipped(nodeId, wf, context.skippedNodes);
+      return 'skipped';
+    }
+
+    let renderedConfig: Record<string, any> = {};
+    try {
+      renderedConfig = this.renderConfig(node.config, context);
+      if (node.type === 'zalo.sendMessage') {
+        Logger.info(`[WorkflowEngine] sendMessage BEFORE: raw="${(node.config.message || '').substring(0, 300)}" → rendered="${(renderedConfig.message || '').substring(0, 300)}"`);
+      }
+      const isTriggerNode = node.type.startsWith('trigger.') || node.type.includes('.trigger.');
+      const output = run.simulate && !isTriggerNode && !SIMULATE_REAL_TYPES.has(node.type)
+        ? this.simulateNode(node, renderedConfig, context)
+        : await this.executeNode(node, renderedConfig, context, wf);
+      context.nodes[nodeId] = { output };
+      // A node that reports { success: false, error } did not do its job (Telegram / Bot / Facebook helpers return instead of
+      // throwing): it is recorded as a failure, so the run log is red and "Tiếp tục khi lỗi" decides whether the workflow goes
+      // on. The output stays readable by later steps ({{ $node.<id>.error }}).
+      if (output && typeof output === 'object' && output.success === false && typeof output.error === 'string' && output.error.trim()) {
+        throw new Error(output.error);
+      }
+
+      // Simulate: capture outbound messages for the mock chat (in execution order)
+      if (run.simulate && OUTBOUND_SEND_RE.test(node.type)) {
+        const text = outboundText(renderedConfig);
+        if (text.trim()) {
+          run.simulatedMessages.push({
+            nodeId,
+            label: node.label,
+            type: node.type,
+            text,
+            threadId: String(renderedConfig.threadId || renderedConfig.chatId || renderedConfig.threadIds || ''),
+          });
+        }
+      }
+      if (node.type === 'ai.generateText') {
+        Logger.info(`[WorkflowEngine] AI chat output stored: keys=${output ? Object.keys(output).join(',') : 'null'}, result="${typeof output === 'object' && output ? (output.result || '').substring(0, 200) : String(output).substring(0, 200)}"`);
+      }
+
+      // If this is an IF node, mark the wrong branch as skipped
+      if (node.type === 'logic.if') {
+        const result = output.result as boolean;
+        for (const edge of wf.edges.filter(e => e.source === nodeId)) {
+          if (edge.sourceHandle === 'true' && !result) {
+            context.skippedNodes.add(edge.target);
+            this.markDownstreamSkipped(edge.target, wf, context.skippedNodes);
+          }
+          if (edge.sourceHandle === 'false' && result) {
+            context.skippedNodes.add(edge.target);
+            this.markDownstreamSkipped(edge.target, wf, context.skippedNodes);
+          }
+        }
+      }
+
+      // switch node: mark all non-matching cases
+      if (node.type === 'logic.switch') {
+        const matchedHandle = output.matchedHandle as string;
+        for (const edge of wf.edges.filter(e => e.source === nodeId)) {
+          if (edge.sourceHandle !== matchedHandle) {
+            context.skippedNodes.add(edge.target);
+            this.markDownstreamSkipped(edge.target, wf, context.skippedNodes);
+          }
+        }
+      }
+
+      nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'success', input: this.truncateData(renderedConfig), output: this.truncateData(output), durationMs: Date.now() - t0, ...loopTag });
+      return 'ran';
+    } catch (err: any) {
+      // logic.stopIf signals a graceful stop - treat as success, halt loop
+      if (err.message === '__STOP__') {
+        nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'success', input: this.truncateData(renderedConfig), output: { stopped: true }, durationMs: Date.now() - t0, ...loopTag });
+        return 'halt';
+      }
+      // Build rich error output from axios/HTTP errors
+      const errorOutput: Record<string, any> = {};
+      errorOutput._errorType = 'execution_error';
+      if (err.response) {
+        errorOutput._errorType = 'http_error';
+        errorOutput._httpStatus = err.response.status;
+        errorOutput._httpStatusText = err.response.statusText;
+        errorOutput._responseData = this.truncateData(err.response.data);
+        errorOutput._responseHeaders = err.response.headers;
+      } else if (err.request) {
+        errorOutput._errorType = 'network_error';
+        errorOutput._requestSummary = `${err.request.method || ''} ${err.request.url || ''}`;
+      }
+      if (err.code) errorOutput._errorCode = err.code;
+      if (err.message) errorOutput._errorMessage = err.message;
+      if (err.stack) errorOutput._stackTrace = err.stack.split('\n').slice(0, 6).join('\n');
+      nodeResults.push({ nodeId, nodeType: node.type, label: node.label, status: 'error', input: this.truncateData(renderedConfig), output: this.truncateData(errorOutput), durationMs: Date.now() - t0, error: err.message, ...loopTag });
+      if (node.config.continueOnError) {
+        run.status = 'partial';
+        return 'failed';
+      }
+      run.status = 'error';
+      run.errorMessage = tr('Node "{{v1}}" lỗi: {{message}}', { v1: node.label || node.type, message: err.message });
+      return 'halt';
+    }
+  }
+
   private markDownstreamSkipped(nodeId: string, wf: Workflow, skipped: Set<string>): void {
-    for (const edge of wf.edges.filter(e => e.source === nodeId)) {
+    for (const edge of wf.edges.filter(e => e.source === nodeId && !e.data?.telegramInline)) {
       if (!skipped.has(edge.target)) {
         skipped.add(edge.target);
         this.markDownstreamSkipped(edge.target, wf, skipped);
@@ -995,17 +1963,22 @@ class WorkflowEngineService {
         const thumbUrl = (rawContent as any).thumb || (rawContent as any).normalUrl || (rawContent as any).hdUrl || '';
         if (thumbUrl && !images.includes(thumbUrl)) images.push(thumbUrl);
       }
+      const fromId = msgData.uidFrom    || (msg as any).uidFrom    || data.fromId    || '';
       return {
-        fromId:      msgData.uidFrom    || (msg as any).uidFrom    || data.fromId    || '',
-        fromName:    data.fromName      || msgData.dName            || (msg as any).fromName || '',
-        fromPhone:   data.fromPhone     || (msg as any).fromPhone   || '',
+        fromId,
+        fromName:    data.fromName      || msgData.dName            || msgData.senderInfo?.displayName
+          || msgData.senderInfo?.zaloName || msgData.senderInfo?.name || (msg as any).fromName || '',
+        // Zalo messages do not carry a phone number → use the sender's saved phone (contacts / contact info)
+        fromPhone:   data.fromPhone     || (msg as any).fromPhone   || this.getSavedContactPhone(data.zaloId, fromId),
         content,
         images,
         threadId:    (msg as any).threadId || data.threadId        || msgData.idTo   || '',
         threadType,
         isGroup,
-        groupName:   data.groupName     || (msg as any).groupName  || '',
+        groupName:   data.groupName     || (msg as any).groupName  || msgData.groupName
+          || msgData.groupInfo?.name || msgData.group?.name || '',
         msgId:       msgData.msgId      || (msg as any).msgId       || data.msgId    || '',
+        cliMsgId:    msgData.cliMsgId   || (msg as any).cliMsgId    || data.cliMsgId || '',
         timestamp:   Number(msgData.ts) || Number((msg as any).ts) || data.timestamp || Date.now(),
         isSelf:      !!((msg as any).isSelf || data.isSelf),
         zaloId:      data.zaloId || '',
@@ -1024,21 +1997,39 @@ class WorkflowEngineService {
     if (triggerType === 'trigger.groupEvent' || triggerType.startsWith('event:groupEvent')) {
       const d = data.data || data;
       const members: any[] = d.updateMembers || [];
+      const groupId = data.groupId || d.groupId || '';
+      const memberNames = members.map((m: any) => m.dName || m.zaloName || m.id || '').filter(Boolean).join(', ');
       return {
-        groupId: data.groupId || d.groupId || '',
+        groupId,
+        // The group conversation itself: a send node right after a group event replies in the group (type 1)
+        threadId: groupId,
+        threadType: 1,
         eventType: data.eventType || '',
         actorName: members[0]?.dName || members[0]?.zaloName || '',
-        targetNames: members.map((m: any) => m.dName || m.zaloName || m.id || '').filter(Boolean).join(', '),
+        targetNames: memberNames,
+        memberNames,
+        memberIds: members.map((m: any) => String(m.id || '')).filter(Boolean).join(','),
         systemText: data.systemText || '',
         zaloId: data.zaloId || '',
       };
     }
     if (triggerType === 'trigger.reaction' || triggerType.startsWith('event:reaction')) {
+      const msgId = data.msgId || '';
+      // Group or personal conversation: from the event, otherwise from the reacted message in the DB
+      let threadType: number | '' = data.threadType !== undefined && data.threadType !== '' ? Number(data.threadType)
+        : data.isGroup !== undefined ? (data.isGroup ? 1 : 0) : '';
+      if (threadType === '' && msgId) {
+        try {
+          const stored: any = DatabaseService.getInstance().getMessageById(data.zaloId || '', String(msgId), data.threadId || undefined);
+          if (stored && stored.thread_type !== undefined && stored.thread_type !== null) threadType = Number(stored.thread_type) === 1 ? 1 : 0;
+        } catch {}
+      }
       return {
         fromId: data.uidFrom || data.fromId || '',
         fromName: data.fromName || '',
-        msgId: data.msgId || '',
+        msgId,
         threadId: data.threadId || '',
+        threadType: threadType === '' ? 0 : threadType,
         react: data.react || data.reactionType || '',
         zaloId: data.zaloId || '',
       };
@@ -1057,17 +2048,34 @@ class WorkflowEngineService {
       };
     }
     if (triggerType === 'trigger.payment' || triggerType === 'integration:payment') {
-      const tx = data.transaction || data;
+      const payment = paymentFromEvent(data);
       return {
         integrationId:   data.integrationId || '',
         integrationType: data.integrationType || '',
-        amount:          tx.amount || tx.in || 0,
-        description:     tx.description || tx.memo || tx.content || '',
-        bankName:        tx.bankName || tx.bank_name || '',
-        accountNumber:   tx.accountNumber || tx.bank_acc_id || '',
-        transactionId:   tx.id || tx.transaction_id || tx.tid || '',
-        transactionDate: tx.when || tx.transactionDate || tx.created_at || '',
-        raw:             tx,
+        amount:          payment.amount,
+        description:     payment.description,
+        bankName:        payment.bankName,
+        accountNumber:   payment.accountNumber,
+        transactionId:   payment.transactionId,
+        transactionDate: payment.transactionDate,
+        raw:             data.transaction || data,
+      };
+    }
+    if (triggerType === 'trigger.posWebhook') {
+      return {
+        integrationId:   data.integrationId || '',
+        integrationType: data.integrationType || '',
+        integrationName: data.integrationName || '',
+        event:           data.event || '',
+        entity:          data.entity || '',
+        code:            data.code || '',
+        status:          data.status || '',
+        customerName:    data.customerName || '',
+        customerPhone:   data.customerPhone || '',
+        // The POS lookup node uses {{ $trigger.fromPhone }} by default → the customer's phone number from the order / the customer who just sent the message
+        fromPhone:       data.customerPhone || '',
+        total:           data.total || '',
+        data:            data.data ?? {},
       };
     }
     if (triggerType === 'trigger.webhook') {
@@ -1102,10 +2110,12 @@ class WorkflowEngineService {
         messageId: '',
         threadId: data.threadId || '',
         fromId: data.actorFbId || '',
+        fromName: this.getSavedContactName(data.fbAccountId, data.actorFbId),
         content: '',
         body: '',
         groupEventType: data.type || '',
         participantId: data.participantId || '',
+        participantName: this.getSavedContactName(data.fbAccountId, data.participantId),
         participants: data.participants || [],
         actorFbId: data.actorFbId || '',
         attachments: null,
@@ -1116,31 +2126,100 @@ class WorkflowEngineService {
     }
     if (triggerType.startsWith('fb.trigger.')) {
       const msg = data.message || {};
+      const fbFromId = msg.userID || data.userId || data.fromId || '';
       return {
         fbAccountId: data.fbAccountId || '',
-        messageId: data.messageId || '',
+        // fb:onMessage carries the message id in message.messageID (fb:onReaction has messageId at the top level)
+        messageId: data.messageId || msg.messageID || msg.messageId || '',
         threadId: data.threadId || msg.threadId || msg.replyToID || '',
-        fromId: msg.userID || data.userId || data.fromId || '',
+        fromId: fbFromId,
+        // Facebook events carry no sender name: the saved contact name (alias first), as shown in the chat list
+        fromName: data.fromName || msg.senderName || this.getSavedContactName(data.fbAccountId, fbFromId),
         content: msg.body || '',
         body: msg.body || '',
         attachments: msg.attachments || null,
         isSelf: !!(msg.isSelf || data.isSelf),
         emoji: data.emoji || '',
+        msgType: msg.type || msg.attachments?.attachmentType || '',
         timestamp: Number(msg.timestamp || data.timestamp || msg.timestamp_precise || Date.now()),
-        typeChat: msg.type === 'user' ? 'user' : undefined,
+        // Numeric Facebook group IDs cannot be detected from their shape.
+        // Retain the tri-state discriminator for downstream send actions.
+        typeChat: msg.type === 'user' ? 'user' : msg.type === 'group' ? null : undefined,
+      };
+    }
+    // ── Telegram Bot trigger flattening ────────────────────────────────────
+    if (triggerType.startsWith('tgbot.trigger.')) {
+      const envelope = data.message || data;
+      const msg = envelope.data || data.data || envelope;
+      const content = String(msg.content || data.content || '');
+      // "/donhang 0901…" → {{ $trigger.command }} = donhang, {{ $trigger.args }} = 0901…
+      const { command, args } = parseBotCommand(content);
+      return {
+        command,
+        args,
+        // Member join / leave (tgbot.trigger.memberUpdate) and join requests
+        memberId: data.memberId || (triggerType === 'tgbot.trigger.joinRequest' ? data.fromId || '' : ''),
+        memberName: data.memberName || (triggerType === 'tgbot.trigger.joinRequest' ? data.fromName || '' : ''),
+        memberUsername: data.memberUsername || '',
+        isBot: !!data.isBot,
+        accountId: data.accountId || data.zaloId || '',
+        chatId: data.chatId || envelope.threadId || data.threadId || msg.idTo || '',
+        threadId: data.chatId || envelope.threadId || data.threadId || msg.idTo || '',
+        fromId: data.fromId || msg.uidFrom || '',
+        fromName: data.fromName || msg.dName || '',
+        content,
+        body: content,
+        messageId: data.messageId || msg.msgId || '',
+        callbackQueryId: data.callbackQueryId || '',
+        callbackData: data.callbackData || '',
+        isSelf: !!(data.isSelf || envelope.isSelf || msg.isSelf),
+        channel: 'telegram_bot',
+        timestamp: Number(msg.ts || data.timestamp || Date.now()),
+        eventType: data.eventType || '',
+        chatTitle: data.chatTitle || '',
+        chatType: data.chatType || '',
+        actorId: data.actorId || '',
+        actorName: data.actorName || '',
       };
     }
     // ── Telegram trigger flattening ─────────────────────────────────────────
+    if (triggerType === 'tg.trigger.groupEvent') {
+      // { zaloId, channel, groupId, eventType: member_join | member_leave, data: { updateMembers: [{ id, dName }] }, systemText }
+      const members: any[] = Array.isArray(data?.data?.updateMembers) ? data.data.updateMembers : [];
+      const chatId = String(data.groupId || data.threadId || '');
+      return {
+        accountId: data.zaloId || data.accountId || '',
+        chatId,
+        threadId: chatId,
+        groupId: chatId,
+        eventType: data.eventType || '',
+        // The member who joined / left (the first one when several were added at once)
+        fromId: String(members[0]?.id || ''),
+        fromName: String(members[0]?.dName || ''),
+        memberIds: members.map((m: any) => String(m?.id || '')).filter(Boolean).join(','),
+        memberNames: members.map((m: any) => String(m?.dName || '')).filter(Boolean).join(', '),
+        content: data.systemText || '',
+        systemText: data.systemText || '',
+        isGroup: true,
+        channel: 'telegram_user',
+        timestamp: Number(data.timestamp || Date.now()),
+      };
+    }
     if (triggerType === 'tg.trigger.message' || triggerType.startsWith('tg.trigger.')) {
       const envelope = data.message || data;
       const msg = envelope.data || data.data || envelope;
       const ch = data.channel || envelope.channel || msg.channel || '';
       const content = msg.preview || msg.content || msg.text || data.content || '';
+      const accountId = data.zaloId || data.accountId || '';
+      const fromId = msg.fromId || msg.senderId || msg.uidFrom || data.fromId || '';
       return {
-        accountId:  data.zaloId || data.accountId || '',
+        accountId,
         chatId:     data.threadId || envelope.threadId || msg.threadId || msg.chatId || '',
-        fromId:     msg.fromId || msg.senderId || msg.uidFrom || data.fromId || '',
+        fromId,
         fromName:   msg.fromName || msg.senderName || msg.dName || data.fromName || '',
+        ...(triggerType === 'tg.trigger.message'
+          ? { fromPhone: data.fromPhone || msg.fromPhone || this.getSavedContactPhone(accountId, fromId, true) }
+          : {}),
         content,
         body:       content,
         caption:    msg.content || msg.text || data.content || '',
@@ -1158,7 +2237,66 @@ class WorkflowEngineService {
     return { ...data };
   }
 
+  /**
+   * {{ $trigger.fromPhone }}: the sender's saved phone number, contacts.phone (Zalo friends with a number, numbers entered in Conversation info /
+   * CRM); Telegram adds the number from telegram_peers (contacts that shared their number). Missing → '' and POS lookup nodes
+   * that use this variable will not look up (posLookupGuard).
+   */
+  /** {{ $trigger.fromName }} for channels whose events carry no name (Facebook): the contact's alias, else its display name. */
+  private getSavedContactName(accountId: unknown, contactId: unknown): string {
+    const owner = String(accountId ?? '').trim();
+    const id = String(contactId ?? '').trim();
+    if (!owner || !id) return '';
+    try {
+      const contact: any = DatabaseService.getInstance().getContactById(owner, id);
+      return String(contact?.alias || contact?.display_name || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  private getSavedContactPhone(accountId: unknown, contactId: unknown, telegram = false): string {
+    const owner = String(accountId ?? '').trim();
+    const id = String(contactId ?? '').trim();
+    if (!owner || !id) return '';
+    try {
+      const db = DatabaseService.getInstance();
+      const saved = vietnamLocalPhone(db.getContactById(owner, id)?.phone);
+      if (saved || !telegram) return saved;
+      return vietnamLocalPhone(db.getTelegramPeer(owner, id)?.phone);
+    } catch {
+      return '';
+    }
+  }
+
   // ─── Node Executor ────────────────────────────────────────────────────────
+
+  /** Dry-run: produce a mock output for a side-effect node without touching any real service. */
+  private simulateNode(node: WorkflowNode, cfg: Record<string, any>, ctx: ExecutionContext): Record<string, any> {
+    const type = node.type;
+    if (type === 'logic.wait') {
+      return { simulated: true, waited: Number(cfg.delayMs ?? (Number(cfg.delaySeconds || 1) * 1000)) };
+    }
+    if (type === 'output.log') {
+      return { simulated: true, logged: outboundText(cfg) || cfg.message };
+    }
+    if (type === 'ai.generateText') {
+      const prompt = String(cfg.prompt || '').replace(/\s+/g, ' ').slice(0, 80);
+      return { simulated: true, result: tr('[AI mô phỏng — trả lời cho: "{{prompt}}"]', { prompt }), model: 'simulate' };
+    }
+    if (type === 'ai.classify') {
+      return { simulated: true, category: 'khác', input: String(cfg.input || '').slice(0, 80) };
+    }
+    if (type === 'output.httpRequest') {
+      return { simulated: true, status: 200, data: { simulated: true }, _simulated: true };
+    }
+    // send nodes + everything else with a side effect (sheets, notify, integrations, forEachContact…)
+    return {
+      simulated: true,
+      message: outboundText(cfg),
+      threadId: String(cfg.threadId || cfg.chatId || cfg.threadIds || ''),
+    };
+  }
 
   private async executeNode(
     node: WorkflowNode,
@@ -1166,6 +2304,14 @@ class WorkflowEngineService {
     ctx: ExecutionContext,
     _wf: Workflow
   ): Promise<Record<string, any>> {
+    // POS customer / order lookup with an empty phone number and order code: the API is not called (some platforms return an unfiltered list
+    // → the workflow would reply with someone else's order / customer, see posLookupGuard.ts.
+    const posLookup = posLookupNode(node.type);
+    if (posLookup && !posLookupQuery(posLookup.kind, cfg)) {
+      Logger.info(`[WorkflowEngine] ${node.type}: SĐT / mã đơn trống → không tra cứu (workflow "${ctx._wfName}")`);
+      return refusedPosLookup(posLookup.kind);
+    }
+
     switch (node.type) {
 
       // ── Trigger nodes (just pass-through - already matched) ──────────────
@@ -1178,11 +2324,71 @@ class WorkflowEngineService {
       case 'trigger.manual':
       case 'trigger.labelAssigned':
       case 'trigger.webhook':
+      case 'trigger.api':
+      case 'tgbot.trigger.message':
+      case 'tgbot.trigger.command':
+      case 'tgbot.trigger.join':
+      case 'tgbot.trigger.callback':
+      case 'tgbot.trigger.editedMessage':
+      case 'tgbot.trigger.joinRequest':
+      case 'tgbot.trigger.memberUpdate':
         return { ...ctx.trigger };
 
+      case 'action.forwardCrossChannel': {
+        const sourceAccountId = String(cfg.sourceAccountId || ctx.trigger?.accountId || ctx.trigger?.zaloId || ctx.trigger?.fbAccountId || ctx.pageId || '');
+        const sourceChannel = String(cfg.sourceChannel || this.getAccountChannel(sourceAccountId) || ctx.trigger?.channel || '');
+        const targetAccountId = String(cfg.targetAccountId || '');
+        const targetChannel = String(cfg.targetChannel || '');
+        const targetChatId = String(cfg.targetChatId || '');
+        const messageId = String(cfg.messageId || ctx.trigger?.messageId || ctx.trigger?.msgId || '');
+        if (!sourceAccountId || !sourceChannel) throw new Error('[action.forwardCrossChannel] source account/channel required');
+        if (!targetAccountId || !targetChannel || !targetChatId) throw new Error('[action.forwardCrossChannel] target channel, account and chat required');
+
+        let sourceMessage: any = null;
+        if (messageId) {
+          try { sourceMessage = DatabaseService.getInstance().getMessageById(sourceAccountId, messageId); } catch {}
+        }
+        // Media is persisted first, but its local download completes asynchronously.
+        // Do not silently downgrade a just-arrived image/video/file to its caption.
+        if (messageId && !this.getForwardMediaPath(sourceMessage) && this.isForwardMedia(sourceMessage, ctx.trigger)) {
+          sourceMessage = await this.waitForForwardMedia(sourceAccountId, messageId, sourceMessage);
+        }
+
+        const text = this.getForwardText(sourceMessage?.content ?? ctx.trigger?.content ?? '');
+        const mediaPath = this.getForwardMediaPath(sourceMessage);
+        const mediaType = String(sourceMessage?.msg_type || sourceMessage?.type || ctx.trigger?.msgType || '');
+        const targetThreadType = this.resolveForwardTargetThreadType(targetChannel, cfg);
+        const sourceIsMedia = this.isForwardMedia(sourceMessage, ctx.trigger);
+        let nativeForwarded = false;
+
+        if (mediaPath) {
+          const mediaResult = await this.sendForwardMedia(targetChannel, targetAccountId, targetChatId, mediaPath, mediaType, targetThreadType);
+          if (!mediaResult.success) throw new Error(mediaResult.error || tr('Không gửi được media chuyển tiếp'));
+        } else if (messageId && sourceChannel === targetChannel && sourceAccountId === targetAccountId && (sourceIsMedia || !text)) {
+          const sourceChatId = String(cfg.sourceChatId || ctx.trigger?.chatId || ctx.trigger?.threadId || sourceMessage?.thread_id || '');
+          if (!sourceChatId) throw new Error('[action.forwardCrossChannel] sourceChatId required for native forward');
+          const nativeResult = await this.forwardNativeMessage(sourceChannel, sourceAccountId, sourceChatId, targetChatId, messageId, sourceMessage);
+          if (!nativeResult.success) throw new Error(nativeResult.error || tr('Không thể chuyển tiếp tin gốc'));
+          nativeForwarded = true;
+        } else if (sourceIsMedia) {
+          throw new Error(tr('Tệp nguồn chưa tải xong trong 30 giây; không thể chuyển sang kênh hoặc tài khoản khác'));
+        } else if (!text) {
+          throw new Error(tr('Tin nguồn không có nội dung để chuyển tiếp'));
+        }
+
+        // Captions and the optional compose text deliberately travel as separate
+        // messages, matching the chat forward modal and never replacing media.
+        const texts = [nativeForwarded ? '' : text, String(cfg.companionText || '')].map(value => value.trim()).filter(Boolean);
+        for (const item of texts) {
+          const result = await this.sendForwardText(targetChannel, targetAccountId, targetChatId, item, targetThreadType);
+          if (!result.success) throw new Error(result.error || tr('Không gửi được nội dung chuyển tiếp'));
+        }
+        return { success: true, sourceAccountId, targetAccountId, targetChannel, mediaSent: !!mediaPath || nativeForwarded, textMessagesSent: texts.length };
+      }
+
       // ── Zalo Actions ─────────────────────────────────────────────────────
-      case 'zalo.sendMessage': return this.enqueueSend(cfg, ctx, async () => {
-        const api = this.getApi(ctx.pageId);
+      case 'zalo.sendMessage': {
+        this.getApi(ctx.pageId); // not connected → the node fails immediately, as before
         const threadType = Number(cfg.threadType) === 1 ? 1 : 0;   // guard NaN → 0
         const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
         const continueOnError = cfg.continueOnError === true;
@@ -1190,11 +2396,14 @@ class WorkflowEngineService {
 
         // ─── Structured AI response handling ─────────────────────────────
         // Detect AI structured JSON: [{type:"text",content:"..."}, {type:"image",content:["url",...]}]
+        if (!targetThreadIds.length) return this.noRecipientsOutput(cfg, node.type);
         const segments = parseStructuredResponse(cfg.message);
         if (segments) {
           Logger.info(`[WorkflowEngine] Structured AI response: ${segments.length} segments`);
           let lastMsgId = '';
-          for (const tid of targetThreadIds) {
+          const tally = newSendTally();
+          await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
+            const api = this.getApi(ctx.pageId);
             try {
               for (let i = 0; i < segments.length; i++) {
                 const seg = segments[i];
@@ -1228,38 +2437,42 @@ class WorkflowEngineService {
                   }
                 }
               }
+              tally.sent++;
             } catch (err: any) {
               Logger.warn(`[WorkflowEngine] sendMessage to ${tid} failed: ${err.message}`);
+              tally.failed++;
+              tally.lastError = err.message;
               if (!continueOnError) throw err;
             }
-          }
-          return { msgId: lastMsgId, success: true, structured: true, segmentCount: segments.length };
+          });
+          tally.lastMsgId = lastMsgId;
+          return this.sendTallyOutput(tally, targetThreadIds.length, { structured: true, segmentCount: segments.length });
         }
 
-        // ─── Plain text: loop qua nhiều thread ────────────────────────────
-        let lastResult: any = { success: false, error: 'Không gửi được đến hội thoại nào' };
-        for (const tid of targetThreadIds) {
+        // ─── Plain text: loop over several threads ────────────────────────────
+        if (!String(cfg.message ?? '').trim()) throw new Error(tr('[zalo.sendMessage] Nội dung tin nhắn đang trống'));
+        const tally = newSendTally();
+        await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
+          const api = this.getApi(ctx.pageId);
           try {
             const result = await api.sendMessage({ msg: cfg.message }, tid, threadType);
-            lastResult = result;
+            tally.sent++;
+            tally.lastMsgId = (result as any)?.message?.msgId || tally.lastMsgId;
             Logger.log(`[WorkflowEngine] zalo.sendMessage to ${tid}: success=true, msgId=${(result as any)?.message?.msgId}`);
           } catch (err: any) {
             Logger.warn(`[WorkflowEngine] zalo.sendMessage to ${tid} failed: ${err.message}`);
-            lastResult = { success: false, error: err.message };
+            tally.failed++;
+            tally.lastError = err.message;
             if (!continueOnError) throw err;
           }
-        }
-        return {
-          msgId: (lastResult as any)?.message?.msgId || '',
-          success: true,
-          _targetCount: targetThreadIds.length,
-        };
-      });
+        });
+        return this.sendTallyOutput(tally, targetThreadIds.length);
+      }
 
       case 'zalo.sendTyping': {
-        // Gửi sự kiện "đang gõ" rồi chờ delay trước khi bước tiếp theo chạy.
-        // Mục đích: đặt thẻ này TRƯỚC zalo.sendMessage để tạo hiệu ứng tự nhiên.
-        //   threadType 0 = DM (cần destType=3), 1 = Group (không cần destType)
+        // Send the "đang gõ" (typing) event, then wait for the delay before the next step runs.
+        // Purpose: send this indicator BEFORE zalo.sendMessage so it looks natural.
+        //   threadType 0 = DM (needs destType=3), 1 = Group (no destType needed)
         const api = this.getApi(ctx.pageId);
         const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
         const destType   = threadType === 0 ? 3 : undefined; // DestType.User=3
@@ -1273,66 +2486,166 @@ class WorkflowEngineService {
         return { success: true, delayMs };
       }
 
-      case 'zalo.sendImage': return this.enqueueSend(cfg, ctx, async () => {
-        const api = this.getApi(ctx.pageId);
+      case 'zalo.sendImage': {
+        this.getApi(ctx.pageId); // not connected → the node fails immediately, as before
         const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
         const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
         const continueOnError = cfg.continueOnError === true;
-        let lastResult: any = { success: false, error: 'Không gửi được ảnh đến hội thoại nào' };
-        for (const tid of targetThreadIds) {
+        if (!targetThreadIds.length) return this.noRecipientsOutput(cfg, node.type);
+        if (!String(cfg.filePath || '').trim()) throw new Error(tr('[zalo.sendImage] Chưa chọn ảnh cần gửi'));
+        const tally = newSendTally();
+        await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
+          const api = this.getApi(ctx.pageId);
           try {
             const result = await api.sendMessage({ msg: cfg.message || '', attachments: [cfg.filePath] }, tid, threadType);
-            lastResult = result;
+            tally.sent++;
+            tally.lastMsgId = (result as any)?.attachment?.[0]?.msgId || tally.lastMsgId;
             Logger.log(`[WorkflowEngine] zalo.sendImage to ${tid}: success=true`);
           } catch (err: any) {
             Logger.warn(`[WorkflowEngine] zalo.sendImage to ${tid} failed: ${err.message}`);
-            lastResult = { success: false, error: err.message };
+            tally.failed++;
+            tally.lastError = err.message;
             if (!continueOnError) throw err;
           }
-        }
-        return {
-          msgId: (lastResult as any)?.attachment?.[0]?.msgId || '',
-          success: true,
-          _targetCount: targetThreadIds.length,
-        };
-      });
+        });
+        return this.sendTallyOutput(tally, targetThreadIds.length);
+      }
 
-      case 'zalo.sendFile': return this.enqueueSend(cfg, ctx, async () => {
-        const api = this.getApi(ctx.pageId);
+      case 'zalo.sendFile': {
+        this.getApi(ctx.pageId); // not connected → the node fails immediately, as before
         const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
         const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
         const continueOnError = cfg.continueOnError === true;
-        let lastResult: any = { success: false, error: 'Không gửi được file đến hội thoại nào' };
-        for (const tid of targetThreadIds) {
+        if (!targetThreadIds.length) return this.noRecipientsOutput(cfg, node.type);
+        if (!String(cfg.filePath || '').trim()) throw new Error(tr('[zalo.sendFile] Chưa chọn file cần gửi'));
+        const tally = newSendTally();
+        await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
+          const api = this.getApi(ctx.pageId);
           try {
-            const result = await api.sendMessage({ msg: '', attachments: [cfg.filePath] }, tid, threadType);
-            lastResult = result;
+            await api.sendMessage({ msg: '', attachments: [cfg.filePath] }, tid, threadType);
+            tally.sent++;
             Logger.log(`[WorkflowEngine] zalo.sendFile to ${tid}: success=true`);
           } catch (err: any) {
             Logger.warn(`[WorkflowEngine] zalo.sendFile to ${tid} failed: ${err.message}`);
-            lastResult = { success: false, error: err.message };
+            tally.failed++;
+            tally.lastError = err.message;
             if (!continueOnError) throw err;
           }
-        }
-        return {
-          success: true,
-          _targetCount: targetThreadIds.length,
-        };
-      });
+        });
+        return this.sendTallyOutput(tally, targetThreadIds.length);
+      }
+
+      case 'zalo.sendVoice': {
+        this.getApi(ctx.pageId); // not connected → the node fails immediately, as before
+        const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
+        const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
+        const continueOnError = cfg.continueOnError === true;
+        if (!targetThreadIds.length) return this.noRecipientsOutput(cfg, node.type);
+        const tally = newSendTally();
+        await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
+          const api = this.getApi(ctx.pageId);
+          try {
+            const up = await api.uploadAttachment([cfg.filePath], tid, threadType);
+            const resp = Array.isArray(up) ? up[0] : up;
+            const voiceUrl = resp?.fileUrl || '';
+            if (!voiceUrl) throw new Error(tr('Tải tin thoại lên Zalo thất bại'));
+            await api.sendVoice({ voiceUrl }, tid, threadType);
+            tally.sent++;
+          } catch (err: any) {
+            Logger.warn(`[WorkflowEngine] zalo.sendVoice to ${tid} failed: ${err.message}`);
+            tally.failed++;
+            tally.lastError = err.message;
+            if (!continueOnError) throw err;
+          }
+        });
+        return this.sendTallyOutput(tally, targetThreadIds.length);
+      }
+
+      case 'zalo.sendVideo': {
+        this.getApi(ctx.pageId); // not connected → the node fails immediately, as before
+        const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
+        const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
+        const continueOnError = cfg.continueOnError === true;
+        if (!targetThreadIds.length) return this.noRecipientsOutput(cfg, node.type);
+        const tally = newSendTally();
+        await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
+          const api = this.getApi(ctx.pageId);
+          try {
+            const up = await api.uploadAttachment([cfg.filePath], tid, threadType);
+            const resp = Array.isArray(up) ? up[0] : up;
+            const videoUrl = resp?.fileUrl || '';
+            if (!videoUrl) throw new Error(tr('Tải video lên Zalo thất bại'));
+            await api.sendVideo({ videoUrl, thumbnailUrl: videoUrl }, tid, threadType);
+            tally.sent++;
+          } catch (err: any) {
+            Logger.warn(`[WorkflowEngine] zalo.sendVideo to ${tid} failed: ${err.message}`);
+            tally.failed++;
+            tally.lastError = err.message;
+            if (!continueOnError) throw err;
+          }
+        });
+        return this.sendTallyOutput(tally, targetThreadIds.length);
+      }
+
+      case 'zalo.sendSticker': {
+        const lookupApi = this.getApi(ctx.pageId);
+        const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
+        const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
+        const stickerId = Number(cfg.stickerId);
+        if (!stickerId) throw new Error('[zalo.sendSticker] stickerId required');
+        const stickersDetail = await lookupApi.getStickersDetail(stickerId);
+        if (!stickersDetail || stickersDetail.length === 0) throw new Error(tr('Không tìm thấy sticker'));
+        const continueOnError = cfg.continueOnError === true;
+        if (!targetThreadIds.length) return this.noRecipientsOutput(cfg, node.type);
+        const tally = newSendTally();
+        await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
+          const api = this.getApi(ctx.pageId);
+          try {
+            await api.sendSticker(stickersDetail[0], tid, threadType);
+            tally.sent++;
+          } catch (err: any) {
+            Logger.warn(`[WorkflowEngine] zalo.sendSticker to ${tid} failed: ${err.message}`);
+            tally.failed++;
+            tally.lastError = err.message;
+            if (!continueOnError) throw err;
+          }
+        });
+        return this.sendTallyOutput(tally, targetThreadIds.length);
+      }
 
       case 'zalo.findUser': {
+        // zca-js 2.x: findUser(phone) → UserBasic { uid, display_name, zalo_name, avatar, … } (no `data` wrapper)
         const api = this.getApi(ctx.pageId);
-        const result: any = await api.findUser(cfg.phone);
+        const phone = String(cfg.phone || '').trim();
+        if (!phone) throw new Error(tr('[zalo.findUser] Thiếu số điện thoại'));
+        const result: any = await api.findUser(phone);
+        const user = result?.data && typeof result.data === 'object' ? result.data : (result || {});
+        const userId = String(user.uid || user.userId || '');
         return {
-          userId: result?.data?.uid || '', displayName: result?.data?.displayName || '',
-          avatar: result?.data?.avatar || '', isFriend: !!(result?.data?.isFriend),
+          userId,
+          displayName: user.display_name || user.displayName || user.zalo_name || user.zaloName || '',
+          avatar: user.avatar || '',
+          gender: user.gender ?? '',
+          isFriend: !!(user.isFr ?? user.isFriend),
+          found: !!userId,
         };
       }
 
       case 'zalo.getUserInfo': {
+        // zca-js 2.x: getUserInfo(userId) → { changed_profiles: { [uid]: profile }, unchanged_profiles, … }
         const api = this.getApi(ctx.pageId);
-        const result: any = await api.getUserInfo({ userId: cfg.userId } as any);
-        return result?.data || {};
+        const userId = String(cfg.userId || ctx.trigger?.fromId || '').trim();
+        if (!userId) throw new Error(tr('[zalo.getUserInfo] Thiếu User ID'));
+        const result: any = await api.getUserInfo(userId);
+        const profiles = result?.changed_profiles || result?.data?.changed_profiles || {};
+        const profile = profiles[userId] || profiles[`${userId}_0`] || Object.values(profiles)[0] || {};
+        return {
+          ...profile,
+          userId: String(profile.userId || profile.uid || userId),
+          displayName: profile.displayName || profile.zaloName || profile.display_name || '',
+          avatar: profile.avatar || '',
+          found: Object.keys(profile).length > 0,
+        };
       }
 
       case 'zalo.acceptFriendRequest': {
@@ -1354,29 +2667,53 @@ class WorkflowEngineService {
       }
 
       case 'zalo.addToGroup': {
+        // zca-js 2.x: addUserToGroup(memberId | memberId[], groupId)
         const api = this.getApi(ctx.pageId);
-        await api.addUserToGroup({ groupId: cfg.groupId, members: [cfg.userId] } as any);
-        return { success: true };
+        const userIds = parseIdList(String(cfg.userId || ''));
+        if (!userIds.length) throw new Error(tr('[zalo.addToGroup] Thiếu User ID'));
+        if (!cfg.groupId) throw new Error(tr('[zalo.addToGroup] Thiếu nhóm'));
+        const result: any = await api.addUserToGroup(userIds.length === 1 ? userIds[0] : userIds, String(cfg.groupId));
+        const failed: string[] = Array.isArray(result?.errorMembers) ? result.errorMembers.map(String) : [];
+        if (failed.length && failed.length === userIds.length) throw new Error(tr('Zalo không thêm được thành viên vào nhóm'));
+        return { success: true, addedCount: userIds.length - failed.length, failedIds: failed };
       }
 
       case 'zalo.removeFromGroup': {
+        // zca-js 2.x: removeUserFromGroup(memberId | memberId[], groupId)
         const api = this.getApi(ctx.pageId);
-        await api.removeUserFromGroup({ groupId: cfg.groupId, members: [cfg.userId] } as any);
-        return { success: true };
+        const userIds = parseIdList(String(cfg.userId || ''));
+        if (!userIds.length) throw new Error(tr('[zalo.removeFromGroup] Thiếu User ID'));
+        if (!cfg.groupId) throw new Error(tr('[zalo.removeFromGroup] Thiếu nhóm'));
+        await api.removeUserFromGroup(userIds.length === 1 ? userIds[0] : userIds, String(cfg.groupId));
+        return { success: true, removedCount: userIds.length };
       }
 
       case 'zalo.undoMessage': {
+        // zca-js 2.x: undo({ msgId, cliMsgId }, threadId, type). cliMsgId comes from the trigger or the stored message.
         const api = this.getApi(ctx.pageId);
-        const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
-        await api.undo({ msgId: cfg.msgId, threadId: cfg.threadId, threadType } as any);
-        return { success: true };
+        const msgId = String(cfg.msgId || '').trim();
+        if (!msgId) throw new Error(tr('[zalo.undoMessage] Thiếu ID tin nhắn'));
+        const accountId = ctx.trigger?.zaloId || ctx.pageId;
+        const stored: any = (() => { try { return DatabaseService.getInstance().getMessageById(accountId, msgId, cfg.threadId || undefined); } catch { return undefined; } })();
+        const threadId = String(cfg.threadId || stored?.thread_id || ctx.trigger?.threadId || '').trim();
+        if (!threadId) throw new Error(tr('[zalo.undoMessage] Thiếu ID hội thoại'));
+        const threadType = Number(cfg.threadType ?? stored?.thread_type ?? 0) === 1 ? 1 : 0;
+        const cliMsgId = String(cfg.cliMsgId || (msgId === String(ctx.trigger?.msgId || '') ? ctx.trigger?.cliMsgId : '') || stored?.cli_msg_id || '').trim();
+        if (!cliMsgId) throw new Error(tr('[zalo.undoMessage] Không tìm thấy Client Message ID của tin nhắn (tin chưa có trong máy)'));
+        await api.undo({ msgId, cliMsgId }, threadId, threadType);
+        return { success: true, msgId, threadId };
       }
 
       case 'zalo.setMute': {
+        // zca-js 2.x: setMute({ duration (seconds, -1 = forever), action: 1 = mute | 3 = unmute }, threadId, type)
         const api = this.getApi(ctx.pageId);
         const threadType = Number(cfg.threadType) === 1 ? 1 : 0;
-        await api.setMute(cfg.threadId, threadType, cfg.duration ?? 0, cfg.action === 'mute' ? 1 : 0);
-        return { success: true };
+        const threadId = String(cfg.threadId || ctx.trigger?.threadId || '').trim();
+        if (!threadId) throw new Error(tr('[zalo.setMute] Thiếu ID hội thoại'));
+        const mute = cfg.action !== 'unmute';
+        const seconds = Number(cfg.duration ?? 0);
+        await api.setMute(mute ? { action: 1, duration: seconds > 0 ? seconds : -1 } : { action: 3 }, threadId, threadType);
+        return { success: true, action: mute ? 'mute' : 'unmute', threadId };
       }
 
       case 'zalo.getMessageHistory': {
@@ -1396,64 +2733,104 @@ class WorkflowEngineService {
         const threadId = cfg.toThreadId;
         if (!threadId) throw new Error('[zalo.forwardMessage] toThreadId required');
 
-        const message = cfg.message || ctx.trigger?.content || '';
-        const msgId = cfg.msgId || ctx.trigger?.msgId || '';
+        const msgId = String(cfg.msgId || ctx.trigger?.msgId || '');
+        const accountId = ctx.trigger?.zaloId || ctx.pageId;
 
-        // Tra DB lấy local_paths + msg_type từ tin nhắn gốc (giống chat sendOneForward)
-        let localPaths: Record<string, string> = {};
-        let dbMsgType = '';
-        const triggerZaloId = ctx.trigger?.zaloId || ctx.pageId;
-        if (msgId && triggerZaloId) {
-          try {
-            const stored = DatabaseService.getInstance().getMessageById(triggerZaloId, msgId);
-            if (stored) {
-              dbMsgType = stored.msg_type || '';
-              if (stored.local_paths) {
-                const parsed = typeof stored.local_paths === 'string'
-                  ? JSON.parse(stored.local_paths)
-                  : stored.local_paths;
-                if (parsed && typeof parsed === 'object') localPaths = parsed;
-              }
-            }
-          } catch {}
+        // The original message from the DB (same source as "Chuyển tiếp đa kênh"): media is downloaded asynchronously, so a
+        // just-received photo / video / file waits for its local copy instead of going out as the raw attachment JSON.
+        let stored: any = null;
+        if (msgId && accountId) {
+          try { stored = DatabaseService.getInstance().getMessageById(accountId, msgId); } catch {}
         }
+        const storedType = String(stored?.msg_type || ctx.trigger?.msgType || '');
+        const isMedia = this.isForwardMedia(stored, ctx.trigger) || isZaloMediaType(storedType);
+        if (msgId && isMedia && !this.getForwardMediaPath(stored)) stored = await this.waitForForwardMedia(accountId, msgId, stored);
+        const mediaPath = this.getForwardMediaPath(stored);
 
-        // Ưu tiên gửi media (ảnh/file/video) trước - giống sendOneForward
-        const mediaPath = localPaths.file || localPaths.video || localPaths.main || localPaths.hd || '';
+        // Text: what the node sets, otherwise the readable text of the message (link card → its address, never raw JSON)
+        const rawContent = stored?.content ?? ctx.trigger?.content ?? '';
+        const message = String(cfg.message || '').trim() || this.getForwardText(rawContent) || zaloLinkText(rawContent);
+
         if (mediaPath) {
-          // Gửi media + text (caption) trong 1 lần
+          // Media + text (caption) in one call, as in chat forwarding
           await api.sendMessage({ msg: message, attachments: [mediaPath] }, threadId, threadType);
+        } else if (isMedia) {
+          throw new Error(tr('Tệp nguồn chưa tải xong trong 30 giây; không thể chuyển tiếp'));
         } else if (message) {
-          // Chỉ có text
           await api.sendMessage({ msg: message, attachments: [] }, threadId, threadType);
         } else {
-          throw new Error('[zalo.forwardMessage] Missing message content');
+          throw new Error(tr('Tin nguồn không có nội dung để chuyển tiếp'));
         }
 
-        return { success: true, msgId };
+        return { success: true, msgId, mediaSent: !!mediaPath };
       }
 
       case 'zalo.createPoll': {
+        // zca-js 2.x: createPoll({ question, options, expiredTime (ms, 0 = none), allowMultiChoices }, groupId)
         const api = this.getApi(ctx.pageId);
         const options = String(cfg.options || '').split('\n').map((s: string) => s.trim()).filter(Boolean);
-        await api.createPoll({
-          groupId: cfg.groupId,
-          question: cfg.question,
+        if (!cfg.groupId) throw new Error(tr('[zalo.createPoll] Thiếu nhóm'));
+        if (!String(cfg.question || '').trim()) throw new Error(tr('[zalo.createPoll] Thiếu câu hỏi'));
+        if (options.length < 2) throw new Error(tr('[zalo.createPoll] Cần ít nhất 2 lựa chọn'));
+        const seconds = Math.max(0, Number(cfg.expireTime ?? 0) || 0);
+        const poll: any = await api.createPoll({
+          question: String(cfg.question),
           options,
-          allowMultiVote: !!cfg.allowMultiple,
-          expiredTime: Number(cfg.expireTime ?? 0),
-        } as any);
-        return { success: true };
+          expiredTime: seconds > 0 ? Date.now() + seconds * 1000 : 0,
+          allowMultiChoices: !!cfg.allowMultiple,
+        }, String(cfg.groupId));
+        return { success: true, pollId: poll?.poll_id ?? poll?.pollId ?? '' };
       }
 
       case 'zalo.addReaction': {
         const api = this.getApi(ctx.pageId);
-        await api.addReaction({ msgId: cfg.msgId, clientMsgId: cfg.clientMsgId || '' } as any, Number(cfg.reactionType ?? 1));
-        return { success: true };
+        const reaction = resolveZaloWorkflowReaction(cfg.reactionType ?? 'LIKE');
+        if (!reaction) {
+          throw new Error(tr('[zalo.addReaction] Reaction không hợp lệ'));
+        }
+
+        const msgId = String(cfg.msgId || ctx.trigger?.msgId || '').trim();
+        // zca-js needs both the server message ID and the original client
+        // message ID. For received messages those two IDs may be different.
+        // Falling back to msgId makes the API accept the request in some cases,
+        // but Zalo then silently does not apply the reaction.
+        const configuredThreadId = String(cfg.threadId || '').trim();
+        const triggerThreadId = String(ctx.trigger?.threadId || '').trim();
+        const storedMessage = msgId
+          ? DatabaseService.getInstance().getMessageById(
+            ctx.trigger?.zaloId || ctx.pageId,
+            msgId,
+            configuredThreadId || triggerThreadId || undefined,
+          )
+          : undefined;
+        const threadId = configuredThreadId || triggerThreadId || String(storedMessage?.thread_id || '').trim();
+        const configuredThreadType = cfg.threadType !== undefined && cfg.threadType !== ''
+          ? cfg.threadType
+          : undefined;
+        const triggerThreadType = ctx.trigger?.threadType !== undefined && ctx.trigger?.threadType !== ''
+          ? ctx.trigger.threadType
+          : undefined;
+        const threadType = Number(configuredThreadType ?? triggerThreadType ?? storedMessage?.thread_type ?? 0) === 1 ? 1 : 0;
+        const cliMsgId = String(
+          cfg.clientMsgId || ctx.trigger?.cliMsgId || storedMessage?.cli_msg_id || msgId,
+        ).trim();
+        if (!msgId) throw new Error(tr('[zalo.addReaction] Thiếu ID tin nhắn'));
+        if (!threadId) throw new Error(tr('[zalo.addReaction] Thiếu ID hội thoại'));
+        if (!cliMsgId) throw new Error(tr('[zalo.addReaction] Thiếu Client Message ID của tin nhắn'));
+
+        await api.addReaction(reaction, {
+          data: {
+            msgId,
+            cliMsgId,
+          },
+          threadId,
+          type: threadType,
+        } as any);
+        return { success: true, msgId, cliMsgId, reaction };
       }
 
       case 'zalo.assignLabel': {
-        // Giải mã labelIds: mảng "source:id" (new) hoặc fallback về labelId/labelSource cũ
+        // Decode labelIds: an array of "source:id" (new), or fall back to the old labelId/labelSource
         const rawIds: string[] = Array.isArray(cfg.labelIds) && cfg.labelIds.length > 0
           ? cfg.labelIds
           : (cfg.labelId ? [`${cfg.labelSource || 'local'}:${cfg.labelId}`] : []);
@@ -1468,7 +2845,7 @@ class WorkflowEngineService {
           }
           return { success: true, source: 'local', labelIds: localIds, threadId: cfg.threadId };
         } else {
-          // Zalo: chỉ gắn 1 nhãn / hội thoại
+          // Zalo: only one label per conversation
           const api = this.getApi(ctx.pageId);
           const zaloEntry = rawIds.find(v => typeof v === 'string' && v.startsWith('zalo:')) || rawIds[0] || '';
           const zaloRawId = typeof zaloEntry === 'string' && zaloEntry.includes(':')
@@ -1478,13 +2855,17 @@ class WorkflowEngineService {
           const labelData = labelsRes?.labelData || labelsRes?.data?.labelData || [];
           const version = labelsRes?.version || labelsRes?.data?.version || 0;
           const label = labelData.find((l: any) => String(l.id) === String(zaloRawId));
-          if (label) {
-            const existingMembers = label.memberIds || [];
-            if (!existingMembers.includes(cfg.threadId)) {
-              label.memberIds = [...existingMembers, cfg.threadId];
+          if (!label) throw new Error(tr('[zalo.assignLabel] Không tìm thấy nhãn Zalo đã chọn (có thể đã bị xoá)'));
+          // Zalo keeps one label per conversation: take the conversation out of its other labels first
+          const threadId = String(cfg.threadId);
+          for (const other of labelData) {
+            if (other !== label && Array.isArray(other.memberIds) && other.memberIds.map(String).includes(threadId)) {
+              other.memberIds = other.memberIds.filter((id: any) => String(id) !== threadId);
             }
-            await (api as any).updateLabels({ labelData, version });
           }
+          const existingMembers: any[] = label.memberIds || [];
+          if (!existingMembers.map(String).includes(threadId)) label.memberIds = [...existingMembers, threadId];
+          await (api as any).updateLabels({ labelData, version });
           return { success: true, source: 'zalo', labelId: zaloRawId, threadId: cfg.threadId };
         }
       }
@@ -1504,7 +2885,7 @@ class WorkflowEngineService {
           }
           return { success: true, source: 'local', labelIds: localIds, threadId: cfg.threadId };
         } else {
-          // Zalo: gỡ 1 nhãn / hội thoại
+          // Zalo: remove one label from the conversation
           const api = this.getApi(ctx.pageId);
           const zaloEntry = rawIds.find(v => typeof v === 'string' && v.startsWith('zalo:')) || rawIds[0] || '';
           const zaloRawId = typeof zaloEntry === 'string' && zaloEntry.includes(':')
@@ -1528,35 +2909,18 @@ class WorkflowEngineService {
         if (!friendId) throw new Error('[zalo.changeAliasName] friendId required');
         if (cfg.alias === undefined || cfg.alias === '') throw new Error('[zalo.changeAliasName] alias required');
         const alias = String(cfg.alias);
-        // 1. Gọi API Zalo đổi tên gợi nhớ
+        // 1. Call the Zalo API to change the alias name
         await api.changeFriendAlias(alias, String(friendId));
-        // 2. Cập nhật DB local (giống IPC handler db:setContactAlias)
+        // 2. Update the local DB (same as the db:setContactAlias IPC handler)
         DatabaseService.getInstance().setContactAlias(ctx.pageId, String(friendId), alias);
-        // 3. Broadcast cho nhân viên đang kết nối
+        // 3. Broadcast to the employees who are connected
         EventBroadcaster.emit('db:contactAliasChanged', { ownerZaloId: ctx.pageId, contactId: String(friendId), alias });
         return { success: true, friendId, alias };
       }
 
       // ── Logic Nodes ──────────────────────────────────────────────────────
       case 'logic.if': {
-        const left  = String(cfg.left  ?? '');
-        const right = String(cfg.right ?? '');
-        const op    = cfg.operator ?? 'equals';
-        let result = false;
-        switch (op) {
-          case 'equals':       result = left === right; break;
-          case 'not_equals':   result = left !== right; break;
-          case 'contains':     result = left.includes(right); break;
-          case 'not_contains': result = !left.includes(right); break;
-          case 'starts_with':  result = left.startsWith(right); break;
-          case 'ends_with':    result = left.endsWith(right); break;
-          case 'greater_than': result = this.compareValues(left, right) > 0; break;
-          case 'less_than':    result = this.compareValues(left, right) < 0; break;
-          case 'is_empty':     result = !left || left.trim() === ''; break;
-          case 'not_empty':    result = !!left && left.trim() !== ''; break;
-          case 'regex':
-            try { result = new RegExp(right, 'i').test(left); } catch { result = false; } break;
-        }
+        const result = evaluateCondition(cfg.left, cfg.operator ?? 'equals', cfg.right);
         ctx.variables[`__if_${node.id}`] = result;
         return { result, branch: result ? 'true' : 'false' };
       }
@@ -1564,12 +2928,13 @@ class WorkflowEngineService {
       case 'logic.switch': {
         const val = String(cfg.value ?? '');
         const cases: Array<{ match: string; label: string }> = cfg.cases || [];
-        let matchedHandle = cfg.defaultLabel || 'default';
-        for (const c of cases) {
-          if (String(c.match) === val) { matchedHandle = c.label; break; }
-        }
+        // Exact match first (old behaviour); then ignoring case and surrounding spaces / punctuation, so "Hỏi giá." or
+        // "hỏi giá" from an AI step still reaches the "Hỏi giá" branch
+        const exact = cases.find(c => String(c.match) === val);
+        const loose = exact ? undefined : cases.find(c => looseText(String(c.match)) !== '' && looseText(String(c.match)) === looseText(val));
+        const matchedHandle = (exact || loose)?.label || cfg.defaultLabel || 'default';
         ctx.variables[`__switch_${node.id}`] = matchedHandle;
-        return { value: val, matchedHandle };
+        return { value: val, matchedHandle, matched: !!(exact || loose) };
       }
 
       case 'logic.wait': {
@@ -1584,32 +2949,19 @@ class WorkflowEngineService {
       }
 
       case 'logic.stopIf': {
-        const left  = String(cfg.left  ?? '');
-        const right = String(cfg.right ?? '');
-        const op    = cfg.operator ?? 'equals';
-        let stop = false;
-        switch (op) {
-          case 'equals':       stop = left === right; break;
-          case 'not_equals':   stop = left !== right; break;
-          case 'contains':     stop = left.includes(right); break;
-          case 'not_contains': stop = !left.includes(right); break;
-          case 'starts_with':  stop = left.startsWith(right); break;
-          case 'ends_with':    stop = left.endsWith(right); break;
-          case 'greater_than': stop = this.compareValues(left, right) > 0; break;
-          case 'less_than':    stop = this.compareValues(left, right) < 0; break;
-          case 'is_empty':     stop = !left || left.trim() === ''; break;
-          case 'not_empty':    stop = !!left && left.trim() !== ''; break;
-          case 'regex':
-            try { stop = new RegExp(right, 'i').test(left); } catch { stop = false; } break;
-        }
-        if (stop) throw new Error('__STOP__');
+        if (evaluateCondition(cfg.left, cfg.operator ?? 'equals', cfg.right)) throw new Error('__STOP__');
         return { stopped: false };
       }
 
       case 'logic.forEach': {
-        let arr: any[] = [];
-        try { arr = Array.isArray(cfg.array) ? cfg.array : JSON.parse(cfg.array || '[]'); } catch {}
-        return { items: arr, count: arr.length };
+        // The loop runs in runNodeSequence / runForEachLoop; this node only reads the list.
+        const items = this.resolveForEachItems(node.config?.array, cfg.array, ctx);
+        return { items, count: items.length, processed: Math.min(items.length, forEachItemLimit(node.config?.maxItems)) };
+      }
+
+      case 'logic.forEachContact': {
+        const audience = await this.resolveAudience(cfg, ctx);
+        return { result: JSON.stringify(audience.threadIds), count: audience.threadIds.length, items: audience.items };
       }
 
       // ── Data Nodes ───────────────────────────────────────────────────────
@@ -1626,13 +2978,18 @@ class WorkflowEngineService {
       }
 
       case 'data.dateFormat': {
-        const d = cfg.date ? new Date(cfg.date) : new Date();
+        // A numeric string is a timestamp (seconds or milliseconds), not a date text
+        const raw = String(cfg.date ?? '').trim();
+        const num = /^\d{9,13}$/.test(raw) ? Number(raw) : NaN;
+        const d = !raw ? new Date() : Number.isFinite(num) ? new Date(num < 1e12 ? num * 1000 : num) : new Date(raw);
+        if (Number.isNaN(d.getTime())) throw new Error(tr('[data.dateFormat] Ngày giờ không hợp lệ: {{v1}}', { v1: raw }));
         const opts: Intl.DateTimeFormatOptions = { timeZone: 'Asia/Ho_Chi_Minh' };
         if (cfg.format === 'full') { opts.dateStyle = 'full'; opts.timeStyle = 'short'; }
         else if (cfg.format === 'date') { opts.dateStyle = 'short'; }
         else if (cfg.format === 'time') { opts.timeStyle = 'short'; }
         else { opts.dateStyle = 'short'; opts.timeStyle = 'short'; }
-        return { result: new Intl.DateTimeFormat('vi-VN', opts).format(d), timestamp: d.getTime() };
+        // Text sent to customers: the node's language (Vietnamese by default), never the app's UI language
+        return { result: new Intl.DateTimeFormat(workflowLocale(cfg.locale), opts).format(d), timestamp: d.getTime() };
       }
 
       case 'data.randomPick': {
@@ -1795,18 +3152,20 @@ class WorkflowEngineService {
             }
 
             chatMsgs.push({ role: 'user', content: cfg.prompt });
-            const result = await AIAssistantService.getInstance().chatForWorkflow(cfg.assistantId, chatMsgs);
+            const result = await AIAssistantService.getInstance().chatForWorkflow(cfg.assistantId, chatMsgs, {
+              feature: 'workflow', workflowId: _wf?.id, runId: ctx.runId,
+            });
             Logger.info(`[WorkflowEngine] AI assistant response: success=${!!result.result}, length=${result.result?.length || 0}, preview="${(result.result || '').substring(0, 200)}", tokens=${result.totalTokens}`);
             return { result: result.result, totalTokens: result.totalTokens, model: 'assistant' };
           } catch (e: any) {
-            throw new Error(`Trợ lý AI lỗi: ${e.message}`);
+            throw new Error(tr('Trợ lý AI lỗi: {{message}}', { message: e.message }));
           }
         }
 
         const messages: any[] = [];
         if (cfg.systemPrompt) messages.push({ role: 'system', content: cfg.systemPrompt });
 
-        // ── Chat history (ngữ cảnh cuộc hội thoại) ────────────────────────
+        // ── Chat history (conversation context) ────────────────────────
         if (cfg.chatHistory) {
           try {
             let history: any[] = [];
@@ -1842,91 +3201,11 @@ class WorkflowEngineService {
 
         messages.push({ role: 'user', content: cfg.prompt });
 
-        const platform = cfg.platform || 'openai';
-        const globalAI = AIConfigService.getInstance().getConfig();
-        // Manual workflow AI follows the model saved in Settings → AI dùng
-        // chung. Assistant mode returns earlier and uses its own model.
-        const configuredModel = cfg.model === '__custom__' ? cfg.customModel : cfg.model;
-        const rawModel = cfg.aiConfigMode === 'manual'
-          ? (globalAI.model || configuredModel || 'gpt-5.4-mini')
-          : (configuredModel || globalAI.model || 'gpt-5.4-mini');
-        const model = this.normalizeModelName(rawModel);
-        const apiKey = cfg.apiKey || globalAI.apiKey;
+        const manualAI = this.resolveManualAI(cfg);
         const maxTokens = Number(cfg.maxTokens || 500);
         const temperature = Number(cfg.temperature ?? 0.7);
-
-        if (platform === 'gemini') {
-          // Google Gemini API
-          const geminiContents = this.openaiMessagesToGemini(messages);
-          const res = await axios.post(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${cfg.apiKey}`,
-            {
-              contents: geminiContents,
-              generationConfig: {
-                maxOutputTokens: maxTokens,
-                temperature,
-              },
-            },
-            { headers: { 'Content-Type': 'application/json' }, timeout: 60000 }
-          );
-          const result = res.data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-          const totalTokens = (res.data.usageMetadata?.promptTokenCount || 0) + (res.data.usageMetadata?.candidatesTokenCount || 0);
-          return { result, totalTokens, model };
-        } else if (platform === 'claude') {
-          // Anthropic Claude Messages API
-          const systemText = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
-          const claudeMessages = messages
-            .filter(m => m.role !== 'system')
-            .map(m => ({ role: m.role === 'assistant' ? 'assistant' as const : 'user' as const, content: m.content }));
-          const res = await axios.post(
-            'https://api.anthropic.com/v1/messages',
-            {
-              model,
-              max_tokens: maxTokens,
-              ...(systemText ? { system: systemText } : {}),
-              messages: claudeMessages,
-            },
-            {
-              headers: {
-                'x-api-key': cfg.apiKey,
-                'anthropic-version': '2023-06-01',
-                'Content-Type': 'application/json',
-              },
-              timeout: 60000,
-            }
-          );
-          const result = res.data.content?.[0]?.text?.trim() || '';
-          const totalTokens = (res.data.usage?.input_tokens || 0) + (res.data.usage?.output_tokens || 0);
-          return { result, totalTokens, model };
-        } else {
-          // OpenAI-compatible API (OpenAI, Deepseek, Grok/xAI, Mistral, OpenRouter, Ollama, LM Studio)
-          const apiUrl = this.resolveWorkflowAIUrl(platform, cfg.baseUrl || globalAI.endpoint);
-          const tokenParam = platform === 'openai'
-            ? { max_completion_tokens: maxTokens }
-            : { max_tokens: maxTokens };
-          const res = await axios.post(
-            apiUrl,
-            {
-              model,
-              messages,
-              ...tokenParam,
-              temperature,
-            },
-            {
-              headers: {
-                 Authorization: `Bearer ${apiKey || 'local'}`,
-                'Content-Type': 'application/json',
-              },
-              timeout: this.isLocalPlatform(platform) ? 300000 : 60000,
-            }
-          );
-          const result = res.data.choices?.[0]?.message?.content?.trim() || '';
-          return {
-            result,
-            totalTokens: res.data.usage?.total_tokens || 0,
-            model: res.data.model || model,
-          };
-        }
+        const response = await requestAICompletion({ ...manualAI, messages, maxTokens, temperature });
+        return { result: response.result, totalTokens: response.totalTokens, model: response.model };
       }
 
       case 'ai.classify': {
@@ -1942,87 +3221,55 @@ class WorkflowEngineService {
               { role: 'system', content: systemMsg },
               { role: 'user', content: cfg.input },
             ];
-            const result = await AIAssistantService.getInstance().chat(cfg.assistantId, chatMsgs);
-            const category = (result.result || '').trim();
-            return { category, input: cfg.input };
+            const result = await AIAssistantService.getInstance().chat(cfg.assistantId, chatMsgs, false, undefined, {
+              feature: 'workflow', workflowId: _wf?.id, runId: ctx.runId,
+            });
+            const raw = (result.result || '').trim();
+            const category = matchCategory(raw, categories);
+            return { category: category || raw, matched: !!category, raw, input: cfg.input };
           } catch (e: any) {
-            throw new Error(`Trợ lý AI lỗi: ${e.message}`);
+            throw new Error(tr('Trợ lý AI lỗi: {{message}}', { message: e.message }));
           }
         }
 
-        const platform = cfg.platform || 'openai';
-        const globalAI = AIConfigService.getInstance().getConfig();
-        const configuredModel = cfg.model === '__custom__' ? cfg.customModel : cfg.model;
-        const model = this.normalizeModelName(cfg.aiConfigMode === 'manual'
-          ? (globalAI.model || configuredModel || 'gpt-5.4-mini')
-          : (configuredModel || globalAI.model || 'gpt-5.4-mini'));
-        const apiKey = cfg.apiKey || globalAI.apiKey;
         const classifyMessages = [
           { role: 'system' as const, content: systemMsg },
           { role: 'user' as const, content: cfg.input },
         ];
-
-        if (platform === 'gemini') {
-          const geminiContents = this.openaiMessagesToGemini(classifyMessages);
-          const res = await axios.post(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${cfg.apiKey}`,
-            {
-              contents: geminiContents,
-              generationConfig: { maxOutputTokens: 30, temperature: 0 },
-            },
-            { headers: { 'Content-Type': 'application/json' }, timeout: 15000 }
-          );
-          const category = res.data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-          return { category, input: cfg.input };
-        } else if (platform === 'claude') {
-          // Anthropic Claude Messages API
-          const claudeMessages = classifyMessages
-            .filter(m => m.role !== 'system')
-            .map(m => ({ role: 'user' as const, content: m.content }));
-          const res = await axios.post(
-            'https://api.anthropic.com/v1/messages',
-            {
-              model,
-              max_tokens: 30,
-              system: systemMsg,
-              messages: claudeMessages,
-            },
-            {
-              headers: {
-                'x-api-key': cfg.apiKey,
-                'anthropic-version': '2023-06-01',
-                'Content-Type': 'application/json',
-              },
-              timeout: 15000,
-            }
-          );
-          const category = res.data.content?.[0]?.text?.trim() || '';
-          return { category, input: cfg.input };
-        } else {
-          // OpenAI-compatible API (OpenAI, Deepseek, Grok/xAI, Mistral, OpenRouter, Ollama, LM Studio)
-          const apiUrl = this.resolveWorkflowAIUrl(platform, cfg.baseUrl || globalAI.endpoint);
-          const tokenParam = platform === 'openai'
-            ? { max_completion_tokens: 30 }
-            : { max_tokens: 30 };
-          const res = await axios.post(
-            apiUrl,
-            { model, messages: classifyMessages, ...tokenParam, temperature: 0 },
-            {
-              headers: {
-                 Authorization: `Bearer ${apiKey || 'local'}`,
-                'Content-Type': 'application/json',
-              },
-              timeout: this.isLocalPlatform(platform) ? 120000 : 15000,
-            }
-          );
-          const category = res.data.choices?.[0]?.message?.content?.trim() || '';
-          return { category, input: cfg.input };
-        }
+        const response = await requestAICompletion({
+          ...this.resolveManualAI(cfg),
+          messages: classifyMessages,
+          maxTokens: 30,
+          temperature: 0,
+        });
+        // The model may answer "Hỏi giá." / "hỏi giá" / "Danh mục: Hỏi giá": map it back to the exact category name so
+        // a Switch on {{ $node.<id>.category }} reaches the right branch
+        const raw = String(response.result || '').trim();
+        const category = matchCategory(raw, categories);
+        return { category: category || raw, matched: !!category, raw, input: cfg.input, model: response.model };
       }
 
       // ── Notify: Telegram ─────────────────────────────────────────────────
       case 'notify.telegram': {
-        // Resolve botToken: ưu tiên Integration, fallback cfg.botToken (legacy)
+        // 1. A Telegram Bot account connected in Deplao: sent through it, no token to paste
+        const botAccountId = String(cfg.botAccountId || '').trim();
+        if (botAccountId) {
+          const botMessage = this.resolveMessageFromConfigOrUpstream(node, cfg, ctx, _wf);
+          if (!botMessage.text) {
+            throw new Error(tr('[notify.telegram] Nội dung thông báo đang trống. Nhập nội dung hoặc nối một node tạo văn bản ngay trước node này.'));
+          }
+          if (!String(cfg.chatId || '').trim()) throw new Error(tr('[notify.telegram] Thiếu Chat ID nhận thông báo'));
+          const sent = await TelegramBot.sendMessage({
+            accountId: botAccountId,
+            chatId: String(cfg.chatId).trim(),
+            text: botMessage.text,
+            ...(cfg.parseMode ? { parseMode: cfg.parseMode } : {}),
+          });
+          if (!sent.success) throw new Error(sent.error || tr('Không gửi được tin qua Bot Telegram'));
+          return { success: true, messageId: sent.messageId || '', contentSource: botMessage.source };
+        }
+
+        // 2. Telegram Bot integration, or the bot token typed in the node (older workflows)
         let botToken = cfg.botToken || '';
         if (cfg.integrationId) {
           try {
@@ -2037,11 +3284,15 @@ class WorkflowEngineService {
           }
         }
         if (!botToken) {
-          return { success: false, error: 'Thiếu Bot Token. Hãy cấu hình Integration Telegram Bot trong Settings.' };
+          throw new Error(tr('Thiếu Bot Telegram: chọn Bot đã kết nối, hoặc cấu hình Integration Telegram Bot.'));
+        }
+        const message = this.resolveMessageFromConfigOrUpstream(node, cfg, ctx, _wf);
+        if (!message.text) {
+          throw new Error(tr('[notify.telegram] Nội dung thông báo đang trống. Nhập nội dung hoặc nối một node tạo văn bản ngay trước node này.'));
         }
         const payload: Record<string, any> = {
           chat_id: cfg.chatId,
-          text: cfg.message,
+          text: message.text,
         };
         if (cfg.parseMode) payload.parse_mode = cfg.parseMode;
         const res = await axios.post(
@@ -2052,18 +3303,26 @@ class WorkflowEngineService {
         return {
           success: true,
           messageId: res.data.result?.message_id || '',
+          contentSource: message.source,
         };
       }
 
       // ── Notify: Discord ───────────────────────────────────────────────────
       case 'notify.discord': {
+        if (!String(cfg.webhookUrl || '').trim()) throw new Error(tr('[notify.discord] Thiếu Webhook URL'));
+        // Same as Telegram: an empty message takes the text of the step right before
+        const discordMessage = this.resolveMessageFromConfigOrUpstream(node, cfg, ctx, _wf);
+        if (!discordMessage.text) {
+          throw new Error(tr('[notify.discord] Nội dung thông báo đang trống. Nhập nội dung hoặc nối một node tạo văn bản ngay trước node này.'));
+        }
         const payload: Record<string, any> = {
-          content: cfg.message,
+          // Discord rejects messages over 2000 characters
+          content: discordMessage.text.length > 2000 ? `${discordMessage.text.slice(0, 1997)}...` : discordMessage.text,
           username: cfg.username || 'DepLao Bot',
         };
         if (cfg.avatarUrl) payload.avatar_url = cfg.avatarUrl;
         await axios.post(cfg.webhookUrl, payload, { timeout: 10000 });
-        return { success: true };
+        return { success: true, contentSource: discordMessage.source };
       }
 
       // ── Notify: Email ─────────────────────────────────────────────────────
@@ -2074,7 +3333,9 @@ class WorkflowEngineService {
           port: Number(cfg.smtpPort || 587),
           secure: Number(cfg.smtpPort) === 465,
           auth: { user: cfg.smtpUser, pass: cfg.smtpPass },
-          tls: { rejectUnauthorized: false },
+          // Certificates are checked (the SMTP password travels over this connection); only a self-signed mail server
+          // the user explicitly trusts skips the check
+          tls: { rejectUnauthorized: !(cfg.allowInvalidCert === true || cfg.allowInvalidCert === 'true') },
         });
         const info = await transporter.sendMail({
           from: cfg.from || cfg.smtpUser,
@@ -2114,8 +3375,9 @@ class WorkflowEngineService {
         };
       }
 
-      // ── P0: trigger.payment (pass-through like other triggers) ──────────────
+      // ── P0: trigger.payment / trigger.posWebhook (pass-through like other triggers) ──────────────
       case 'trigger.payment':
+      case 'trigger.posWebhook':
         return { ...ctx.trigger };
 
       // ── P0: KiotViet POS ─────────────────────────────────────────────────
@@ -2150,7 +3412,8 @@ class WorkflowEngineService {
           } catch {}
           orderObj = {
             ...(cfg.branchId ? { branchId: Number(cfg.branchId) } : {}),
-            ...(cfg.customerId ? { customerId: cfg.customerId } : {}),
+            // KiotViet documents the order's customer as customer{ id, … }; customerId kept for older behaviour
+            ...(cfg.customerId ? { customerId: cfg.customerId, customer: { id: Number(cfg.customerId) || cfg.customerId } } : {}),
             orderDetails,
             discount: Number(cfg.discount || 0),
             description: cfg.note || undefined,
@@ -2286,12 +3549,22 @@ class WorkflowEngineService {
           ...(cfg.toName ? { to_name: cfg.toName } : {}),
           ...(cfg.toPhone ? { to_phone: cfg.toPhone } : {}),
           ...(cfg.toAddress ? { to_address: cfg.toAddress } : {}),
+          // GHN addresses by name (developer.ghn.vn): ward + province; a district name means an old 3-level address
+          // (GHNAdapter.prepareGhnOrder sets is_new_to_address)
+          ...(cfg.toWardName ? { to_ward_name: cfg.toWardName } : {}),
+          ...(cfg.toDistrictName ? { to_district_name: cfg.toDistrictName } : {}),
+          ...(cfg.toProvinceName ? { to_province_name: cfg.toProvinceName } : {}),
+          // Legacy id fields of older workflows
           ...(cfg.toDistrictId ? { to_district_id: Number(cfg.toDistrictId) } : {}),
           ...(cfg.toWardCode ? { to_ward_code: cfg.toWardCode } : {}),
           ...(cfg.weight ? { weight: Number(cfg.weight) } : {}),
           ...(cfg.serviceTypeId ? { service_type_id: Number(cfg.serviceTypeId) } : {}),
           ...(cfg.codAmount != null && String(cfg.codAmount) !== '' ? { cod_amount: Number(cfg.codAmount) } : {}),
         };
+        // Required by GHN; the advanced JSON wins when it already has them
+        if (orderObj.required_note == null && cfg.requiredNote) orderObj.required_note = cfg.requiredNote;
+        if (orderObj.payment_type_id == null && cfg.paymentTypeId) orderObj.payment_type_id = Number(cfg.paymentTypeId);
+        if (!orderObj.content && !(Array.isArray(orderObj.items) && orderObj.items.length) && cfg.content) orderObj.content = cfg.content;
         const result = await IntegrationRegistry.executeActionByType('ghn', 'createOrder', {
           order: orderObj,
         });
@@ -2360,10 +3633,6 @@ class WorkflowEngineService {
         };
       }
 
-      // ── Telegram ──────────────────────────────────────────────────────────────
-      case 'tg.trigger.message':
-        return { ...ctx.trigger };
-
       // ── Facebook ─────────────────────────────────────────────────────────────
       case 'fb.trigger.message':
       case 'fb.trigger.image':
@@ -2383,8 +3652,8 @@ class WorkflowEngineService {
         const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
         if (!targetThreadIds.length) throw new Error('[fb.action.sendMessage] threadId/threadIds required');
 
-        // Parse structured AI response (giống zalo.sendMessage) - nếu là JSON array segments
-        // thì join text lại thành 1 message, tránh gửi raw JSON ra cho khách
+        // Parse the structured AI response (same as zalo.sendMessage) - if it is a JSON array of segments
+        // join the text back into 1 message, so raw JSON is not sent to the customer
         const segments = parseStructuredResponse(cfg.message);
         const finalMessage = segments
           ? segments
@@ -2394,30 +3663,32 @@ class WorkflowEngineService {
           : String(cfg.message || '');
 
         const continueOnError = cfg.continueOnError === true;
-        let lastResult: any = { success: false, error: 'Không gửi được đến hội thoại nào' };
-        for (const tid of targetThreadIds) {
+        const tally = newSendTally();
+        // Several recipients: space out each one (Facebook easily triggers verification when sending in bursts); a single recipient is sent immediately, as before
+        await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (tid) => {
           try {
             const result = await FacebookSendService.sendTextMessage({
               accountId,
               threadId: tid,
               body: finalMessage || String(cfg.message || ''),
-              typeChat: cfg.typeChat || ctx.trigger?.typeChat,
+              typeChat: Object.prototype.hasOwnProperty.call(cfg, 'typeChat')
+                ? cfg.typeChat
+                : ctx.trigger?.typeChat,
               replyToMessageId: cfg.replyToMessageId,
             });
-            lastResult = result;
             Logger.log(`[WorkflowEngine] fb.action.sendMessage to ${tid}: success=${result.success}, msgId=${result.messageId}`);
+            if (!result.success) throw new Error(result.error || tr('Không gửi được tin nhắn đến {{tid}}', { tid }));
+            tally.sent++;
+            tally.lastMsgId = result.messageId || tally.lastMsgId;
           } catch (err: any) {
             Logger.warn(`[WorkflowEngine] fb.action.sendMessage to ${tid} failed: ${err.message}`);
-            lastResult = { success: false, error: err.message };
+            tally.failed++;
+            tally.lastError = err.message;
             if (!continueOnError) throw err;
           }
-        }
-        return {
-          success: lastResult.success,
-          messageId: lastResult.messageId,
-          ...(lastResult.error ? { error: lastResult.error } : {}),
-          _targetCount: targetThreadIds.length,
-        };
+        }, { queueKey: `fb:${accountId}`, single: 'direct' });
+        const out = this.sendTallyOutput(tally, targetThreadIds.length);
+        return { ...out, messageId: tally.lastMsgId || undefined };
       }
 
       case 'fb.action.addReaction': {
@@ -2427,125 +3698,73 @@ class WorkflowEngineService {
         const service = await FacebookService.getInstance(accountId);
         const messageId = cfg.messageId || ctx.trigger?.messageId;
         if (!messageId) throw new Error('[fb.action.addReaction] messageId required');
-        // E2EE 1:1 → cần gửi qua bridge (reaction có mã hoá)
-        if (cfg.typeChat === 'user' && service.isE2EEConnected()) {
-          const { normalizeChatJid } = require('../facebook/FacebookUtils');
-          const chatJid = normalizeChatJid(String(cfg.threadId || ctx.trigger?.threadId || ''));
-          const senderJid = normalizeChatJid(accountId);
-          const e2eeResult = await service.sendE2EEReaction(chatJid, String(messageId), senderJid, cfg.emoji || '👍');
-          return { success: e2eeResult.success };
-        }
-        await service.addReaction(String(messageId), cfg.emoji || '👍', 'add');
-        return { success: true };
+        // FacebookService resolves the message's actual thread and original
+        // sender from DB, then chooses encrypted or group reaction safely.
+        const result = await service.addReaction(String(messageId), cfg.emoji || '👍', cfg.action || 'add');
+        this.assertFacebookActionSucceeded(tr('thả reaction'), result);
+        return { success: result.success, ...(result.error ? { error: result.error } : {}) };
       }
 
-      case 'fb.action.sendImage': {
-
+      case 'fb.action.sendImage':
+      case 'fb.action.sendVideo':
+      case 'fb.action.sendFile':
+      case 'fb.action.sendAudio': {
+        // DEPLAO_ADAPTER: Delegate to FacebookSendService.sendAttachment() —
+        // single entry point for all Facebook attachment sends.
         const rawAccountId = cfg.accountId || ctx.trigger?.fbAccountId || ctx.pageId;
         if (!rawAccountId) throw new Error('[fb.action.sendImage] accountId required');
         const accountId = this.resolveFBAccountId(rawAccountId);
-        const service = await FacebookService.getInstance(accountId);
         const targetThreadIds = this.resolveTargetThreadIds(cfg, ctx.trigger?.threadId);
         if (!targetThreadIds.length) throw new Error('[fb.action.sendImage] threadId/threadIds required');
-        const filePath = String(cfg.filePath);
+        const requestedFilePath = String(cfg.filePath || '').trim();
+        if (!requestedFilePath) throw new Error('[fb.action.sendImage] filePath required');
         const caption = cfg.body || cfg.message || '';
         const continueOnError = cfg.continueOnError === true;
 
-        let lastResult: any = { success: false, error: 'Không gửi được đến hội thoại nào' };
-        for (const threadId of targetThreadIds) {
-          try {
-            const isUser = /^\d+$/.test(String(threadId));
+        // Resolve typeChat once from workflow config or trigger context
+        const suppliedTypeChat = Object.prototype.hasOwnProperty.call(cfg, 'typeChat')
+          ? cfg.typeChat
+          : ctx.trigger?.typeChat;
 
-            // E2EE 1:1: try bridge first (handles upload internally)
-            if (isUser && service.isE2EEConnected()) {
-              const { normalizeChatJid } = require('../facebook/FacebookUtils');
-              const chatJid = normalizeChatJid(String(threadId));
-              const e2eeResult = await service.sendE2EEImage(chatJid, filePath, caption);
-              if (e2eeResult.success && e2eeResult.messageId) {
-                const fbSenderId = service.getRealFacebookId() || accountId;
-                const fileName = require('path').basename(filePath);
-                await FacebookSendService.persistSentMessage({
-                  accountId, threadId: String(threadId),
-                  messageId: e2eeResult.messageId,
-                  body: caption || null,
-                  fbSenderId,
-                  timestamp: e2eeResult.timestamp || Date.now(),
-                  type: 'image',
-                  isUserMessage: true,
-                  attachments: JSON.stringify([{ type: 'image', name: fileName }]),
-                });
-                lastResult = { success: true, messageId: e2eeResult.messageId };
-                Logger.log(`[WorkflowEngine] fb.action.sendImage to ${threadId}: success via E2EE, msgId=${e2eeResult.messageId}`);
-                continue;
-              }
-            }
-
-            // REST fallback: upload + send with attachment
-            const att = await service.uploadAttachment(filePath);
-            if (!att) throw new Error('[fb.action.sendImage] Upload failed');
-            let result = await service.sendMessage(String(threadId), caption, { attachmentId: att.attachmentId });
-
-            // E2EE error detection → retry via bridge for 1:1
-            if (!result.success && isUser && /disabled|vô hiệu hoá|encrypted/i.test(result.error || '')) {
-              Logger.warn(`[Workflow:fb.action.sendImage] E2EE error, retrying via bridge for thread=${threadId}`);
-          if (!service.isE2EEConnected()) {
-            try { await service.retryE2EE(); } catch {}
+        // The picker also accepts a URL. Download it once to a local temporary
+        // file because FacebookSendService correctly validates local files
+        // before selecting the E2EE or REST attachment route.
+        let filePath = requestedFilePath;
+        let temporaryPath = '';
+        try {
+          if (/^https?:\/\//i.test(requestedFilePath)) {
+            temporaryPath = await this.downloadUrlToTempFile(requestedFilePath);
+            filePath = temporaryPath;
           }
-          if (service.isE2EEConnected()) {
-            const { normalizeChatJid } = require('../facebook/FacebookUtils');
-            const chatJid = normalizeChatJid(String(threadId));
-            const e2eeResult = await service.sendE2EEImage(chatJid, filePath, caption);
-            if (e2eeResult.success && e2eeResult.messageId) {
-              const fbSenderId = service.getRealFacebookId() || accountId;
-              const fileName = require('path').basename(filePath);
-              await FacebookSendService.persistSentMessage({
-                accountId, threadId: String(threadId),
-                messageId: e2eeResult.messageId,
-                body: caption || null,
-                fbSenderId,
-                timestamp: e2eeResult.timestamp || Date.now(),
-                type: 'image',
-                isUserMessage: true,
-                attachments: JSON.stringify([{ type: 'image', name: fileName }]),
+
+          const tally = newSendTally();
+          await this.forEachRecipient(cfg, ctx, _wf, targetThreadIds, async (threadId) => {
+            try {
+              const result = await FacebookSendService.sendAttachment({
+                accountId,
+                threadId: String(threadId),
+                filePath,
+                body: caption || undefined,
+                typeChat: suppliedTypeChat,
               });
-              lastResult = { success: true, messageId: e2eeResult.messageId };
-              continue;
+              if (!result.success) throw new Error(result.error || tr('Không gửi được tệp đính kèm'));
+              Logger.log(`[WorkflowEngine] fb.action.sendImage to ${threadId}: success, msgId=${result.messageId}`);
+              tally.sent++;
+              tally.lastMsgId = result.messageId || tally.lastMsgId;
+            } catch (err: any) {
+              Logger.warn(`[WorkflowEngine] fb.action.sendImage to ${threadId} failed: ${err.message}`);
+              tally.failed++;
+              tally.lastError = err.message;
+              if (!continueOnError) throw err;
             }
+          }, { queueKey: `fb:${accountId}`, single: 'direct' });
+          const out = this.sendTallyOutput(tally, targetThreadIds.length);
+          return { ...out, messageId: tally.lastMsgId || undefined };
+        } finally {
+          if (temporaryPath) {
+            try { fs.unlinkSync(temporaryPath); } catch {}
           }
         }
-
-        // ── Save DB + emit cho REST path ──
-        if (result.success && result.messageId) {
-          const fbSenderId = service.getRealFacebookId() || accountId;
-          await FacebookSendService.persistSentMessage({
-            accountId, threadId: String(threadId),
-            messageId: result.messageId,
-            body: caption || null,
-            fbSenderId,
-            timestamp: result.timestamp || Date.now(),
-            type: 'image',
-            isUserMessage: false,
-            attachments: JSON.stringify([{ type: 'image', name: require('path').basename(filePath), id: String(att.attachmentId) }]),
-          });
-          lastResult = { success: true, messageId: result.messageId };
-        } else {
-          lastResult = { success: false, error: result.error || 'Send failed' };
-          if (!continueOnError) throw new Error(lastResult.error);
-        }
-        Logger.log(`[WorkflowEngine] fb.action.sendImage to ${threadId}: success=${lastResult.success}`);
-
-        } catch (err: any) {
-          Logger.warn(`[WorkflowEngine] fb.action.sendImage to ${threadId} failed: ${err.message}`);
-          lastResult = { success: false, error: err.message };
-          if (!continueOnError) throw err;
-        }
-      }
-      return {
-        success: lastResult.success,
-        messageId: lastResult.messageId,
-        ...(lastResult.error ? { error: lastResult.error } : {}),
-        _targetCount: targetThreadIds.length,
-      };
       }
 
       case 'fb.action.sendTyping': {
@@ -2566,28 +3785,44 @@ class WorkflowEngineService {
         const s2 = await FacebookService.getInstance(a2);
         const t2 = cfg.threadId || ctx.trigger?.threadId;
         if (!t2) throw new Error('[fb.action.markAsRead] threadId required');
-        await s2.markReadOnServer(String(t2));
-        return { success: true };
+        const result = await s2.markReadOnServer(String(t2));
+        this.assertFacebookActionSucceeded(tr('đánh dấu đã đọc'), result);
+        return { success: result.success, ...(result.error ? { error: result.error } : {}) };
       }
 
       case 'fb.action.forward': {
         const rawAccountId = cfg.accountId || ctx.trigger?.fbAccountId || ctx.pageId;
         if (!rawAccountId) throw new Error('[fb.action.forward] accountId required');
         const accountId = this.resolveFBAccountId(rawAccountId);
-        const threadId = cfg.targetThreadId || ctx.trigger?.threadId;
-        if (!threadId) throw new Error('[fb.action.forward] targetThreadId required');
-        const message = cfg.message || ctx.trigger?.content || '';
-        if (!message) throw new Error('[fb.action.forward] Missing message content');
-        // Resend như tin nhắn mới - giống behavior chat (sendOneForward), không dùng forwardMessage API riêng
-        const result = await FacebookSendService.sendTextMessage({
-          accountId,
-          threadId: String(threadId),
-          body: String(message),
-        });
+        const threadId = String(cfg.targetThreadId || '').trim();
+        if (!threadId) throw new Error(tr('[fb.action.forward] Chưa chọn hội thoại nhận'));
+        // The message picked in the node (or the trigger message), read from the DB like "Chuyển tiếp đa kênh": its media is
+        // re-sent from the local copy and its text is the readable caption, never attachment JSON
+        const messageId = String(cfg.messageId || ctx.trigger?.messageId || '').trim();
+        let stored: any = null;
+        if (messageId) {
+          try { stored = DatabaseService.getInstance().getMessageById(accountId, messageId); } catch {}
+        }
+        const sameAsTrigger = !messageId || messageId === String(ctx.trigger?.messageId || '');
+        const triggerForMedia = sameAsTrigger ? ctx.trigger : undefined;
+        const isMedia = this.isForwardMedia(stored, triggerForMedia);
+        if (messageId && isMedia && !this.getForwardMediaPath(stored)) stored = await this.waitForForwardMedia(accountId, messageId, stored);
+        const mediaPath = this.getForwardMediaPath(stored);
+        const text = String(cfg.message || '').trim()
+          || this.getForwardText(stored?.content ?? (sameAsTrigger ? ctx.trigger?.content : '') ?? '');
+
+        const result = mediaPath
+          ? await FacebookSendService.sendAttachment({ accountId, threadId, filePath: mediaPath, body: text || undefined })
+          : isMedia
+            ? { success: false, error: tr('Tệp nguồn chưa tải xong trong 30 giây; không thể chuyển tiếp') }
+            : text
+              ? await FacebookSendService.sendTextMessage({ accountId, threadId, body: text })
+              : { success: false, error: tr('Tin nguồn không có nội dung để chuyển tiếp') };
+        this.assertFacebookActionSucceeded(tr('gửi lại nội dung'), result);
         return {
           success: result.success,
-          messageId: result.messageId,
-          ...(result.error ? { error: result.error } : {}),
+          messageId: (result as any).messageId,
+          mediaSent: !!mediaPath,
         };
       }
 
@@ -2601,6 +3836,7 @@ class WorkflowEngineService {
         const t3 = cfg.threadId || ctx.trigger?.threadId;
         if (!t3) throw new Error('[fb.action.pin] threadId required');
         const r2 = await s4.pinMessage(String(m2), String(t3));
+        this.assertFacebookActionSucceeded(tr('ghim tin nhắn'), r2);
         return { success: r2.success };
       }
 
@@ -2614,6 +3850,7 @@ class WorkflowEngineService {
         const t4 = cfg.threadId || ctx.trigger?.threadId;
         if (!t4) throw new Error('[fb.action.unpin] threadId required');
         const r3 = await s5.unpinMessage(String(m3), String(t4));
+        this.assertFacebookActionSucceeded(tr('bỏ ghim tin nhắn'), r3);
         return { success: r3.success };
       }
 
@@ -2627,6 +3864,7 @@ class WorkflowEngineService {
         if (!cfg.question) throw new Error('[fb.action.createPoll] question required');
         const opts: string[] = String(cfg.options || '').split('\n').map((x: string) => x.trim()).filter(Boolean);
         const r4 = await s6.createPoll(String(t5), String(cfg.question), opts);
+        this.assertFacebookActionSucceeded(tr('tạo bình chọn'), r4);
         return { success: r4.success, pollId: r4.pollId };
       }
 
@@ -2638,6 +3876,7 @@ class WorkflowEngineService {
         const u1 = cfg.userId || ctx.trigger?.fromId;
         if (!u1) throw new Error('[fb.action.block] userId required');
         const r5 = await s7.blockUser(String(u1));
+        this.assertFacebookActionSucceeded(tr('chặn người dùng'), r5);
         return { success: r5.success };
       }
 
@@ -2649,6 +3888,7 @@ class WorkflowEngineService {
         const m4 = cfg.messageId || ctx.trigger?.messageId;
         if (!m4) throw new Error('[fb.action.unsend] messageId required');
         const r6 = await s8.unsendMessage(String(m4));
+        this.assertFacebookActionSucceeded(tr('thu hồi tin nhắn'), r6);
         return { success: r6.success };
       }
 
@@ -2662,6 +3902,7 @@ class WorkflowEngineService {
         if (!cfg.text && !cfg.newText) throw new Error('[fb.action.editMessage] text required');
         const editText = cfg.text || cfg.newText || '';
         const r7 = await s9.editMessage(String(m5), String(editText));
+        this.assertFacebookActionSucceeded(tr('chỉnh sửa tin nhắn'), r7);
         return { success: r7.success };
       }
 
@@ -2674,6 +3915,7 @@ class WorkflowEngineService {
         if (!t6) throw new Error('[fb.action.changeName] threadId required');
         if (!cfg.name) throw new Error('[fb.action.changeName] name required');
         const r8 = await s10.changeThreadName(String(t6), String(cfg.name));
+        this.assertFacebookActionSucceeded(tr('đổi tên nhóm'), r8);
         return { success: r8 };
       }
 
@@ -2686,6 +3928,7 @@ class WorkflowEngineService {
         if (!t7) throw new Error('[fb.action.changeEmoji] threadId required');
         if (!cfg.emoji) throw new Error('[fb.action.changeEmoji] emoji required');
         const r9 = await s11.changeThreadEmoji(String(t7), String(cfg.emoji));
+        this.assertFacebookActionSucceeded(tr('đổi biểu tượng nhóm'), r9);
         return { success: r9 };
       }
 
@@ -2700,6 +3943,7 @@ class WorkflowEngineService {
         if (!u2) throw new Error('[fb.action.changeNickname] userId required');
         if (cfg.nickname === undefined) throw new Error('[fb.action.changeNickname] nickname required');
         const r10 = await s12.changeNickname(String(t8), String(u2), String(cfg.nickname));
+        this.assertFacebookActionSucceeded(tr('đổi biệt danh'), r10);
         return { success: r10 };
       }
 
@@ -2714,7 +3958,10 @@ class WorkflowEngineService {
         // Parse structured AI response (same as zalo.sendMessage)
         const tgSegments = parseStructuredResponse(cfg.message);
         const tgMsg = tgSegments
-          ? tgSegments.filter((s: any) => s.type === 'text').map((s: any) => s.text).join('')
+          ? tgSegments
+              .filter((s: any) => s.type === 'text' && s.content)
+              .map((s: any) => String(s.content).trim())
+              .join('\n\n')
           : cfg.message;
         const tgSendResult = await this.sendTelegramMessage(tgAccountId, String(tgChatId), tgMsg);
         return { success: tgSendResult.success, messageId: tgSendResult.messageId, ...(tgSendResult.error ? { error: tgSendResult.error } : {}) };
@@ -2738,6 +3985,26 @@ class WorkflowEngineService {
         if (!cfg.filePath) throw new Error('[tg.sendFile] filePath required');
         const tgFileResult = await this.sendTelegramFile(tgAcc3, String(tgChat3), String(cfg.filePath), cfg.caption || '');
         return { success: tgFileResult.success, messageId: tgFileResult.messageId, ...(tgFileResult.error ? { error: tgFileResult.error } : {}) };
+      }
+
+      case 'tg.sendVideo': {
+        const tgAccV = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!tgAccV) throw new Error('[tg.sendVideo] accountId required');
+        const tgChatV = cfg.chatId || ctx.trigger?.chatId || ctx.trigger?.threadId;
+        if (!tgChatV) throw new Error('[tg.sendVideo] chatId required');
+        if (!cfg.filePath) throw new Error('[tg.sendVideo] filePath required');
+        const tgVideoResult = await this.sendTelegramVideo(tgAccV, String(tgChatV), String(cfg.filePath), cfg.caption || '');
+        return { success: tgVideoResult.success, messageId: tgVideoResult.messageId, ...(tgVideoResult.error ? { error: tgVideoResult.error } : {}) };
+      }
+
+      case 'tg.sendVoice': {
+        const tgAccVo = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!tgAccVo) throw new Error('[tg.sendVoice] accountId required');
+        const tgChatVo = cfg.chatId || ctx.trigger?.chatId || ctx.trigger?.threadId;
+        if (!tgChatVo) throw new Error('[tg.sendVoice] chatId required');
+        if (!cfg.filePath) throw new Error('[tg.sendVoice] filePath required');
+        const tgVoiceResult = await this.sendTelegramVoice(tgAccVo, String(tgChatVo), String(cfg.filePath), cfg.caption || '');
+        return { success: tgVoiceResult.success, messageId: tgVoiceResult.messageId, ...(tgVoiceResult.error ? { error: tgVoiceResult.error } : {}) };
       }
 
       case 'tg.forwardMessage': {
@@ -2826,8 +4093,9 @@ class WorkflowEngineService {
         if (!tgAcc11) throw new Error('[tg.promoteMember] accountId required');
         const tgChat11 = cfg.chatId || ctx.trigger?.chatId || ctx.trigger?.threadId;
         if (!tgChat11) throw new Error('[tg.promoteMember] chatId required');
-        const promoteUserId = cfg.userId || ctx.trigger?.fromId;
-        if (!promoteUserId) throw new Error('[tg.promoteMember] userId required');
+        // No fallback to the trigger sender: an empty field would make whoever wrote the message an admin
+        const promoteUserId = String(cfg.userId || '').trim();
+        if (!promoteUserId) throw new Error(tr('[tg.promoteMember] Thiếu User ID cần thăng / hạ quyền'));
         const isAdmin = cfg.isAdmin === true || cfg.isAdmin === 'true';
         const tgPromoteResult = await this.promoteTelegramMember(tgAcc11, String(tgChat11), String(promoteUserId), isAdmin);
         return { success: tgPromoteResult.success, ...(tgPromoteResult.error ? { error: tgPromoteResult.error } : {}) };
@@ -2957,17 +4225,308 @@ class WorkflowEngineService {
         return r;
       }
 
-      default:
-        return {};
+      // ─── Telegram Bot Actions ──────────────────────────────────────────────
+
+      case 'tgbot.action.sendMessage': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.sendMessage] accountId required');
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!chatId) throw new Error('[tgbot.action.sendMessage] chatId required');
+        const resolvedMessage = this.resolveMessageFromConfigOrUpstream(node, cfg, ctx, _wf);
+        // No fallback to the customer's own text: an empty node used to echo the message back to them
+        const text = resolvedMessage.text;
+        if (!text) throw new Error(tr('[tgbot.action.sendMessage] Nội dung tin nhắn đang trống. Nhập nội dung hoặc nối một node tạo văn bản ngay trước node này.'));
+
+        const TelegramBotChannel = require('../telegram/bot/TelegramBotChannelService');
+        const replyMarkup = this.buildTelegramBotReplyMarkup(cfg.keyboard);
+        const result = await TelegramBotChannel.sendMessage({
+          accountId: botAccountId,
+          chatId,
+          text,
+          replyMarkup,
+        });
+        return { success: result?.success, messageId: result?.messageId, error: result?.error, contentSource: resolvedMessage.source };
+      }
+
+      case 'tgbot.action.sendPhoto': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.sendPhoto] accountId required');
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!chatId) throw new Error('[tgbot.action.sendPhoto] chatId required');
+        const photoPath = cfg.photoPath || cfg.url;
+        if (!photoPath) throw new Error('[tgbot.action.sendPhoto] photoPath required');
+
+        const result = await TelegramBot.sendPhoto(botAccountId, chatId, photoPath, cfg.caption || '');
+        return { success: result?.success, messageId: result?.messageId };
+      }
+
+      case 'tgbot.action.sendVideo': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const videoPath = cfg.videoPath || cfg.url;
+        if (!botAccountId || !chatId || !videoPath) throw new Error('[tgbot.action.sendVideo] accountId, chatId and videoPath required');
+        const result = await TelegramBot.sendVideo(botAccountId, chatId, videoPath, cfg.caption || '');
+        return { success: result.success, messageId: result.messageId, error: result.error };
+      }
+
+      case 'tgbot.action.sendFile': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!botAccountId || !chatId || !cfg.filePath) throw new Error('[tgbot.action.sendFile] accountId, chatId and filePath required');
+        const result = await TelegramBot.sendDocument(botAccountId, chatId, cfg.filePath, cfg.caption || '');
+        return { success: result.success, messageId: result.messageId, error: result.error };
+      }
+
+      case 'tgbot.action.sendSticker': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!botAccountId || !chatId || !cfg.stickerPath) throw new Error('[tgbot.action.sendSticker] accountId, chatId and stickerPath required');
+        const result = await TelegramBot.sendSticker(botAccountId, chatId, cfg.stickerPath);
+        return { success: result.success, messageId: result.messageId, error: result.error };
+      }
+
+      case 'tgbot.action.sendAudio': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!botAccountId || !chatId || !cfg.audioPath) throw new Error('[tgbot.action.sendAudio] accountId, chatId and audioPath required');
+        const result = await TelegramBot.sendAudio(botAccountId, chatId, cfg.audioPath, cfg.caption || '');
+        return { success: result.success, messageId: result.messageId, error: result.error };
+      }
+
+      case 'tgbot.action.sendVoice': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!botAccountId || !chatId || !cfg.voicePath) throw new Error('[tgbot.action.sendVoice] accountId, chatId and voicePath required');
+        const result = await TelegramBot.sendVoice(botAccountId, chatId, cfg.voicePath, cfg.caption || '');
+        return { success: result.success, messageId: result.messageId, error: result.error };
+      }
+
+      case 'tgbot.action.leaveChat': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!botAccountId || !chatId) throw new Error('[tgbot.action.leaveChat] accountId and chatId required');
+        const result = await TelegramBot.leaveChat(botAccountId, chatId);
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.sendMenu': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.sendMenu] accountId required');
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!chatId) throw new Error('[tgbot.action.sendMenu] chatId required');
+        const text = cfg.text || tr('Chọn một tùy chọn:');
+        const buttons = cfg.buttons || []; // Array of { text, callback_data }
+
+        // Build inline keyboard
+        const inline_keyboard: any[][] = buttons.map((row: any) => {
+          if (Array.isArray(row)) {
+            return row.map((btn: any) => ({
+              text: btn.text || '',
+              callback_data: btn.callback_data || '',
+            }));
+          }
+          return [{ text: row.text || '', callback_data: row.callback_data || '' }];
+        });
+
+        const TelegramBotChannel = require('../telegram/bot/TelegramBotChannelService');
+        const result = await TelegramBotChannel.sendMessage({
+          accountId: botAccountId,
+          chatId,
+          text,
+          replyMarkup: { inline_keyboard },
+        });
+        return { success: result?.success, messageId: result?.messageId };
+      }
+
+      case 'tgbot.action.sendForm': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.sendForm] accountId required');
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!chatId) throw new Error('[tgbot.action.sendForm] chatId required');
+        const formText = cfg.text || tr('Vui lòng nhập thông tin:');
+        const fields = cfg.fields || []; // Array of { label, field_name, required }
+
+        // Build form as text with buttons
+        let formContent = formText + '\n\n';
+        fields.forEach((f: any, i: number) => {
+          formContent += `${i + 1}. ${f.label}${f.required ? ' *' : ''}\n`;
+        });
+
+        const TelegramBotChannel = require('../telegram/bot/TelegramBotChannelService');
+        const result = await TelegramBotChannel.sendMessage({
+          accountId: botAccountId,
+          chatId,
+          text: formContent,
+        });
+
+        // Store form state in context for follow-up messages
+        return {
+          success: result?.success,
+          messageId: result?.messageId,
+          formFields: fields,
+          formChatId: chatId,
+        };
+      }
+
+      case 'tgbot.action.forward': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.forward] accountId required');
+        const targetChatId = cfg.targetChatId;
+        if (!targetChatId) throw new Error('[tgbot.action.forward] targetChatId required');
+        const fromChatId = cfg.fromChatId || ctx.trigger?.chatId;
+        const messageId = cfg.messageId || ctx.trigger?.messageId;
+        if (!fromChatId || !messageId) throw new Error('[tgbot.action.forward] fromChatId and messageId required');
+
+        const result = await TelegramBot.forwardMessage(botAccountId, targetChatId, fromChatId, String(messageId));
+        return { success: result.success, messageId: result.messageId, error: result.error };
+      }
+
+      case 'tgbot.action.editMessage': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.editMessage] accountId required');
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!chatId) throw new Error('[tgbot.action.editMessage] chatId required');
+        const messageId = cfg.messageId;
+        if (!messageId) throw new Error('[tgbot.action.editMessage] messageId required');
+        const text = cfg.text || '';
+
+        if (!text) throw new Error('[tgbot.action.editMessage] text required');
+        const result = await TelegramBot.editMessage(botAccountId, chatId, String(messageId), text);
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.deleteMessage': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.deleteMessage] accountId required');
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!chatId) throw new Error('[tgbot.action.deleteMessage] chatId required');
+        const messageId = cfg.messageId || ctx.trigger?.messageId;
+        if (!messageId) throw new Error('[tgbot.action.deleteMessage] messageId required');
+
+        const result = await TelegramBot.deleteMessage(botAccountId, chatId, String(messageId));
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.pinMessage': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const messageId = cfg.messageId || ctx.trigger?.messageId;
+        if (!botAccountId || !chatId || !messageId) throw new Error('[tgbot.action.pinMessage] accountId, chatId and messageId required');
+        const result = await TelegramBot.pinMessage(botAccountId, chatId, String(messageId));
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.unpinMessage': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!botAccountId || !chatId) throw new Error('[tgbot.action.unpinMessage] accountId and chatId required');
+        const result = await TelegramBot.unpinChatMessage(botAccountId, chatId, cfg.messageId || ctx.trigger?.messageId || undefined);
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.addReaction': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const messageId = cfg.messageId || ctx.trigger?.messageId;
+        if (!botAccountId || !chatId || !messageId || !cfg.emoji) throw new Error('[tgbot.action.addReaction] accountId, chatId, messageId and emoji required');
+        const result = await TelegramBot.addReaction(botAccountId, chatId, String(messageId), cfg.emoji);
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.sendPoll': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const options = String(cfg.options || '').split(/\r?\n/).map((item: string) => item.trim()).filter(Boolean);
+        if (!botAccountId || !chatId || !cfg.question || options.length < 2) throw new Error('[tgbot.action.sendPoll] accountId, chatId, question and at least two options required');
+        const result = await TelegramBot.sendPoll(botAccountId, chatId, cfg.question, options);
+        return { success: result.success, messageId: result.messageId, error: result.error };
+      }
+
+      case 'tgbot.action.sendChatAction': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        if (!botAccountId || !chatId) throw new Error('[tgbot.action.sendChatAction] accountId and chatId required');
+        const result = await TelegramBot.sendChatAction(botAccountId, chatId, cfg.action || 'typing');
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.banMember': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const userId = cfg.userId || ctx.trigger?.fromId;
+        if (!botAccountId || !chatId || !userId) throw new Error('[tgbot.action.banMember] accountId, chatId and userId required');
+        const minutes = Number(cfg.durationMinutes || 0);
+        const untilDate = minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : undefined;
+        const result = await TelegramBot.banChatMember(botAccountId, chatId, String(userId), untilDate);
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.restrictMember': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const userId = cfg.userId || ctx.trigger?.fromId;
+        if (!botAccountId || !chatId || !userId) throw new Error('[tgbot.action.restrictMember] accountId, chatId and userId required');
+        const minutes = Math.max(1, Number(cfg.durationMinutes || 10));
+        const result = await TelegramBot.restrictChatMember(botAccountId, chatId, String(userId), { canSendMessages: false }, Math.floor(Date.now() / 1000) + minutes * 60);
+        return { success: result.success, error: result.error };
+      }
+
+      case 'tgbot.action.unbanMember': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const userId = String(cfg.userId || '').trim();
+        if (!botAccountId || !chatId || !userId) throw new Error(tr('[tgbot.action.unbanMember] Thiếu Bot, nhóm hoặc Telegram user ID'));
+        // only_if_banned: an unban never removes a member who is still in the group
+        const result = await TelegramBot.unbanChatMember(botAccountId, chatId, userId, true);
+        return { success: result.success, error: result.error, userId };
+      }
+
+      case 'tgbot.action.approveJoinRequest': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        const chatId = cfg.chatId || ctx.trigger?.chatId;
+        const userId = String(cfg.userId || ctx.trigger?.fromId || '').trim();
+        if (!botAccountId || !chatId || !userId) throw new Error(tr('[tgbot.action.approveJoinRequest] Thiếu Bot, nhóm hoặc người xin vào'));
+        const approve = cfg.decision !== 'decline';
+        const result = await TelegramBot.answerChatJoinRequest(botAccountId, String(chatId), userId, approve);
+        return { success: result.success, error: result.error, decision: approve ? 'approve' : 'decline', userId };
+      }
+
+      case 'tgbot.action.answerCallback': {
+        const botAccountId = cfg.accountId || ctx.trigger?.accountId || ctx.pageId;
+        if (!botAccountId) throw new Error('[tgbot.action.answerCallback] accountId required');
+        const callbackQueryId = cfg.callbackQueryId || ctx.trigger?.callbackQueryId;
+        if (!callbackQueryId) throw new Error('[tgbot.action.answerCallback] callbackQueryId required');
+        const text = cfg.text || '';
+
+        const result = await TelegramBot.answerCallbackQuery(botAccountId, callbackQueryId, text, !!cfg.showAlert);
+        return { success: result.success, error: result.error };
+      }
+
+      default: {
+        // Node/trigger contributed by a plugin: the editor sets cfg.__plugin when it is added from the plugin palette.
+        // Unknown nodes without this mark keep the old behavior (skipped).
+        if (!cfg?.__plugin) return {};
+        const registry = require('../plugins/PluginNodeRegistry').default.getInstance();
+        if (cfg.__kind === 'trigger' || registry.isTrigger(node.type)) return { ...ctx.trigger };
+        return registry.execute(node.type, cfg, {
+          trigger: ctx.trigger,
+          variables: ctx.variables,
+          pageId: ctx.pageId,
+          workflowId: _wf.id,
+          workflowName: ctx._wfName,
+          nodeId: node.id,
+          nodeLabel: String((node as any).label || node.type),
+        });
+      }
     }
   }
 
   // ─── Helpers ──────────────────────────────────────────────────────────────
 
   /**
-   * Đẩy 1 tác vụ gửi tin qua hàng đợi theo account (ctx.pageId = zaloId của workflow).
-   * Nhiều workflow cùng 1 tài khoản → chung 1 hàng đợi → tin gửi tuần tự, giãn cách ngẫu nhiên
-   * theo cấu hình node (sendDelayMin/MaxSeconds) để tránh spam khi nhiều khách nhắn cùng lúc.
+   * Push one send task onto the per-account queue (ctx.pageId = the workflow's zaloId).
+   * Several workflows on the same account → one shared queue → messages are sent one by one, with a random gap
+   * set by the node config (sendDelayMin/MaxSeconds) to avoid spam when many customers message at the same time.
    */
   private enqueueSend<T>(cfg: Record<string, any>, ctx: ExecutionContext, task: () => Promise<T>): Promise<T> {
     const minMs = Number(cfg.sendDelayMinSeconds ?? 0) * 1000;
@@ -2975,17 +4534,225 @@ class WorkflowEngineService {
     return AccountSendQueue.getInstance().enqueue(ctx.pageId, task, minMs, maxMs);
   }
 
-  private getApi(pageId: string): any {
-    // Try to find connection by pageId or use any connected account
-    let conn = ConnectionManager.getConnection(pageId);
-    if (!conn) {
-      // Try first available connected account
-      for (const [, c] of ConnectionManager.getAllConnections()) {
-        if (c.connected) { conn = c; break; }
-      }
+  /**
+   * Sends in turn to each recipient of a send node.
+   *  - 0-1 recipient (auto-reply): as before. Zalo: one turn in the account queue (enqueueSend, spaced by the node's
+   *    "Giãn cách gửi" (send gap) setting); Facebook (`single: 'direct'`): sent immediately.
+   *  - Several recipients: EACH recipient gets its own turn in the account queue, with a random wait after each turn in
+   *    recipientGapRangeMs (at least 5 seconds, like a CRM campaign spacing out contacts). Before this, the whole list was sent
+   *    back to back in one turn (the queue only spaced out between node runs). The next recipient is queued only when the queue is idle
+   *    (whenIdle) → auto-reply messages of the same account queued during the wait are sent first, instead of waiting for the whole batch.
+   * A batch now takes a long time: if the workflow is turned off (it was on when the batch started) or deleted midway, the rest is skipped.
+   * `send` throws → stop the remaining recipients (continueOnError is handled by `send` itself, as before).
+   */
+  private async forEachRecipient(
+    cfg: Record<string, any>,
+    ctx: ExecutionContext,
+    wf: Workflow,
+    recipients: string[],
+    send: (threadId: string) => Promise<void>,
+    opts: { queueKey?: string; single?: 'queue' | 'direct' } = {},
+  ): Promise<void> {
+    if (recipients.length <= 1) {
+      const sendAll = async () => { for (const threadId of recipients) await send(threadId); };
+      return opts.single === 'direct' ? sendAll() : this.enqueueSend(cfg, ctx, sendAll);
     }
-    if (!conn || !conn.api) throw new Error(`Account ${pageId || 'unknown'} không connected`);
+    const [minMs, maxMs] = recipientGapRangeMs(cfg);
+    const queueKey = opts.queueKey ?? ctx.pageId;
+    const existedAtStart = this.workflows.has(wf.id);
+    const stopped = (): boolean => {
+      const live = this.workflows.get(wf.id);
+      return live ? (wf.enabled && !live.enabled) : existedAtStart;
+    };
+    Logger.info(`[WorkflowEngine] "${wf.name}": gửi ${recipients.length} người nhận, giãn cách ${Math.round(minMs / 1000)}–${Math.round(maxMs / 1000)} giây`);
+    const queue = AccountSendQueue.getInstance();
+    for (let i = 0; i < recipients.length; i++) {
+      const threadId = recipients[i];
+      if (i > 0) await queue.whenIdle(queueKey);
+      await queue.enqueue(queueKey, async () => {
+        if (i > 0 && stopped()) {
+          throw new Error(tr('Workflow đã tắt hoặc bị xoá — dừng gửi, còn {{v1}}/{{count}} người nhận chưa gửi', { v1: recipients.length - i, count: recipients.length }));
+        }
+        await send(threadId);
+      }, minMs, maxMs);
+    }
+  }
+
+  /**
+   * Output of a send node over its recipients: sentCount / failedCount. success = false only when every recipient failed
+   * (runWorkflowNode then records the node as failed); a partial failure keeps success = true and carries the last error.
+   */
+  private sendTallyOutput(tally: SendTally, total: number, extra: Record<string, any> = {}): Record<string, any> {
+    const out: Record<string, any> = { ...extra, success: tally.failed === 0 || tally.sent > 0, sentCount: tally.sent, failedCount: tally.failed, _targetCount: total };
+    if (tally.lastMsgId) out.msgId = tally.lastMsgId;
+    if (tally.failed > 0 && tally.lastError) out.error = tally.lastError;
+    return out;
+  }
+
+  /** No recipient: an empty dynamic list ("Chọn đối tượng nhận tin") is a normal outcome; a node without any target is a setup error. */
+  private noRecipientsOutput(cfg: Record<string, any>, nodeType: string): Record<string, any> {
+    if (String(cfg.threadIdsExpr || '').trim()) return { success: true, skipped: true, sentCount: 0, failedCount: 0, _targetCount: 0 };
+    throw new Error(tr('[{{nodeType}}] Chưa có hội thoại nhận: chọn hội thoại trong node, hoặc dùng trigger có hội thoại', { nodeType }));
+  }
+
+  /**
+   * Zalo API of the workflow's account. Never switches to another account: a reply sent from the wrong account goes to a
+   * stranger (or fails). Only a workflow without any account picked uses the single connected Zalo account.
+   */
+  private getApi(pageId: string): any {
+    let conn = pageId ? ConnectionManager.getConnection(pageId) : undefined;
+    if (!pageId) {
+      const connected = [...ConnectionManager.getAllConnections()].map(([, c]) => c).filter((c: any) => c?.connected && c?.api);
+      if (connected.length === 1) conn = connected[0];
+      else if (connected.length > 1) throw new Error(tr('Workflow chưa chọn tài khoản Zalo mà đang có {{count}} tài khoản kết nối: chọn tài khoản trong cài đặt workflow', { count: connected.length }));
+    }
+    if (!conn || !conn.api) throw new Error(tr('Account {{v1}} không connected', { v1: pageId || 'unknown' }));
     return conn.api;
+  }
+
+  private getAccountChannel(accountId: string): string {
+    if (!accountId) return '';
+    try {
+      return String((DatabaseService.getInstance().getAccounts?.() || [])
+        .find((account: any) => String(account.zalo_id) === String(accountId))?.channel || 'zalo');
+    } catch {
+      return '';
+    }
+  }
+
+  private getForwardText(raw: any): string {
+    if (raw === null || raw === undefined || raw === 'null') return '';
+    if (typeof raw !== 'string') return String(raw || '').trim();
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'string') return parsed.trim();
+      if (parsed?.msg) return String(parsed.msg).trim();
+      if (parsed?.text) return String(parsed.text).trim();
+      // Attachment-shaped JSON is not a human-readable caption.
+      if (parsed?.href || parsed?.thumb || parsed?.title) return '';
+    } catch {}
+    return raw.trim();
+  }
+
+  /** A returned { success: false } must fail the node, not produce a green run. */
+  private assertFacebookActionSucceeded(action: string, result: any): void {
+    const success = typeof result === 'boolean' ? result : result?.success;
+    if (!success) throw new Error(result?.error || tr('Facebook không thể {{action}}', { action }));
+  }
+
+  private getForwardMediaPath(message: any): string {
+    if (!message) return '';
+    try {
+      const paths = typeof message.local_paths === 'string' ? JSON.parse(message.local_paths || '{}') : (message.local_paths || {});
+      const candidate = paths.file || paths.video || paths.voice || paths.main || paths.hd
+        || Object.values(paths).find((value: any) => typeof value === 'string' && value) || '';
+      if (!candidate || typeof candidate !== 'string') return '';
+      const normalized = isLocalMediaUrl(candidate)
+        ? localMediaUrlToPath(candidate, { windows: process.platform === 'win32' })
+        : candidate;
+      return fs.existsSync(normalized) ? normalized : '';
+    } catch {
+      return '';
+    }
+  }
+
+  private isForwardMedia(message: any, trigger: any): boolean {
+    const attachment = Array.isArray(trigger?.attachments) ? trigger.attachments[0] : trigger?.attachments;
+    const type = String(
+      message?.msg_type || message?.type || trigger?.msgType ||
+      attachment?.attachmentType || attachment?.type || '',
+    ).toLowerCase();
+    return ['image', 'photo', 'picture', 'video', 'video_note', 'audio', 'voice', 'file', 'document', 'sticker'].includes(type);
+  }
+
+  /** Wait only for the downloader of the message currently being forwarded. */
+  private async waitForForwardMedia(accountId: string, messageId: string, initialMessage: any): Promise<any> {
+    const deadline = Date.now() + 30_000;
+    let message = initialMessage;
+    while (Date.now() < deadline) {
+      if (this.getForwardMediaPath(message)) return message;
+      await new Promise(resolve => setTimeout(resolve, 400));
+      try { message = DatabaseService.getInstance().getMessageById(accountId, messageId) || message; } catch {}
+    }
+    return message;
+  }
+
+  /** targetThreadType is a Zalo-only knob. Facebook resolves the target from its DB. */
+  private resolveForwardTargetThreadType(channel: string, cfg: Record<string, any>): number | undefined {
+    if (channel !== 'zalo' || cfg.targetThreadType === undefined || cfg.targetThreadType === '') return undefined;
+    return Number(cfg.targetThreadType) === 1 ? 1 : 0;
+  }
+
+  private async sendForwardText(channel: string, accountId: string, chatId: string, text: string, threadType?: number): Promise<{ success: boolean; messageId?: string; error?: string }> {
+    if (channel === 'zalo') {
+      try {
+        const result = await this.getApi(accountId).sendMessage({ msg: text, attachments: [] }, chatId, threadType ?? 0);
+        return { success: result?.success !== false, messageId: result?.msgId || result?.messageId };
+      } catch (err: any) { return { success: false, error: err.message }; }
+    }
+    if (channel === 'facebook') {
+      const typeChat = threadType === 0 ? 'user' : threadType === 1 ? null : undefined;
+      const result = await FacebookSendService.sendTextMessage({ accountId: this.resolveFBAccountId(accountId), threadId: chatId, body: text, typeChat });
+      return { success: !!result.success, messageId: result.messageId, error: result.error };
+    }
+    if (channel === 'telegram_bot') return TelegramBot.sendMessage(accountId, chatId, text);
+    if (channel === 'telegram_user') return TelegramUser.sendMessage(accountId, chatId, text);
+    return { success: false, error: tr('Kênh đích không hỗ trợ: {{channel}}', { channel }) };
+  }
+
+  private async sendForwardMedia(channel: string, accountId: string, chatId: string, filePath: string, mediaType: string, threadType?: number): Promise<{ success: boolean; messageId?: string; error?: string }> {
+    const kind = mediaType.toLowerCase();
+    const isImage = ['photo', 'image', 'picture'].includes(kind);
+    const isVideo = ['video', 'video_note'].includes(kind);
+    if (channel === 'zalo') {
+      try {
+        const result = await this.getApi(accountId).sendMessage({ msg: '', attachments: [filePath] }, chatId, threadType ?? 0);
+        return { success: result?.success !== false, messageId: result?.msgId || result?.messageId };
+      } catch (err: any) { return { success: false, error: err.message }; }
+    }
+    if (channel === 'facebook') {
+      // DEPLAO_ADAPTER: Delegate to FacebookSendService.sendAttachment().
+      const typeChat = threadType === 0 ? 'user' : threadType === 1 ? null : undefined;
+      return FacebookSendService.sendAttachment({
+        accountId: this.resolveFBAccountId(accountId),
+        threadId: chatId,
+        filePath,
+        typeChat,
+      });
+    }
+    if (channel === 'telegram_bot') {
+      if (isImage) return TelegramBot.sendPhoto(accountId, chatId, filePath);
+      if (isVideo) return TelegramBot.sendVideo(accountId, chatId, filePath);
+      return TelegramBot.sendDocument(accountId, chatId, filePath);
+    }
+    if (channel === 'telegram_user') return TelegramUser.sendFile(accountId, chatId, filePath, '');
+    return { success: false, error: tr('Kênh đích không hỗ trợ: {{channel}}', { channel }) };
+  }
+
+  private async forwardNativeMessage(channel: string, accountId: string, sourceChatId: string, targetChatId: string, messageId: string, sourceMessage: any): Promise<{ success: boolean; error?: string }> {
+    if (channel === 'telegram_user' || channel === 'telegram_bot') {
+      return this.forwardTelegramMessage(accountId, sourceChatId, targetChatId, messageId);
+    }
+    if (channel === 'facebook') {
+      // DEPLAO_ADAPTER: Don't pass source message type — forwardMessage()
+      // resolves target thread kind from DB via resolveThreadKind().
+      // Passing sourceMessage.is_group would incorrectly route a group→user
+      // forward as group, or user→group as user.
+      try {
+        const service = await FacebookService.getInstance(this.resolveFBAccountId(accountId));
+        const result = await service.forwardMessage(messageId, targetChatId);
+        return { success: !!result.success, error: result.error };
+      } catch (err: any) { return { success: false, error: err.message }; }
+    }
+    if (channel === 'zalo') {
+      try {
+        const result = await this.getApi(accountId).forwardMessage({
+          message: '', reference: { id: messageId, ts: sourceMessage?.timestamp || Date.now(), logSrcType: 0, fwLvl: 0 },
+        }, [targetChatId], Number(sourceMessage?.thread_type || 0));
+        return { success: result?.success !== false, error: result?.error };
+      } catch (err: any) { return { success: false, error: err.message }; }
+    }
+    return { success: false, error: tr('Kênh nguồn không hỗ trợ: {{channel}}', { channel }) };
   }
 
   // ─── Telegram Helpers ─────────────────────────────────────────────────────
@@ -3049,6 +4816,30 @@ class WorkflowEngineService {
       if (this.isTelegramBotAccount(accountId)) {
         return await TelegramBot.sendDocument(accountId, chatId, filePath, caption);
       }
+      return await TelegramUser.sendFile(accountId, chatId, filePath, caption);
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  private async sendTelegramVideo(accountId: string, chatId: string, filePath: string, caption: string): Promise<{ success: boolean; messageId?: string; error?: string }> {
+    try {
+      if (this.isTelegramBotAccount(accountId)) {
+        return await TelegramBot.sendVideo(accountId, chatId, filePath, caption);
+      }
+      // MTProto: sendFile auto-detects media type from the file (mp4 → video).
+      return await TelegramUser.sendFile(accountId, chatId, filePath, caption);
+    } catch (err: any) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  private async sendTelegramVoice(accountId: string, chatId: string, filePath: string, caption: string): Promise<{ success: boolean; messageId?: string; error?: string }> {
+    try {
+      if (this.isTelegramBotAccount(accountId)) {
+        return await TelegramBot.sendVoice(accountId, chatId, filePath, caption);
+      }
+      // MTProto: sendFile auto-detects media type from the file (ogg → voice note).
       return await TelegramUser.sendFile(accountId, chatId, filePath, caption);
     } catch (err: any) {
       return { success: false, error: err.message };
@@ -3149,6 +4940,9 @@ class WorkflowEngineService {
     const adj = new Map<string, string[]>();
     for (const node of wf.nodes) { inDegree.set(node.id, 0); adj.set(node.id, []); }
     for (const edge of wf.edges) {
+      // These dashed edges document an interaction route in the editor. They
+      // are activated only by an actual Bot API callback, never by normal flow.
+      if (edge.data?.telegramInline) continue;
       adj.get(edge.source)?.push(edge.target);
       inDegree.set(edge.target, (inDegree.get(edge.target) ?? 0) + 1);
     }
@@ -3163,13 +4957,55 @@ class WorkflowEngineService {
         if (d === 0) queue.push(next);
       }
     }
-    // ⚠️ Nếu graph có cycle, topological sort không thể xử lý
-    // Chỉ trả về nodes có thể sort được (không cycle)
+    // ⚠️ If the graph has a cycle, the topological sort cannot process it
+    // Only return nodes that can be sorted (no cycle)
     Logger.warn(`[WorkflowEngine] topologicalSort: ${result.length}/${wf.nodes.length} nodes sorted, ${wf.nodes.length - result.length} nodes skipped due to cycle(s)`);
     return result;
   }
 
-  /** Resolve target thread IDs từ cfg, hỗ trợ cả threadIds (mảng JSON) và threadId (string cũ) */
+  /**
+   * Nodes that only run after a Telegram Bot inline button is pressed: the buttons' target nodes (from the keyboards and the
+   * dashed route edges) and what follows them, minus anything the trigger also reaches through normal edges. Without this
+   * the normal run executed them right away (they have no incoming normal edge), before anyone pressed a button.
+   */
+  private inlineButtonOnlyNodes(wf: Workflow, triggeredBy: string): Set<string> {
+    const targets = new Set<string>();
+    for (const edge of wf.edges) if (edge.data?.telegramInline) targets.add(edge.target);
+    for (const node of wf.nodes) {
+      const keyboard = node.type === 'tgbot.action.sendMessage' ? node.config?.keyboard : null;
+      if (!keyboard?.enabled || keyboard.type !== 'inline' || !Array.isArray(keyboard.rows)) continue;
+      for (const button of keyboard.rows.flat()) {
+        if (button && (button.action || 'node') === 'node' && button.targetNodeId) targets.add(String(button.targetNodeId));
+      }
+    }
+    const result = new Set<string>();
+    if (!targets.size) return result;
+    for (const target of targets) {
+      if (!wf.nodes.some(node => node.id === target)) continue;
+      for (const id of this.getReachableWorkflowNodes(wf, target)) result.add(id);
+    }
+    const trigger = wf.nodes.find(node => node.type === triggeredBy)
+      || wf.nodes.find(node => node.type.startsWith('trigger.') || node.type.includes('.trigger.'));
+    if (trigger) for (const id of this.getReachableWorkflowNodes(wf, trigger.id)) result.delete(id);
+    return result;
+  }
+
+  /** Nodes to execute after an inline button is pressed (normal edges only). */
+  private getReachableWorkflowNodes(wf: Workflow, startNodeId: string): Set<string> {
+    const reached = new Set<string>([startNodeId]);
+    const queue = [startNodeId];
+    while (queue.length) {
+      const nodeId = queue.shift()!;
+      for (const edge of wf.edges) {
+        if (edge.source !== nodeId || edge.data?.telegramInline || reached.has(edge.target)) continue;
+        reached.add(edge.target);
+        queue.push(edge.target);
+      }
+    }
+    return reached;
+  }
+
+  /** Resolve target thread IDs from cfg, supports both threadIds (JSON array) and the old threadId (string) */
   private resolveTargetThreadIds(cfg: Record<string, any>, triggerThreadId?: string): string[] {
     if (cfg.threadIds) {
       try {
@@ -3177,9 +5013,135 @@ class WorkflowEngineService {
         if (Array.isArray(parsed) && parsed.length > 0) return parsed.map(String);
       } catch {}
     }
+    if (cfg.threadIdsExpr) {
+      try {
+        const parsed = JSON.parse(String(cfg.threadIdsExpr));
+        // An empty dynamic list means "nobody", never "the conversation that triggered the workflow"
+        if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+      } catch {}
+    }
+    // threadIds with one plain id (not a JSON array): the conversation picker used to ignore contactMode
+    // → the single id was saved and ignored (sent to the trigger conversation). Placed after threadIdsExpr so the dynamic list
+    // (select recipients) still takes priority, as before.
+    if (typeof cfg.threadIds === 'string' && cfg.threadIds.trim() && !cfg.threadIds.trim().startsWith('[')) {
+      const ids = parseIdList(cfg.threadIds);
+      if (ids.length > 0) return ids;
+    }
     if (cfg.threadId) return [String(cfg.threadId)];
     if (triggerThreadId) return [triggerThreadId];
     return [];
+  }
+
+  /**
+   * Audience: resolve the threadId list from the chosen source
+   * (friends / group members / local label / CRM contacts) for the Zalo account.
+   * Returns threadIds + items so the send node can loop over each recipient.
+   */
+  private async resolveAudience(cfg: Record<string, any>, ctx: ExecutionContext): Promise<{ threadIds: string[]; items: Array<{ threadId: string; name: string }> }> {
+    const db = DatabaseService.getInstance();
+    const owner = String(cfg.accountId || cfg.pageId || ctx.pageId || '');
+    const limit = Math.max(1, Math.min(5000, Number(cfg.limit || 500)));
+    const source = cfg.source || 'friends';
+    // Exclude recipients (excludeIds): applied BEFORE the limit so there are still `limit` recipients when possible
+    const excludedIds = new Set(parseIdList(cfg.excludeIds));
+    const notExcluded = (id: unknown): boolean => !excludedIds.has(String(id ?? '').trim());
+    let threadIds: string[] = [];
+    let items: Array<{ threadId: string; name: string }> = [];
+
+    if (!owner) return { threadIds, items };
+
+    switch (source) {
+      case 'friends': {
+        const friends = db.getFriends(owner).filter(f => notExcluded(f.userId)).slice(0, limit);
+        threadIds = friends.map(f => String(f.userId)).filter(Boolean);
+        items = friends.map(f => ({ threadId: String(f.userId), name: f.displayName || f.userId }));
+        break;
+      }
+      case 'group_members': {
+        if (!cfg.groupId) throw new Error(tr('[logic.forEachContact] groupId required khi chọn nguồn "thành viên nhóm"'));
+        const members = db.getGroupMembers(owner, String(cfg.groupId)).filter(m => notExcluded(m.member_id)).slice(0, limit);
+        threadIds = members.map(m => String(m.member_id)).filter(Boolean);
+        items = members.map(m => ({ threadId: String(m.member_id), name: m.display_name || m.member_id }));
+        break;
+      }
+      case 'labels': {
+        // The label picker saves "local:<id>" (the Zalo label "zalo:<acc>:<id>" does not apply to this source) or a number.
+        // Labels were chosen but none is usable → nobody (for bulk sends: does not expand to "all labels").
+        const rawLabelIds: unknown[] = Array.isArray(cfg.labelIds) ? cfg.labelIds : [];
+        const labelIds: number[] = rawLabelIds
+          .map((x: any) => {
+            const value = String(x ?? '').trim();
+            if (value.startsWith('zalo:')) return NaN;
+            return Number(value.startsWith('local:') ? value.slice('local:'.length) : value);
+          })
+          .filter((id: number) => Number.isFinite(id));
+        const rows = db.getLocalLabelThreads(owner);
+        const filtered = rawLabelIds.length ? rows.filter(r => labelIds.includes(Number(r.label_id))) : rows;
+        const unique = [...new Set(filtered.map(r => String(r.thread_id)).filter(Boolean))].filter(notExcluded).slice(0, limit);
+        threadIds = unique;
+        items = unique.map(t => ({ threadId: t, name: t }));
+        break;
+      }
+      case 'crm_contacts': {
+        // getCRMContacts pages by limit → fetch extra rows equal to the number of excluded ids, so the recipient count is not short
+        // (the extra count is capped so the IN (...) clause does not exceed SQLite's parameter limit)
+        const res = db.getCRMContacts(owner, { limit: limit + Math.min(excludedIds.size, 20000) });
+        const contacts = res.contacts.filter((c: any) => notExcluded(c.contact_id)).slice(0, limit);
+        threadIds = contacts.map((c: any) => String(c.contact_id)).filter(Boolean).slice(0, limit);
+        items = contacts.map((c: any) => ({ threadId: String(c.contact_id), name: c.display_name || c.alias || c.contact_id }));
+        break;
+      }
+      default:
+        throw new Error(`[logic.forEachContact] unsupported source: ${source}`);
+    }
+
+    return { threadIds, items };
+  }
+
+  /**
+   * Converts the editor's compact keyboard model to Telegram Bot API markup.
+   * Never invent callback payloads: generic callbacks must be supplied by the
+   * editor, while routed buttons use a short button id payload (Bot API caps
+   * callback_data at 64 bytes).
+   */
+  private buildTelegramBotReplyMarkup(keyboard: any): Record<string, any> | undefined {
+    if (!keyboard?.enabled) return undefined;
+    const rows = Array.isArray(keyboard.rows) ? keyboard.rows : [];
+    if (!rows.length) return undefined;
+
+    if (keyboard.type === 'reply') {
+      const replyKeyboard = rows
+        .map((row: any) => (Array.isArray(row) ? row : [row]))
+        .map((row: any[]) => row
+          .map(btn => String(btn?.text || '').trim())
+          .filter(Boolean),
+        )
+        .filter((row: string[]) => row.length > 0);
+      return replyKeyboard.length ? {
+        keyboard: replyKeyboard,
+        resize_keyboard: keyboard.resize !== false,
+        one_time_keyboard: !!keyboard.oneTime,
+        is_persistent: !!keyboard.persistent,
+      } : undefined;
+    }
+
+    const inlineKeyboard = rows
+      .map((row: any) => (Array.isArray(row) ? row : [row]))
+      .map((row: any[]) => row.map((btn: any) => {
+        const text = String(btn?.text || '').trim();
+        if (!text) return null;
+        if (btn.action === 'url') {
+          const url = String(btn.url || '').trim();
+          return url ? { text, url } : null;
+        }
+        const callbackData = btn.action === 'node'
+          ? `dlw:n:${String(btn.id || '').trim()}`
+          : String(btn.callbackData || '').trim();
+        if (!callbackData || Buffer.byteLength(callbackData, 'utf8') > 64) return null;
+        return { text, callback_data: callbackData };
+      }).filter(Boolean))
+      .filter((row: any[]) => row.length > 0);
+    return inlineKeyboard.length ? { inline_keyboard: inlineKeyboard } : undefined;
   }
 
   private renderConfig(config: Record<string, any>, ctx: ExecutionContext): Record<string, any> {
@@ -3190,6 +5152,52 @@ class WorkflowEngineService {
     return rendered;
   }
 
+  /**
+   * A text-format node is commonly connected directly to a notification node.
+   * Make that connection useful without requiring users to paste a node token
+   * into the message field. An explicit message (including a template that
+   * renders empty) remains authoritative, so a mistyped variable is not
+   * replaced with unrelated workflow data.
+   */
+  private resolveMessageFromConfigOrUpstream(
+    node: WorkflowNode,
+    cfg: Record<string, any>,
+    ctx: ExecutionContext,
+    wf: Workflow,
+  ): { text: string; source: 'config' | 'upstream' | 'none' } {
+    const configured = String(node.config?.message ?? node.config?.text ?? '').trim();
+    const rendered = String(cfg.message ?? cfg.text ?? '').trim();
+    if (configured || rendered) return { text: rendered, source: rendered ? 'config' : 'none' };
+
+    const directSources = wf.edges
+      .filter(edge => edge.target === node.id && !edge.data?.telegramInline)
+      .map(edge => edge.source);
+    for (const sourceId of directSources) {
+      const text = this.getTextOutput(ctx.nodes[sourceId]?.output);
+      if (text) return { text, source: 'upstream' };
+    }
+
+    // Legacy workflows can omit the visual edge while still execute in order.
+    // Only consider dedicated text-producing nodes to avoid sending a JSON
+    // object or an IF result by accident.
+    for (const sourceId of Object.keys(ctx.nodes).reverse()) {
+      const sourceNode = ctx._wfNodes?.find(candidate => candidate.id === sourceId);
+      if (!sourceNode || !['data.textFormat', 'data.randomPick', 'data.dateFormat', 'ai.generateText'].includes(sourceNode.type)) continue;
+      const text = this.getTextOutput(ctx.nodes[sourceId]?.output);
+      if (text) return { text, source: 'upstream' };
+    }
+    return { text: '', source: 'none' };
+  }
+
+  private getTextOutput(output: any): string {
+    if (typeof output === 'string') return output.trim();
+    if (!output || typeof output !== 'object') return '';
+    for (const key of ['result', 'text', 'message', 'content']) {
+      if (typeof output[key] === 'string' && output[key].trim()) return output[key].trim();
+    }
+    return '';
+  }
+
   private renderTemplate(template: string, ctx: ExecutionContext): string {
     return template.replace(/\{\{\s*([\s\S]*?)\s*\}\}/gu, (_, raw) => {
       try {
@@ -3198,10 +5206,11 @@ class WorkflowEngineService {
           const val = this.getNestedValue(ctx.trigger, expr.slice(9));
           return String(val ?? '');
         }
-        if (expr.startsWith('$var.'))       return String(ctx.variables?.[expr.slice(5)] ?? '');
+        if (expr.startsWith('$var.'))       return this.formatVariableValue(this.getVariableValue(ctx, expr.slice(5)));
         if (expr === '$pageId')             return ctx.pageId ?? '';
-        if (expr === '$date.now')           return new Date().toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
-        if (expr === '$date.today')         return new Date().toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+        // Text sent to customers: Vietnamese date format whatever the app UI language is
+        if (expr === '$date.now')           return new Date().toLocaleString(workflowLocale(''), { timeZone: 'Asia/Ho_Chi_Minh' });
+        if (expr === '$date.today')         return new Date().toLocaleDateString(workflowLocale(''), { timeZone: 'Asia/Ho_Chi_Minh' });
         if (expr.startsWith('$node.')) {
           const rest = expr.slice(6);
           const dotIdx = rest.indexOf('.');
@@ -3252,6 +5261,62 @@ class WorkflowEngineService {
     });
   }
 
+  /**
+   * {{ $var.<name> }}: a saved variable, or one field of a variable. Items of "Lặp qua danh sách" (loop over list) are often objects
+   * ({{ $var.item.name }}, {{ $var.item.variants[0].sku }}). A variable name with a dot, saved verbatim, still takes priority.
+   */
+  private getVariableValue(ctx: ExecutionContext, path: string): any {
+    const vars = ctx.variables || {};
+    if (Object.prototype.hasOwnProperty.call(vars, path)) return vars[path];
+    return /[.[]/.test(path) ? this.getNestedValue(vars, path) : undefined;
+  }
+
+  /** Object / array variable (list item) → JSON instead of "[object Object]". */
+  private formatVariableValue(value: any): string {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'object') {
+      try { return JSON.stringify(value); } catch { return ''; }
+    }
+    return String(value);
+  }
+
+  /**
+   * List of the "Lặp qua danh sách" (loop over list) node: if the field holds only one {{ … }} variable, take its raw value (e.g. the array
+   * {{ $node.n3.products }} of a previous step; rendering it to a string would lose the data). Otherwise read the rendered string
+   * (a JSON array, or one item per line).
+   */
+  private resolveForEachItems(raw: unknown, rendered: unknown, ctx: ExecutionContext): any[] {
+    if (Array.isArray(raw)) return raw;
+    const single = typeof raw === 'string' ? /^\s*\{\{\s*([\s\S]*?)\s*\}\}\s*$/.exec(raw) : null;
+    if (single) return parseForEachList(this.resolveExpressionValue(single[1].trim(), ctx));
+    return parseForEachList(typeof rendered === 'string' ? rendered : '');
+  }
+
+  /** Raw value (not converted to a string) of a variable: $trigger.*, $var.*, $node.<id or node name>.<field>. */
+  private resolveExpressionValue(expr: string, ctx: ExecutionContext): any {
+    if (expr.startsWith('$trigger.')) return this.getNestedValue(ctx.trigger, expr.slice(9));
+    if (expr.startsWith('$var.')) return this.getVariableValue(ctx, expr.slice(5));
+    if (!expr.startsWith('$node.')) return undefined;
+    const rest = expr.slice(6);
+    const dotIdx = rest.indexOf('.');
+    if (dotIdx === -1) return undefined;
+    const nodeRef = rest.slice(0, dotIdx);
+    const field = rest.slice(dotIdx + 1);
+    // Find the node the same way as renderTemplate: by id, then by node name, then "nN" = the Nth node (id of old templates)
+    let found: { output: any } | null = null;
+    for (const [nid, ndata] of Object.entries(ctx.nodes)) {
+      const labelOrId = ctx._wfNodes?.find(n => n.id === nid)?.label || nid;
+      if (nid === nodeRef || labelOrId === nodeRef) { found = ndata; break; }
+    }
+    if (!found) {
+      const idxMatch = nodeRef.match(/^n(\d+)$/);
+      const target = idxMatch && ctx._wfNodes ? ctx._wfNodes[parseInt(idxMatch[1], 10) - 1] : undefined;
+      if (target && ctx.nodes[target.id]) found = ctx.nodes[target.id];
+    }
+    if (!found) return undefined;
+    return field === 'output' ? found.output : this.getNestedValue(found.output, field);
+  }
+
   private getNestedValue(obj: any, path: string): any {
     return path.split('.').reduce((acc, key) => {
       if (acc === null || acc === undefined) return '';
@@ -3299,24 +5364,6 @@ class WorkflowEngineService {
    * Supports numbers and time strings (HH:MM or HH:MM:SS).
    * Returns positive if left > right, negative if left < right, 0 if equal.
    */
-  private compareValues(left: string, right: string): number {
-    // Try numeric comparison first
-    const ln = Number(left), rn = Number(right);
-    if (!isNaN(ln) && !isNaN(rn)) return ln - rn;
-
-    // Try time comparison: HH:MM or HH:MM:SS
-    const parseTime = (s: string): number | null => {
-      const m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
-      if (!m) return null;
-      return parseInt(m[1]) * 3600 + parseInt(m[2]) * 60 + (parseInt(m[3] || '0'));
-    };
-    const lt = parseTime(left), rt = parseTime(right);
-    if (lt !== null && rt !== null) return lt - rt;
-
-    // Fallback: string comparison (lexicographic)
-    return left.localeCompare(right, 'vi');
-  }
-
   /** Get the OpenAI-compatible chat/completions URL for a given platform */
   private getOpenAICompatibleUrl(platform: string): string {
     switch (platform) {
@@ -3333,32 +5380,27 @@ class WorkflowEngineService {
     }
   }
 
-  /** Resolve an OpenAI-compatible endpoint from a base URL or full URL. */
-  private resolveWorkflowAIUrl(platform: string, baseUrl?: string): string {
-    if (!baseUrl) return this.getOpenAICompatibleUrl(platform);
-    let base = String(baseUrl).trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
-    if (!/\/v\d+$/.test(base)) base += '/v1';
-    return `${base}/chat/completions`;
-  }
-
-  /** Local OpenAI-compatible servers (no API key required, slower inference) */
-  private isLocalPlatform(platform: string): boolean {
-    return platform === 'ollama' || platform === 'lmstudio';
-  }
-
-  /** Normalize legacy/incorrect model names to current API model IDs */
-  private normalizeModelName(model: string): string {
-    const aliases: Record<string, string> = {
-      'deepseek-chat-v3.2':    'deepseek-v4-flash',
-      'deepseek-chat-v3.1':    'deepseek-v4-flash',
-      'deepseek-reasoner-r1.5':'deepseek-v4-pro',
-      'gemini-3.1-pro':        'gemini-3.1-pro-preview',
-      'gemini-3.1-flash':      'gemini-3.5-flash',
-      'gemini-3.0-flash':      'gemini-3-flash-preview',
-      'gemini-3.0-flash-lite': 'gemini-3-flash-preview',
+  /**
+   * Manual (non-assistant) AI node settings. Xkiro nodes, and OpenAI-compatible
+   * nodes without their own API key, fall back to Settings → AI dùng chung
+   * (the global OpenAI-compatible config, Xkiro by default).
+   */
+  private resolveManualAI(cfg: Record<string, any>): { platform: string; model: string; apiKey: string; baseUrl: string | null } {
+    const platform = String(cfg.platform || 'openai');
+    const configuredModel = String((cfg.model === '__custom__' ? cfg.customModel : cfg.model) || '').trim();
+    const ownProvider = ['gemini', 'claude', 'plugin', 'ollama', 'lmstudio'].includes(platform);
+    if (ownProvider || (cfg.apiKey && platform !== 'xkiro')) {
+      return { platform, model: configuredModel, apiKey: String(cfg.apiKey || ''), baseUrl: cfg.baseUrl || null };
+    }
+    const globalAI = AIConfigService.getInstance().getConfig();
+    return {
+      platform: 'xkiro',
+      // A non-Xkiro model id (e.g. gpt-*) would not exist on the shared endpoint.
+      model: (platform === 'xkiro' ? configuredModel : '') || globalAI.model,
+      apiKey: String(cfg.apiKey || globalAI.apiKey || ''),
+      baseUrl: cfg.baseUrl || globalAI.endpoint || null,
     };
-    return aliases[model] ?? model;
-}
+  }
 
   /** Convert OpenAI-format messages to Google Gemini format */
   private openaiMessagesToGemini(messages: Array<{ role: string; content: string }>): any[] {
@@ -3411,7 +5453,7 @@ class WorkflowEngineService {
    * Parse structured AI JSON response: [{type:"text",content:"..."}, {type:"image",content:["url",...]}]
    * Returns null if the message is not structured JSON, otherwise returns the parsed array.
    */
-  // parseStructuredAIResponse → moved to utils/aiUtils.ts
+  // parseStructuredAIResponse → moved to shared/ai/aiUtils.ts
 
   /**
    * Download a URL to a temporary file. Returns the local temp file path.

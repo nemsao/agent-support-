@@ -11,7 +11,7 @@
 
 // ── Node catalog access (workflowConfig lives in the UI tree but is a
 //    plain data module — safe to require from the main process) ────────────
-import { NODE_GROUPS, DEFAULT_CONFIGS } from '../../ui/components/workflow/workflowConfig';
+import { NODE_GROUPS, DEFAULT_CONFIGS } from '../../ui/components/workflow/nodes/workflowConfig';
 
 export interface WfNode { id: string; type: string; label?: string; config?: Record<string, any>; }
 export interface WfEdge { source: string; sourceHandle?: string; target: string; }

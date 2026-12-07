@@ -13,6 +13,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waArmadilloXMA"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
+	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	"go.mau.fi/whatsmeow/types/events"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix"
@@ -28,6 +29,10 @@ const (
 	facebookThumbsUpSmallStickerID  int64 = 369239263222822
 	facebookThumbsUpMediumStickerID int64 = 369239343222814
 	facebookThumbsUpLargeStickerID  int64 = 369239383222810
+	standaloneUpsertGraceMs               = int64((2 * time.Minute) / time.Millisecond)
+	standaloneUpsertFutureSkewMs          = int64((5 * time.Minute) / time.Millisecond)
+	recentMessageTTLms                    = int64((10 * time.Minute) / time.Millisecond)
+	recentMessageSweepIntervalMs          = int64(time.Minute / time.Millisecond)
 )
 
 // EventType represents the type of event
@@ -71,6 +76,9 @@ type UserInfo struct {
 type InitialData struct {
 	Threads  []*Thread  `json:"threads"`
 	Messages []*Message `json:"messages"`
+	// DEPLAO_ADAPTER: group members and people (names, pictures) of the page.
+	Participants []*ThreadParticipants `json:"participants,omitempty"`
+	People       []*PersonRow          `json:"people,omitempty"`
 }
 
 // Thread represents a conversation thread
@@ -80,6 +88,13 @@ type Thread struct {
 	Name                    string `json:"name"`
 	LastActivityTimestampMs int64  `json:"lastActivityTimestampMs"`
 	Snippet                 string `json:"snippet"`
+	// DEPLAO_ADAPTER: folder ("inbox", "pending" = message request, "spam"...),
+	// group picture and mute state (deplao_events.go).
+	FolderName       string `json:"folderName,omitempty"`
+	ParentThreadKey  int64  `json:"parentThreadKey,omitempty"`
+	PictureURL       string `json:"pictureUrl,omitempty"`
+	MuteExpireTimeMs int64  `json:"muteExpireTimeMs,omitempty"`
+	IsMessageRequest bool   `json:"isMessageRequest,omitempty"`
 }
 
 // Attachment represents a media attachment
@@ -103,6 +118,26 @@ type Attachment struct {
 	MediaSHA256    []byte `json:"mediaSha256,omitempty"`
 	MediaEncSHA256 []byte `json:"mediaEncSha256,omitempty"`
 	DirectPath     string `json:"directPath,omitempty"`
+	// DEPLAO_ADAPTER: Page template / XMA card fields (type "template"; see xma.go).
+	Title    string            `json:"title,omitempty"`
+	Subtitle string            `json:"subtitle,omitempty"`
+	Header   string            `json:"header,omitempty"`
+	Body     string            `json:"body,omitempty"`
+	Footer   string            `json:"footer,omitempty"`
+	ImageURL string            `json:"imageUrl,omitempty"`
+	Buttons  []*TemplateButton `json:"buttons,omitempty"`
+	Items    []*TemplateItem   `json:"items,omitempty"`
+	XmaType  string            `json:"xmaType,omitempty"`
+	// DEPLAO_ADAPTER: media refresh key, shared reel / video of a card, live
+	// location and call logs (type "call", deplao_events.go).
+	AttachmentFbid string `json:"attachmentFbid,omitempty"`
+	PlayableURL    string `json:"playableUrl,omitempty"`
+	// DEPLAO_ADAPTER: view-once / replayable media (deplao_incoming.go).
+	ViewOnce         bool   `json:"viewOnce,omitempty"`
+	PlayableMimeType string `json:"playableMimeType,omitempty"`
+	Live             bool   `json:"live,omitempty"`
+	CallType         string `json:"callType,omitempty"`
+	Missed           bool   `json:"missed,omitempty"`
 }
 
 // ReplyTo represents reply info
@@ -133,6 +168,12 @@ type Message struct {
 	ReplyTo     *ReplyTo      `json:"replyTo,omitempty"`
 	Mentions    []*Mention    `json:"mentions,omitempty"`
 	IsAdminMsg  bool          `json:"isAdminMsg,omitempty"`
+	// DEPLAO_ADAPTER: history rows of unsent messages (live unsends arrive as
+	// messageUnsend events) and messages whose content the bridge cannot show.
+	IsUnsent    bool   `json:"isUnsent,omitempty"`
+	Unsupported string `json:"unsupported,omitempty"`
+	// DEPLAO_ADAPTER: poll created / changed by this admin message.
+	Poll *PollInfo `json:"poll,omitempty"`
 }
 
 // MessageEditEvent represents a message edit
@@ -205,6 +246,13 @@ type E2EEMessage struct {
 	Attachments []*Attachment `json:"attachments,omitempty"`
 	ReplyTo     *ReplyTo      `json:"replyTo,omitempty"`
 	Mentions    []*Mention    `json:"mentions,omitempty"`
+	// DEPLAO_ADAPTER: kind of content the bridge cannot show (view_once,
+	// payment, contact…); the app renders a placeholder instead of an empty bubble.
+	Unsupported string `json:"unsupported,omitempty"`
+	// DEPLAO_ADAPTER: self-delete timer of the message in seconds, counted
+	// after it is read when DisappearAfterRead (deplao_threads.go).
+	DisappearSeconds   int64 `json:"disappearSeconds,omitempty"`
+	DisappearAfterRead bool  `json:"disappearAfterRead,omitempty"`
 }
 
 // getEventTypeName returns the type name of an event
@@ -221,28 +269,43 @@ func getEventTypeName(evt any) string {
 
 // handleEvent handles messagix events
 func (c *Client) handleEvent(ctx context.Context, evt any) {
-	// Emit raw event for all incoming LightSpeed events
-	c.emitEvent(EventTypeRaw, &RawEvent{
-		From: RawEventSourceLightSpeed,
-		Type: getEventTypeName(evt),
-		Data: evt,
-	})
+	// Emit raw event for all incoming LightSpeed events.
+	// DEPLAO_ADAPTER: not when quietRaw is set (normal log levels): a whole
+	// LSTable is serialised for every socket payload and the app discards it.
+	if !c.quietRaw {
+		c.emitEvent(EventTypeRaw, &RawEvent{
+			From: RawEventSourceLightSpeed,
+			Type: getEventTypeName(evt),
+			Data: evt,
+		})
+	}
 
 	switch e := evt.(type) {
 	case *messagix.ConnectedEvent:
-		c.emitEvent(EventTypeReady, nil)
+		c.emitEvent(EventTypeReady, map[string]any{
+			"isNewSession": false,
+		})
 
 	case *messagix.ReconnectedEvent:
+		c.openRealtimeMessageWindow(standaloneUpsertGraceMs)
 		c.emitEvent(EventTypeReconnected, nil)
 
 	case *messagix.TransientDisconnectEvent:
+		message := "Messenger socket disconnected"
+		if e.Err != nil {
+			message = e.Err.Error()
+		}
 		c.emitEvent(EventTypeError, &ErrorEvent{
-			Message: e.Err.Error(),
+			Message: message,
 		})
 
 	case *messagix.PermanentErrorEvent:
+		message := "Messenger connection failed permanently"
+		if e.Err != nil {
+			message = e.Err.Error()
+		}
 		c.emitEvent(EventTypeError, &ErrorEvent{
-			Message: e.Err.Error(),
+			Message: message,
 			Code:    1,
 		})
 
@@ -253,14 +316,23 @@ func (c *Client) handleEvent(ctx context.Context, evt any) {
 
 // handleTable processes a table from publish response
 func (c *Client) handleTable(tbl *table.LSTable) {
+	// DEPLAO_ADAPTER: thread keys of encrypted chats become their chat ids (deplao_threads.go).
+	c.learnHybridThreads(tbl)
+	c.remapHybridThreadKeys(tbl)
 	for _, thread := range tbl.LSDeleteThenInsertThread {
 		c.cacheThread(convertThread(thread))
 	}
+	// DEPLAO_ADAPTER: thread folders / mute / deletes before the messages.
+	c.emitThreadTables(tbl)
 
 	// Process wrapped messages (includes attachments info)
 	// upsert = sync/backfill messages (should NOT emit events)
 	// insert = new real-time messages (should emit events)
-	_, insert := tbl.WrapMessages()
+	upsert, insert := tbl.WrapMessages()
+	// DEPLAO_ADAPTER: all CTAs + carousel items of this table (xma.go).
+	extras := newTableExtras(tbl)
+	// DEPLAO_ADAPTER: range-backed upserts answer a waiting history request (history.go).
+	c.deliverHistory(tbl, upsert, extras)
 
 	// Track handled message IDs to avoid duplicates
 	handledMsgIds := make(map[string]bool)
@@ -276,13 +348,24 @@ func (c *Client) handleTable(tbl *table.LSTable) {
 				continue
 			}
 			handledMsgIds[msg.MessageId] = true
+			if !c.claimMessageID(msg.MessageId) {
+				continue
+			}
 		}
-		c.emitEvent(EventTypeMessage, c.convertWrappedMessage(msg))
+		c.emitEvent(EventTypeMessage, c.convertWrappedMessage(msg, extras))
 	}
 
 	// Handle simple inserted messages (fallback) - skip if already handled
 	for _, msg := range tbl.LSInsertMessage {
 		if handledMsgIds[msg.MessageId] {
+			continue
+		}
+		if msg.MessageId == "" {
+			// WrapMessages already emitted this entry once. Without an ID there is
+			// no stable key for the raw fallback to distinguish it.
+			continue
+		}
+		if msg.MessageId != "" && !c.claimMessageID(msg.MessageId) {
 			continue
 		}
 		threadName, threadType := c.threadMeta(msg.ThreadKey)
@@ -295,6 +378,23 @@ func (c *Client) handleTable(tbl *table.LSTable) {
 			Text:        msg.Text,
 			TimestampMs: msg.TimestampMs,
 		})
+	}
+
+	// Meta normally pairs LSUpsertMessage with LSInsertNewMessageRange for
+	// history/backfill. Recent standalone upserts are also used for live traffic
+	// by newer payloads, so emit only validated candidates inside the live
+	// connection window. This avoids both message loss and replaying old bot
+	// commands after startup.
+	rangeThreads := make(map[int64]struct{}, len(upsert))
+	for threadID := range upsert {
+		rangeThreads[threadID] = struct{}{}
+	}
+	for _, msg := range wrapStandaloneUpsertMessages(tbl, rangeThreads) {
+		if handledMsgIds[msg.MessageId] || !c.claimStandaloneUpsert(msg) {
+			continue
+		}
+		handledMsgIds[msg.MessageId] = true
+		c.emitEvent(EventTypeMessage, c.convertWrappedMessage(msg, extras))
 	}
 
 	// Handle message edits
@@ -403,6 +503,141 @@ func (c *Client) handleTable(tbl *table.LSTable) {
 	}
 }
 
+func (c *Client) openRealtimeMessageWindow(graceMs int64) {
+	cutoff := timeNowMs() - graceMs
+	c.recentMessagesMu.Lock()
+	if cutoff > c.liveMessageCutoffMs {
+		c.liveMessageCutoffMs = cutoff
+	}
+	c.recentMessagesMu.Unlock()
+}
+
+func (c *Client) claimMessageID(messageID string) bool {
+	if messageID == "" {
+		return true
+	}
+	now := timeNowMs()
+	c.recentMessagesMu.Lock()
+	defer c.recentMessagesMu.Unlock()
+	return c.claimMessageIDLocked(messageID, now, messageEventSourceInsert)
+}
+
+func (c *Client) claimStandaloneUpsert(msg *table.WrappedMessage) bool {
+	if msg == nil || msg.LSInsertMessage == nil || msg.MessageId == "" ||
+		msg.ThreadKey == 0 || msg.SenderId == 0 || msg.IsUnsent {
+		return false
+	}
+
+	now := timeNowMs()
+	c.recentMessagesMu.Lock()
+	defer c.recentMessagesMu.Unlock()
+	if c.liveMessageCutoffMs == 0 {
+		return false
+	}
+	cutoff := c.liveMessageCutoffMs
+	if rollingCutoff := now - standaloneUpsertGraceMs; rollingCutoff > cutoff {
+		cutoff = rollingCutoff
+	}
+	if msg.TimestampMs < cutoff ||
+		msg.TimestampMs > now+standaloneUpsertFutureSkewMs {
+		return false
+	}
+	return c.claimMessageIDLocked(
+		msg.MessageId,
+		now,
+		messageEventSourceStandaloneUpsert,
+	)
+}
+
+func (c *Client) claimMessageIDLocked(
+	messageID string,
+	now int64,
+	source messageEventSource,
+) bool {
+	if c.recentMessages == nil {
+		c.recentMessages = make(map[string]recentMessageEvent)
+	}
+	if now >= c.recentMessageSweep {
+		for existingID, existing := range c.recentMessages {
+			if now-existing.emittedAt > recentMessageTTLms {
+				delete(c.recentMessages, existingID)
+			}
+		}
+		c.recentMessageSweep = now + recentMessageSweepIntervalMs
+	}
+	if existing, exists := c.recentMessages[messageID]; exists {
+		if source != messageEventSourceInsert ||
+			existing.source != messageEventSourceStandaloneUpsert {
+			return false
+		}
+	}
+	c.recentMessages[messageID] = recentMessageEvent{emittedAt: now, source: source}
+	return true
+}
+
+func wrapStandaloneUpsertMessages(
+	tbl *table.LSTable,
+	rangeThreads map[int64]struct{},
+) []*table.WrappedMessage {
+	standalone := &table.LSTable{}
+	messageIDs := make(map[string]struct{})
+	for _, msg := range tbl.LSUpsertMessage {
+		if msg == nil {
+			continue
+		}
+		if _, isBackfill := rangeThreads[msg.ThreadKey]; isBackfill {
+			continue
+		}
+		standalone.LSInsertMessage = append(standalone.LSInsertMessage, msg.ToInsert())
+		messageIDs[msg.MessageId] = struct{}{}
+	}
+	for _, attachment := range tbl.LSInsertBlobAttachment {
+		if attachment != nil {
+			if _, exists := messageIDs[attachment.MessageId]; exists {
+				standalone.LSInsertBlobAttachment = append(standalone.LSInsertBlobAttachment, attachment)
+			}
+		}
+	}
+	for _, attachment := range tbl.LSInsertAttachment {
+		if attachment != nil {
+			if _, exists := messageIDs[attachment.MessageId]; exists {
+				standalone.LSInsertAttachment = append(standalone.LSInsertAttachment, attachment)
+			}
+		}
+	}
+	xmaIDs := make(map[string]struct{})
+	for _, attachment := range tbl.LSInsertXmaAttachment {
+		if attachment != nil {
+			if _, exists := messageIDs[attachment.MessageId]; exists {
+				standalone.LSInsertXmaAttachment = append(standalone.LSInsertXmaAttachment, attachment)
+				xmaIDs[attachment.AttachmentFbid] = struct{}{}
+			}
+		}
+	}
+	for _, cta := range tbl.LSInsertAttachmentCta {
+		if cta != nil {
+			_, belongsToMessage := messageIDs[cta.MessageId]
+			_, belongsToXMA := xmaIDs[cta.AttachmentFbid]
+			if belongsToMessage || belongsToXMA {
+				standalone.LSInsertAttachmentCta = append(standalone.LSInsertAttachmentCta, cta)
+			}
+		}
+	}
+	for _, attachment := range tbl.LSInsertStickerAttachment {
+		if attachment != nil {
+			if _, exists := messageIDs[attachment.MessageId]; exists {
+				standalone.LSInsertStickerAttachment = append(standalone.LSInsertStickerAttachment, attachment)
+			}
+		}
+	}
+
+	_, wrapped := standalone.WrapMessages()
+	for _, msg := range wrapped {
+		msg.IsUpsert = true
+	}
+	return wrapped
+}
+
 // parseMentions parses comma-separated mention strings into Mention structs
 // Note: offsets and lengths are in UTF-16 code units (Facebook's format)
 func parseMentions(offsets, lengths, ids string) []*Mention {
@@ -461,16 +696,19 @@ func parseMentionsWithTypes(offsets, lengths, ids, types string) []*Mention {
 	return mentions
 }
 
-// convertWrappedMessage converts a wrapped message with attachments
-func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
+// convertWrappedMessage converts a wrapped message with attachments.
+// DEPLAO_ADAPTER: extras (may be nil) carries the table's CTA and carousel rows.
+func (c *Client) convertWrappedMessage(msg *table.WrappedMessage, extras *tableExtras) *Message {
+	text := msg.Text
+	stickers := msg.Stickers
 	// Handle thumbs-up sticker as emoji (same as Messenger web client)
-	if len(msg.Stickers) == 1 {
-		stickerID := msg.Stickers[0].TargetId
+	if len(stickers) == 1 {
+		stickerID := stickers[0].TargetId
 		if stickerID == facebookThumbsUpLargeStickerID ||
 			stickerID == facebookThumbsUpMediumStickerID ||
 			stickerID == facebookThumbsUpSmallStickerID {
-			msg.Text = "👍"
-			msg.Stickers = nil
+			text = "👍"
+			stickers = nil
 		}
 	}
 
@@ -481,11 +719,13 @@ func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
 		ThreadName:  threadName,
 		ThreadType:  threadType,
 		SenderID:    msg.SenderId,
-		Text:        msg.Text,
+		Text:        text,
 		TimestampMs: msg.TimestampMs,
 		IsAdminMsg:  msg.IsAdminMessage,
+		IsUnsent:    msg.IsUnsent,
 		Attachments: []*Attachment{},
 		Mentions:    []*Mention{},
+		Poll:        pollInfoOf(msg),
 	}
 
 	// Handle reply
@@ -502,6 +742,10 @@ func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
 		m.Mentions = mentions
 	}
 
+	// DEPLAO_ADAPTER: attachments already turned into cards / media (their CTA
+	// rows are not orphan buttons, see orphanButtons in xma.go).
+	cardFbids := make(map[string]bool)
+
 	// Handle blob attachments (images, videos, files, etc.)
 	// Track seen fbids to avoid duplicates (Facebook sometimes sends duplicate LSInsertBlobAttachment)
 	seenBlobFBIDs := make(map[string]bool)
@@ -513,6 +757,9 @@ func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
 			}
 			seenBlobFBIDs[blob.AttachmentFbid] = true
 		}
+		if blob.AttachmentFbid != "" {
+			cardFbids[blob.AttachmentFbid] = true
+		}
 		att := c.convertBlobAttachment(blob)
 		if att != nil {
 			m.Attachments = append(m.Attachments, att)
@@ -520,7 +767,7 @@ func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
 	}
 
 	// Handle stickers
-	for _, sticker := range msg.Stickers {
+	for _, sticker := range stickers {
 		// Try AttachmentFbid first (this is the actual sticker ID for sending)
 		// Fall back to TargetId if AttachmentFbid is not available
 		var stickerID int64
@@ -541,6 +788,25 @@ func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
 
 	// Handle XMA attachments (links, shares, locations, etc.)
 	for _, xma := range msg.XMAAttachments {
+		if xma != nil && xma.LSInsertXmaAttachment != nil && xma.AttachmentFbid != "" {
+			cardFbids[xma.AttachmentFbid] = true
+		}
+		// DEPLAO_ADAPTER: call logs and live locations.
+		if isCallLogXMA(xma) {
+			m.Attachments = append(m.Attachments, callLogAttachment(xma))
+			continue
+		}
+		if xma.CTA != nil && xma.CTA.Type_ == "xma_live_location_sharing" {
+			m.Attachments = append(m.Attachments, &Attachment{
+				Type:        "location",
+				Live:        true,
+				FileName:    xma.TitleText,
+				Description: xma.SubtitleText,
+				PreviewURL:  xma.PreviewUrl,
+			})
+			continue
+		}
+
 		// Check if this is a location attachment
 		if xma.CTA != nil && xma.CTA.Type_ == "xma_map" {
 			// Parse location from NativeUrl (format: "lat,lng")
@@ -555,6 +821,7 @@ func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
 						Longitude:   lng,
 						FileName:    xma.TitleText,    // Address name
 						Description: xma.SubtitleText, // Address details
+						PreviewURL:  xma.PreviewUrl,
 					})
 					continue
 				}
@@ -573,27 +840,38 @@ func (c *Client) convertWrappedMessage(msg *table.WrappedMessage) *Message {
 			continue
 		}
 
-		// Get the actual URL from CTA ActionUrl or fallback to xma.ActionUrl
-		var linkURL string
-		if xma.CTA != nil && xma.CTA.ActionUrl != "" {
-			linkURL = extractURLFromLPHP(xma.CTA.ActionUrl)
-		} else if xma.ActionUrl != "" {
-			linkURL = extractURLFromLPHP(xma.ActionUrl)
+		// DEPLAO_ADAPTER: keep every card (template with texts, image, all
+		// buttons) instead of only those with a URL or preview; plain URL
+		// previews still come out as "link" (xma.go).
+		if att := extras.convertXMA(xma); att != nil {
+			m.Attachments = append(m.Attachments, att)
 		}
+	}
 
-		// Only add as link attachment if we have a URL or preview
-		if linkURL != "" || xma.PreviewUrl != "" {
-			m.Attachments = append(m.Attachments, &Attachment{
-				Type:        "link",
-				URL:         linkURL,
-				PreviewURL:  xma.PreviewUrl,
-				FileName:    xma.TitleText,
-				Description: xma.SubtitleText,
-				SourceText:  xma.SourceText,
-				Width:       int(xma.PreviewWidth),
-				Height:      int(xma.PreviewHeight),
-			})
+	// DEPLAO_ADAPTER: legacy attachment rows (LSInsertAttachment) were ignored.
+	for _, legacy := range msg.Attachments {
+		if att := extras.convertLegacyAttachment(legacy); att != nil {
+			if legacy.AttachmentFbid != "" {
+				cardFbids[legacy.AttachmentFbid] = true
+			}
+			m.Attachments = append(m.Attachments, att)
 		}
+	}
+
+	// DEPLAO_ADAPTER: carousel items (LSInsertAttachmentItem) are never wrapped
+	// by WrapMessages; attach them to the message's card.
+	m.Attachments = extras.attachTemplateItems(msg.MessageId, m.Attachments)
+
+	// DEPLAO_ADAPTER: buttons of a Page button template (text + CTA rows, no
+	// card) — see orphanButtons in xma.go.
+	if buttons := extras.orphanButtons(msg, cardFbids, usedCtaIDs(m.Attachments)); len(buttons) > 0 {
+		m.Attachments = attachOrphanButtons(m.Attachments, buttons)
+		types := make([]string, 0, len(buttons))
+		for _, button := range buttons {
+			types = append(types, button.Type)
+		}
+		c.Logger.Info().Int("buttons", len(buttons)).Str("types", strings.Join(types, ",")).
+			Bool("has_text", strings.TrimSpace(msg.Text) != "").Msg("Template buttons without a card")
 	}
 
 	return m
@@ -627,6 +905,8 @@ func (c *Client) convertBlobAttachment(blob *table.LSInsertBlobAttachment) *Atta
 		FileName: blob.Filename,
 		MimeType: blob.AttachmentMimeType,
 		FileSize: blob.Filesize,
+		// DEPLAO_ADAPTER: lets the app match a refreshed URL to this file.
+		AttachmentFbid: blob.AttachmentFbid,
 	}
 
 	// Determine type based on AttachmentType (from table/enums.go)
@@ -682,12 +962,18 @@ func (c *Client) convertBlobAttachment(blob *table.LSInsertBlobAttachment) *Atta
 
 // handleE2EEEvent handles WhatsApp E2EE events
 func (c *Client) handleE2EEEvent(evt interface{}) {
-	// Emit raw event for all incoming whatsmeow events
-	c.emitEvent(EventTypeRaw, &RawEvent{
-		From: RawEventSourceWhatsmeow,
-		Type: getEventTypeName(evt),
-		Data: evt,
-	})
+	// Emit raw event for all incoming whatsmeow events (see handleEvent).
+	if !c.quietRaw {
+		c.emitEvent(EventTypeRaw, &RawEvent{
+			From: RawEventSourceWhatsmeow,
+			Type: getEventTypeName(evt),
+			Data: evt,
+		})
+	}
+	// DEPLAO_ADAPTER: typing and call logs of encrypted chats.
+	if c.handleE2EEExtras(evt) {
+		return
+	}
 
 	switch e := evt.(type) {
 	case *events.Connected:
@@ -760,19 +1046,33 @@ func (c *Client) handleE2EEEvent(evt interface{}) {
 			"sender":     e.Sender.String(),
 			"messageIds": e.MessageIDs,
 		})
+
+	case *events.UndecryptableMessage:
+		c.emitEvent(EventTypeError, &ErrorEvent{
+			Message: "E2EE message could not be decrypted or was unavailable",
+			Code:    2,
+		})
 	}
 }
 
 // emitEvent emits an event to the channel
 func (c *Client) emitEvent(eventType EventType, data interface{}) {
-	select {
-	case c.eventChan <- &Event{
+	event := &Event{
 		Type:      eventType,
 		Data:      data,
 		Timestamp: timeNowMs(),
-	}:
-	default:
-		c.Logger.Warn().Str("type", string(eventType)).Msg("Event channel full, dropping event")
+	}
+
+	c.eventMu.RLock()
+	defer c.eventMu.RUnlock()
+	if c.eventsClosed {
+		return
+	}
+
+	select {
+	case c.eventChan <- event:
+	case <-c.ctx.Done():
+		c.Logger.Debug().Str("type", string(eventType)).Msg("Client closed before event could be emitted")
 	}
 }
 
@@ -1099,14 +1399,62 @@ func (c *Client) extractE2EEMessage(e *events.FBMessage, senderID int64) *E2EEMe
 		msg.ReplyTo = replyTo
 	}
 
+	// DEPLAO_ADAPTER: the chat's disappearing timer (deplao_threads.go).
+	if setting := messageDisappearing(e); setting != nil && setting.Seconds > 0 {
+		msg.DisappearSeconds = setting.Seconds
+		msg.DisappearAfterRead = setting.AfterRead
+	}
+
 	if e.Message == nil {
+		// DEPLAO_ADAPTER: no sub-message and no text = protocol traffic, not a
+		// visible message; emitting it produced an empty bubble.
+		if msg.Text == "" {
+			return nil
+		}
 		return msg
 	}
+
+	// DEPLAO_ADAPTER: true once the payload carried user-visible content, so an
+	// unmapped kind becomes a placeholder while signal-only payloads are dropped.
+	hasVisibleContent := false
 
 	// Extract from ConsumerApplication
 	if ca, ok := e.Message.(*waConsumerApplication.ConsumerApplication); ok {
 		if p := ca.GetPayload(); p != nil {
 			if content := p.GetContent(); content != nil {
+				hasVisibleContent = true
+
+				// DEPLAO_ADAPTER: content kinds without a dedicated mapping below.
+				switch {
+				case content.GetViewOnceMessage() != nil:
+					// DEPLAO_ADAPTER: view-once media is shown like mautrix-meta (deplao_incoming.go).
+					if att, caption := c.viewOnceAttachment(content.GetViewOnceMessage()); att != nil {
+						msg.Attachments = append(msg.Attachments, att)
+						if caption.GetText() != "" {
+							msg.Text = caption.GetText()
+						}
+					} else {
+						msg.Unsupported = "view_once"
+					}
+				case content.GetContactMessage() != nil, content.GetContactsArrayMessage() != nil:
+					msg.Unsupported = "contact"
+				case content.GetGroupInviteMessage() != nil:
+					msg.Unsupported = "group_invite"
+				case content.GetPollCreationMessage() != nil:
+					msg.Unsupported = "poll"
+				case content.GetPollUpdateMessage() != nil:
+					// A vote is not a message of its own.
+					return nil
+				case content.GetLiveLocationMessage() != nil:
+					live := content.GetLiveLocationMessage()
+					msg.Attachments = append(msg.Attachments, &Attachment{
+						Type:      "location",
+						Latitude:  live.GetLocation().GetDegreesLatitude(),
+						Longitude: live.GetLocation().GetDegreesLongitude(),
+						FileName:  live.GetCaption().GetText(),
+					})
+					msg.Unsupported = "live_location"
+				}
 
 				// Check for image
 				if img, ok := content.GetContent().(*waConsumerApplication.ConsumerApplication_Content_ImageMessage); ok {
@@ -1226,22 +1574,69 @@ func (c *Client) extractE2EEMessage(e *events.FBMessage, senderID int64) *E2EEMe
 	if armadillo, ok := e.Message.(*waArmadilloApplication.Armadillo); ok {
 		payload := armadillo.GetPayload()
 		if payload == nil {
+			// DEPLAO_ADAPTER: empty Armadillo payloads are signals, not messages.
+			if msg.Text == "" {
+				return nil
+			}
 			return msg
 		}
 
 		// Try Content first (link shares, etc.)
 		if content := payload.GetContent(); content != nil {
-			// ExtendedContentMessage - used for link shares and location sharing
-			if extMsg := content.GetExtendedContentMessage(); extMsg != nil {
-				targetType := extMsg.GetTargetType()
-				if targetType == waArmadilloXMA.ExtendedContentMessage_MSG_LOCATION_SHARING_V2 {
-					// Todo: check for live location end event?
+			hasVisibleContent = true
+
+			// DEPLAO_ADAPTER: Armadillo kinds that came out empty.
+			switch {
+			case content.GetCommonSticker() != nil:
+				// The E2EE "like" button (small / medium / large thumbs-up).
+				msg.Text = "👍"
+			case content.GetImageGalleryMessage() != nil:
+				if images, err := content.GetImageGalleryMessage().Decode(); err == nil {
+					for _, image := range images {
+						msg.Attachments = append(msg.Attachments, e2eeImageAttachmentFromTransport(image))
+					}
+				}
+				if len(msg.Attachments) == 0 {
+					msg.Unsupported = "unknown"
+				}
+			case content.GetRavenMessage() != nil, content.GetRavenMessageMsgr() != nil:
+				// View-once media, shown like mautrix-meta (deplao_incoming.go).
+				raven := content.GetRavenMessage()
+				if raven == nil {
+					raven = content.GetRavenMessageMsgr()
+				}
+				if att := ravenAttachment(raven); att != nil {
+					msg.Attachments = append(msg.Attachments, att)
+				} else {
+					msg.Unsupported = "view_once"
+				}
+			case content.GetPaymentsTransactionMessage() != nil:
+				msg.Unsupported = "payment"
+			case content.GetNoteReplyMessage() != nil:
+				if text := content.GetNoteReplyMessage().GetTextContent().GetText(); text != "" {
+					msg.Text = text
+				} else {
+					msg.Unsupported = "note_reply"
+				}
+			case content.GetBumpExistingMessage() != nil:
+				// A message brought back to the top: shown as a reply to it (deplao_incoming.go)
+				reply := c.bumpReply(content.GetBumpExistingMessage().GetKey())
+				if reply == nil {
 					return nil
 				}
+				msg.ReplyTo = reply
+				msg.Unsupported = unsupportedBump
+			case content.GetScreenshotAction() != nil,
+				content.GetRavenActionNotifMessage() != nil, content.GetNetworkVerificationMessage() != nil:
+				// Signals about other messages, nothing to show.
+				return nil
+			}
 
-				att := c.extractArmadilloLinkAttachment(extMsg)
-				if att != nil {
-					msg.Attachments = append(msg.Attachments, att)
+			// ExtendedContentMessage - used for link shares and location sharing
+			if extMsg := content.GetExtendedContentMessage(); extMsg != nil {
+				// DEPLAO_ADAPTER: card text, location shares, story replies (deplao_incoming.go).
+				if !c.applyExtendedContent(msg, extMsg) {
+					return nil
 				}
 			}
 
@@ -1256,6 +1651,15 @@ func (c *Client) extractE2EEMessage(e *events.FBMessage, senderID int64) *E2EEMe
 				}
 			}
 		}
+	}
+
+	// DEPLAO_ADAPTER: never emit an empty message. Visible content we could not
+	// map gets a placeholder kind; payloads without visible content are dropped.
+	if msg.Text == "" && len(msg.Attachments) == 0 && msg.Unsupported == "" {
+		if !hasVisibleContent {
+			return nil
+		}
+		msg.Unsupported = "unknown"
 	}
 
 	return msg
@@ -1314,13 +1718,22 @@ func (c *Client) extractArmadilloLinkAttachment(extMsg *waArmadilloXMA.ExtendedC
 
 // extractE2EEImageAttachment extracts image attachment with full metadata
 func (c *Client) extractE2EEImageAttachment(img *waConsumerApplication.ConsumerApplication_ImageMessage) *Attachment {
+	// Try to decode transport for metadata
+	transport, err := img.Decode()
+	if err != nil {
+		transport = nil
+	}
+	return e2eeImageAttachmentFromTransport(transport)
+}
+
+// e2eeImageAttachmentFromTransport builds an image attachment (download fields
+// included) from a decoded transport. DEPLAO_ADAPTER: shared with E2EE image
+// galleries, whose images are the same transport.
+func e2eeImageAttachmentFromTransport(transport *waMediaTransport.ImageTransport) *Attachment {
 	att := &Attachment{
 		Type: "image",
 	}
-
-	// Try to decode transport for metadata
-	transport, err := img.Decode()
-	if err == nil && transport != nil {
+	if transport != nil {
 		if ancillary := transport.GetAncillary(); ancillary != nil {
 			att.Width = int(ancillary.GetWidth())
 			att.Height = int(ancillary.GetHeight())
@@ -1356,11 +1769,6 @@ func (c *Client) extractE2EEVideoAttachment(vid *waConsumerApplication.ConsumerA
 	transport, err := vid.Decode()
 	if err == nil && transport != nil {
 		if ancillary := transport.GetAncillary(); ancillary != nil {
-				// Facebook sends GIFs as VideoMessage with GifPlayback=true
-				// (confirmed by mautrix-meta msgconv/from-whatsapp.go)
-				if ancillary.GetGifPlayback() {
-					att.Type = "gif"
-				}
 			att.Width = int(ancillary.GetWidth())
 			att.Height = int(ancillary.GetHeight())
 			att.Duration = int(ancillary.GetSeconds())
@@ -1370,10 +1778,6 @@ func (c *Client) extractE2EEVideoAttachment(vid *waConsumerApplication.ConsumerA
 				if ancillary := waTransport.GetAncillary(); ancillary != nil {
 					att.MimeType = ancillary.GetMimetype()
 					att.FileSize = int64(ancillary.GetFileLength())
-					// Handle images sent in video containers (mimeType starts with "image/")
-					if att.Type == "video" && strings.HasPrefix(ancillary.GetMimetype(), "image/") {
-						att.Type = "image"
-					}
 				}
 				if integral := waTransport.GetIntegral(); integral != nil {
 					att.MediaKey = integral.GetMediaKey()

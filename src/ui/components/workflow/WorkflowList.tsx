@@ -1,17 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import DataAccessor from '@/lib/data/DataAccessor';
 import ipc from '../../lib/ipc';
-import { useEmployeeStore } from '@/store/employeeStore';
-import { useAppStore } from '@/store/appStore';
-import { useAccountStore } from '@/store/accountStore';
+import { useEmployeeStore } from '@/store/employee/employeeStore';
+import { useAppStore } from '@/store/app/appStore';
+import { useAccountStore } from '@/store/accounts/accountStore';
 import { v4 as uuidv4 } from 'uuid';
 import { showConfirm } from '../common/ConfirmDialog';
 import PageLoading from '../common/PageLoading';
-import { FacebookIcon, ZaloIcon, TelegramIcon } from '../common/ChannelBadge';
-import type { Channel } from '../../../configs/channelConfig';
-import { getChannelColor, normalizeChannel, getChannelLabel } from '../../../configs/channelConfig';
+import { MessengerLogo, ZaloIcon, TelegramIcon, MESSENGER_GRADIENT } from '../common/avatars/ChannelBadge';
+import type { Channel } from '../../../configs/channels/channelConfig';
+import { getChannelColor, normalizeChannel, getChannelLabel } from '../../../configs/channels/channelConfig';
 import { ChatIcon, HomeIcon, LightningIcon, PackageIcon, PlayIcon, SearchIcon, SmartphoneIcon, TagIcon, UsersIcon } from '@/components/common/icons';
-import { CHANNEL } from '@/lib/channelHelper';
+import { CHANNEL } from '@/lib/channels/channelHelper';
+import { tr, appLocale } from '../../../shared/i18n';
+import { trx } from '@/lib/i18n/trx';
 
 interface PageAccount {
   zalo_id: string;
@@ -42,13 +44,13 @@ function CreateWorkflowChannelModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="w-full max-w-xl rounded-2xl border border-gray-700 bg-gray-900 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-700">
+      <div className="w-full max-w-xl rounded-2xl border border-border bg-popover shadow-2xl overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-border">
           <div>
-            <h2 className="text-white font-semibold">Chọn kênh cho workflow mới</h2>
-            <p className="text-gray-400 text-sm mt-0.5">Mỗi workflow hiện được cấu hình theo một kênh riêng để trigger và action đúng loại.</p>
+            <h2 className="text-foreground font-semibold">{tr('Chọn kênh cho workflow mới')}</h2>
+            <p className="text-muted-foreground text-sm mt-0.5">{tr('Mỗi workflow hiện được cấu hình theo một kênh riêng để trigger và action đúng loại.')}</p>
           </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-white">
+          <button onClick={onClose} className="text-muted-foreground hover:text-foreground">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
             </svg>
@@ -59,53 +61,53 @@ function CreateWorkflowChannelModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <button
               onClick={() => onSelect('zalo')}
-              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-gray-600 hover:border-blue-500 hover:bg-blue-500/10 bg-gray-800/60 transition-all group"
+              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-input hover:border-blue-500 hover:bg-blue-500/10 bg-card transition-all group"
             >
               <div className="w-14 h-14 rounded-full bg-[#2B6AFF]/20 flex items-center justify-center group-hover:bg-[#2B6AFF]/30 transition-colors">
                 <ZaloIcon size={32} />
               </div>
               <div className="text-center">
-                <p className="text-white font-semibold text-sm">Zalo</p>
-                <p className="text-gray-400 text-xs mt-0.5">Tạo workflow cho Zalo</p>
+                <p className="text-foreground font-semibold text-sm">Zalo</p>
+                <p className="text-muted-foreground text-xs mt-0.5">{tr('Tạo workflow cho Zalo')}</p>
               </div>
             </button>
 
             <button
               onClick={() => onSelect('facebook')}
-              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-gray-600 hover:border-blue-500 hover:bg-blue-500/10 bg-gray-800/60 transition-all group"
+              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-input hover:border-blue-500 hover:bg-blue-500/10 bg-card transition-all group"
             >
-              <div className="w-14 h-14 rounded-full bg-[#1877F2]/20 flex items-center justify-center group-hover:bg-[#1877F2]/30 transition-colors">
-                <FacebookIcon size={32} />
+              <div className="w-14 h-14 rounded-full bg-[#A033FF]/15 flex items-center justify-center group-hover:bg-[#A033FF]/25 transition-colors">
+                <MessengerLogo size={32} />
               </div>
               <div className="text-center">
-                <p className="text-white font-semibold text-sm">Facebook</p>
-                <p className="text-gray-400 text-xs mt-0.5">Tạo workflow cho Facebook</p>
+                <p className="text-foreground font-semibold text-sm">Facebook Messenger</p>
+                <p className="text-muted-foreground text-xs mt-0.5">{tr('Tạo workflow cho Facebook')}</p>
               </div>
             </button>
 
             <button
               onClick={() => onSelect('telegram_user')}
-              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-gray-600 hover:border-cyan-500 hover:bg-cyan-500/10 bg-gray-800/60 transition-all group"
+              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-input hover:border-cyan-500 hover:bg-cyan-500/10 bg-card transition-all group"
             >
               <div className="w-14 h-14 rounded-full bg-[#0088CC]/20 flex items-center justify-center group-hover:bg-[#0088CC]/30 transition-colors">
                 <TelegramIcon size={32} />
               </div>
               <div className="text-center">
-                <p className="text-white font-semibold text-sm">Telegram (Cá nhân)</p>
-                <p className="text-gray-400 text-xs mt-0.5">MTProto — tài khoản cá nhân</p>
+                <p className="text-foreground font-semibold text-sm">{tr('Telegram (Cá nhân)')}</p>
+                <p className="text-muted-foreground text-xs mt-0.5">{tr('MTProto — tài khoản cá nhân')}</p>
               </div>
             </button>
 
             <button
               onClick={() => onSelect('telegram_bot')}
-              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-gray-600 hover:border-cyan-500 hover:bg-cyan-500/10 bg-gray-800/60 transition-all group"
+              className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl border-2 border-input hover:border-cyan-500 hover:bg-cyan-500/10 bg-card transition-all group"
             >
               <div className="w-14 h-14 rounded-full bg-[#0088CC]/20 flex items-center justify-center group-hover:bg-[#0088CC]/30 transition-colors">
                 <TelegramIcon size={32} />
               </div>
               <div className="text-center">
-                <p className="text-white font-semibold text-sm">Telegram (Bot)</p>
-                <p className="text-gray-400 text-xs mt-0.5">Bot API — tài khoản bot</p>
+                <p className="text-foreground font-semibold text-sm">Telegram (Bot)</p>
+                <p className="text-muted-foreground text-xs mt-0.5">{tr('Bot API — tài khoản bot')}</p>
               </div>
             </button>
           </div>
@@ -143,10 +145,10 @@ function PageFilterButton({
 
   const label =
     filterPages.length === 0
-      ? 'Tất cả tài khoản'
+      ? tr('Tất cả tài khoản')
       : filterPages.length === 1
         ? accounts.find(a => a.zalo_id === filterPages[0])?.full_name || filterPages[0]
-        : `${filterPages.length} tài khoản`;
+        : tr('{{count}} tài khoản', { count: filterPages.length });
 
   return (
     <div ref={ref} className="relative">
@@ -155,7 +157,7 @@ function PageFilterButton({
         className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors border ${
           filterPages.length > 0
             ? 'bg-blue-600/20 border-blue-500/50 text-blue-300 hover:bg-blue-600/30'
-            : 'bg-gray-800 border-gray-700 text-gray-300 hover:border-gray-600 hover:text-white'
+            : 'bg-card border-border text-foreground/80 hover:border-input hover:text-foreground'
         }`}
       >
         {/* show avatar of selected account when exactly 1 */}
@@ -187,24 +189,24 @@ function PageFilterButton({
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-1.5 w-[270px] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl z-50 overflow-hidden">
+        <div className="absolute right-0 top-full mt-1.5 w-[270px] bg-popover border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
           {/* Dropdown header */}
-          <div className="px-3 py-2 border-b border-gray-800 flex items-center justify-between">
-            <span className="text-gray-400 text-[11px] font-medium">Lọc theo tài khoản</span>
+          <div className="px-3 py-2 border-b border-border flex items-center justify-between">
+            <span className="text-muted-foreground text-[11px] font-medium">{tr('Lọc theo tài khoản')}</span>
             {filterPages.length > 0 && (
               <button onClick={() => onChange([])} className="text-blue-400 text-[11px] hover:text-blue-300 transition-colors">
-                Xóa lọc
+                {tr('Xóa lọc')}
               </button>
             )}
           </div>
 
-          {/* "Tất cả" option */}
-          <label className={`flex items-center gap-2.5 px-3 py-2 cursor-pointer transition-colors hover:bg-gray-800/70 ${filterPages.length === 0 ? 'bg-gray-800/40' : ''}`}>
+          {/* "Tất cả" (All) option */}
+          <label className={`flex items-center gap-2.5 px-3 py-2 cursor-pointer transition-colors hover:bg-card/70 ${filterPages.length === 0 ? 'bg-card/40' : ''}`}>
             <input type="checkbox" checked={filterPages.length === 0} onChange={() => onChange([])} className="accent-blue-500 w-3.5 h-3.5" />
-            <span className="text-white text-xs font-medium">Tất cả tài khoản</span>
+            <span className="text-foreground text-xs font-medium">{tr('Tất cả tài khoản')}</span>
           </label>
 
-          <div className="h-px bg-gray-800 mx-3" />
+          <div className="h-px bg-card mx-3" />
 
           {/* Per-account options */}
           <div className="max-h-[240px] overflow-y-auto">
@@ -212,7 +214,7 @@ function PageFilterButton({
               const selected = filterPages.includes(acc.zalo_id);
               return (
                 <label key={acc.zalo_id}
-                  className={`flex items-center gap-2.5 px-3 py-2 cursor-pointer transition-colors hover:bg-gray-800/70 ${selected ? 'bg-gray-800/40' : ''}`}>
+                  className={`flex items-center gap-2.5 px-3 py-2 cursor-pointer transition-colors hover:bg-card/70 ${selected ? 'bg-card/40' : ''}`}>
                   <input type="checkbox" checked={selected} onChange={() => toggle(acc.zalo_id)} className="accent-blue-500 w-3.5 h-3.5 flex-shrink-0" />
                   {acc.avatar_url
                     ? <img src={acc.avatar_url} className="w-6 h-6 rounded-full object-cover flex-shrink-0" alt="" />
@@ -221,9 +223,9 @@ function PageFilterButton({
                       </div>
                   }
                   <div className="min-w-0 flex-1">
-                    <p className="text-white text-xs font-medium truncate">{acc.full_name || acc.zalo_id}</p>
-                    {acc.phone && <p className="text-gray-400 text-[11px]">{acc.phone}</p>}
-                    <p className="text-gray-400 text-[11px]">{acc.zalo_id}</p>
+                    <p className="text-foreground text-xs font-medium truncate">{acc.full_name || acc.zalo_id}</p>
+                    {acc.phone && <p className="text-muted-foreground text-[11px]">{acc.phone}</p>}
+                    <p className="text-muted-foreground text-[11px]">{acc.zalo_id}</p>
                   </div>
                   {selected && (
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className="text-blue-400 flex-shrink-0">
@@ -260,11 +262,11 @@ function CloneModal({ workflow, accounts, onClose, onDone }: {
     try {
       const res = await ipc.workflow?.clone(workflow.id, targetId);
       if (res?.success) {
-        showNotification('Đã nhân bản workflow sang tài khoản mới', 'success');
+        showNotification(tr('Đã nhân bản workflow sang tài khoản mới'), 'success');
         onDone();
         onClose();
       } else {
-        showNotification(res?.error || 'Lỗi nhân bản', 'error');
+        showNotification(res?.error || tr('Lỗi nhân bản'), 'error');
       }
     } finally {
       setLoading(false);
@@ -274,33 +276,33 @@ function CloneModal({ workflow, accounts, onClose, onDone }: {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="bg-gray-900 border border-gray-700 rounded-2xl shadow-2xl w-[380px] overflow-hidden">
-        <div className="px-5 py-4 border-b border-gray-700 flex items-center justify-between">
+      <div className="bg-popover border border-border rounded-2xl shadow-2xl w-[380px] overflow-hidden">
+        <div className="px-5 py-4 border-b border-border flex items-center justify-between">
           <div>
-            <p className="text-white font-semibold text-sm">Nhân bản workflow</p>
-            <p className="text-gray-400 text-[11px] mt-0.5 truncate">"{workflow.name}"</p>
+            <p className="text-foreground font-semibold text-sm">{tr('Nhân bản workflow')}</p>
+            <p className="text-muted-foreground text-[11px] mt-0.5 truncate">"{workflow.name}"</p>
           </div>
-          <button onClick={onClose} className="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-white hover:bg-gray-700 transition-colors">
+          <button onClick={onClose} className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
             </svg>
           </button>
         </div>
         <div className="p-5 space-y-4">
-          <p className="text-gray-400 text-xs leading-relaxed">
-            Chọn tài khoản đích để sao chép workflow. Tất cả nodes, edges và cấu hình sẽ được copy - chỉ tài khoản áp dụng thay đổi.
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            {tr('Chọn tài khoản đích để sao chép workflow. Tất cả nodes, edges và cấu hình sẽ được copy - chỉ tài khoản áp dụng thay đổi.')}
           </p>
           {available.length === 0 ? (
-            <div className="bg-gray-800/60 border border-gray-700 rounded-xl px-4 py-5 text-center">
-              <p className="text-gray-400 text-xs">Không có tài khoản nào khác để nhân bản vào.</p>
-              <p className="text-gray-400 text-[11px] mt-1">Đăng nhập thêm tài khoản Zalo để dùng tính năng này.</p>
+            <div className="bg-card border border-border rounded-xl px-4 py-5 text-center">
+              <p className="text-muted-foreground text-xs">{tr('Không có tài khoản nào khác để nhân bản vào.')}</p>
+              <p className="text-muted-foreground text-[11px] mt-1">{tr('Đăng nhập thêm tài khoản Zalo để dùng tính năng này.')}</p>
             </div>
           ) : (
             <div className="space-y-2">
               {available.map(acc => (
                 <label key={acc.zalo_id}
                   className={`flex items-center gap-3 px-3 py-2.5 rounded-xl border cursor-pointer transition-colors ${
-                    targetId === acc.zalo_id ? 'bg-blue-500/10 border-blue-500/50' : 'bg-gray-800/50 border-gray-700/60 hover:border-gray-600'
+                    targetId === acc.zalo_id ? 'bg-blue-500/10 border-blue-500/50' : 'bg-card/50 border-border/60 hover:border-input'
                   }`}>
                   <input type="radio" name="cloneTarget" value={acc.zalo_id}
                     checked={targetId === acc.zalo_id} onChange={() => setTargetId(acc.zalo_id)}
@@ -312,9 +314,9 @@ function CloneModal({ workflow, accounts, onClose, onDone }: {
                       </div>
                   }
                   <div className="min-w-0 flex-1">
-                    <p className="text-white text-xs font-medium truncate">{acc.full_name || acc.zalo_id}</p>
-                    {acc.phone && <p className="text-gray-400 text-[11px]">{acc.phone}</p>}
-                    <p className="text-gray-400 text-[11px]">{acc.zalo_id}</p>
+                    <p className="text-foreground text-xs font-medium truncate">{acc.full_name || acc.zalo_id}</p>
+                    {acc.phone && <p className="text-muted-foreground text-[11px]">{acc.phone}</p>}
+                    <p className="text-muted-foreground text-[11px]">{acc.zalo_id}</p>
                   </div>
                   {targetId === acc.zalo_id && (
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className="text-blue-400 flex-shrink-0">
@@ -328,13 +330,13 @@ function CloneModal({ workflow, accounts, onClose, onDone }: {
         </div>
         {available.length > 0 && (
           <div className="px-5 pb-5 flex gap-2">
-            <button onClick={onClose} className="flex-1 px-4 py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 text-sm font-medium rounded-xl transition-colors">
-              Hủy
+            <button onClick={onClose} className="flex-1 px-4 py-2 bg-card hover:bg-muted text-foreground/80 text-sm font-medium rounded-xl transition-colors">
+              {tr('Hủy')}
             </button>
             <button onClick={handleClone} disabled={!targetId || loading}
               className="flex-1 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium rounded-xl transition-colors flex items-center justify-center gap-2">
               {loading && <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />}
-              Nhân bản
+              {tr('Nhân bản')}
             </button>
           </div>
         )}
@@ -362,11 +364,11 @@ function CloneAllModal({ sourceZaloId, accounts, onClose, onDone }: {
     try {
       const res = await ipc.workflow?.cloneAll(sourceZaloId, targetId);
       if (res?.success) {
-        showNotification(`Đã nhân bản ${res.count} workflow sang tài khoản mới`, 'success');
+        showNotification(tr('Đã nhân bản {{count}} workflow sang tài khoản mới', { count: res.count }), 'success');
         onDone();
         onClose();
       } else {
-        showNotification(res?.error || 'Lỗi nhân bản', 'error');
+        showNotification(res?.error || tr('Lỗi nhân bản'), 'error');
       }
     } finally {
       setLoading(false);
@@ -376,17 +378,17 @@ function CloneAllModal({ sourceZaloId, accounts, onClose, onDone }: {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="bg-gray-900 border border-gray-700 rounded-2xl shadow-2xl w-[400px] overflow-hidden">
-        <div className="px-5 py-4 border-b border-gray-700 flex items-center justify-between">
+      <div className="bg-popover border border-border rounded-2xl shadow-2xl w-[400px] overflow-hidden">
+        <div className="px-5 py-4 border-b border-border flex items-center justify-between">
           <div>
-            <p className="text-white font-semibold text-sm">Nhân bản tất cả workflows</p>
-            <p className="text-gray-400 text-[11px] mt-0.5 flex items-center gap-1.5">
-              <span>Từ:</span>
+            <p className="text-foreground font-semibold text-sm">{tr('Nhân bản tất cả workflows')}</p>
+            <p className="text-muted-foreground text-[11px] mt-0.5 flex items-center gap-1.5">
+              <span>{tr('Từ:')}</span>
               {sourceAcc?.avatar_url && <img src={sourceAcc.avatar_url} className="w-4 h-4 rounded-full object-cover" alt="" />}
               <span className="text-blue-400">{sourceAcc?.full_name || sourceZaloId}</span>
             </p>
           </div>
-          <button onClick={onClose} className="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-white hover:bg-gray-700 transition-colors">
+          <button onClick={onClose} className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
             </svg>
@@ -395,20 +397,20 @@ function CloneAllModal({ sourceZaloId, accounts, onClose, onDone }: {
         <div className="p-5 space-y-4">
           <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl px-4 py-3">
             <p className="text-amber-300 text-xs leading-relaxed">
-              ⚠ Tất cả workflows của tài khoản nguồn sẽ được sao chép sang tài khoản đích. Các workflows đã tồn tại ở tài khoản đích sẽ không bị thay thế.
+              {tr('⚠ Tất cả workflows của tài khoản nguồn sẽ được sao chép sang tài khoản đích. Các workflows đã tồn tại ở tài khoản đích sẽ không bị thay thế.')}
             </p>
           </div>
           {available.length === 0 ? (
-            <div className="bg-gray-800/60 border border-gray-700 rounded-xl px-4 py-5 text-center">
-              <p className="text-gray-400 text-xs">Không có tài khoản nào khác để nhân bản vào.</p>
+            <div className="bg-card border border-border rounded-xl px-4 py-5 text-center">
+              <p className="text-muted-foreground text-xs">{tr('Không có tài khoản nào khác để nhân bản vào.')}</p>
             </div>
           ) : (
             <div className="space-y-2">
-              <p className="text-gray-400 text-xs font-medium">Chọn tài khoản đích:</p>
+              <p className="text-muted-foreground text-xs font-medium">{tr('Chọn tài khoản đích:')}</p>
               {available.map(acc => (
                 <label key={acc.zalo_id}
                   className={`flex items-center gap-3 px-3 py-2.5 rounded-xl border cursor-pointer transition-colors ${
-                    targetId === acc.zalo_id ? 'bg-blue-500/10 border-blue-500/50' : 'bg-gray-800/50 border-gray-700/60 hover:border-gray-600'
+                    targetId === acc.zalo_id ? 'bg-blue-500/10 border-blue-500/50' : 'bg-card/50 border-border/60 hover:border-input'
                   }`}>
                   <input type="radio" name="cloneAllTarget" value={acc.zalo_id}
                     checked={targetId === acc.zalo_id} onChange={() => setTargetId(acc.zalo_id)}
@@ -420,9 +422,9 @@ function CloneAllModal({ sourceZaloId, accounts, onClose, onDone }: {
                       </div>
                   }
                   <div className="min-w-0 flex-1">
-                    <p className="text-white text-xs font-medium truncate">{acc.full_name || acc.zalo_id}</p>
-                    {acc.phone && <p className="text-gray-400 text-[11px]">{acc.phone}</p>}
-                    <p className="text-gray-400 text-[11px]">{acc.zalo_id}</p>
+                    <p className="text-foreground text-xs font-medium truncate">{acc.full_name || acc.zalo_id}</p>
+                    {acc.phone && <p className="text-muted-foreground text-[11px]">{acc.phone}</p>}
+                    <p className="text-muted-foreground text-[11px]">{acc.zalo_id}</p>
                   </div>
                   {targetId === acc.zalo_id && (
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className="text-blue-400 flex-shrink-0">
@@ -436,13 +438,13 @@ function CloneAllModal({ sourceZaloId, accounts, onClose, onDone }: {
         </div>
         {available.length > 0 && (
           <div className="px-5 pb-5 flex gap-2">
-            <button onClick={onClose} className="flex-1 px-4 py-2 bg-gray-800 hover:bg-gray-700 text-gray-300 text-sm font-medium rounded-xl transition-colors">
-              Hủy
+            <button onClick={onClose} className="flex-1 px-4 py-2 bg-card hover:bg-muted text-foreground/80 text-sm font-medium rounded-xl transition-colors">
+              {tr('Hủy')}
             </button>
             <button onClick={handleCloneAll} disabled={!targetId || loading}
               className="flex-1 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium rounded-xl transition-colors flex items-center justify-center gap-2">
               {loading && <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />}
-              Nhân bản tất cả
+              {tr('Nhân bản tất cả')}
             </button>
           </div>
         )}
@@ -465,7 +467,7 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
   const [loadingFriends, setLoadingFriends] = useState(false);
   const [selectedFriend, setSelectedFriend] = useState<{ userId: string; displayName: string } | null>(null);
   const [search, setSearch] = useState('');
-  const [testContent, setTestContent] = useState('Xin chào, đây là tin nhắn thử nghiệm từ workflow');
+  const [testContent, setTestContent] = useState(tr('Xin chào, đây là tin nhắn thử nghiệm từ workflow'));
 
   const availableAccounts = workflowPageIds.length > 0
     ? accounts.filter(a => workflowPageIds.includes(a.zalo_id))
@@ -481,7 +483,8 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
     if (!selectedAccount) return;
     setLoadingFriends(true);
     setSelectedFriend(null);
-    ipc.db?.getFriends({ zaloId: selectedAccount }).then((res: any) => {
+    // DataAccessor: in employee mode, the workflow list is read from the Boss (IPC returns an empty stub → the list is always empty)
+    DataAccessor.getFriends({ zaloId: selectedAccount }).then((res: any) => {
       if (res?.success) {
         const list = (res.friends || []).filter((f: any) => f.userId !== selectedAccount);
         setFriends(list);
@@ -522,13 +525,13 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="bg-gray-900 border border-gray-700 rounded-2xl shadow-2xl w-[440px] max-h-[85vh] flex flex-col overflow-hidden">
-        <div className="px-5 py-4 border-b border-gray-700 flex items-center justify-between flex-shrink-0">
+      <div className="bg-popover border border-border rounded-2xl shadow-2xl w-[440px] max-h-[85vh] flex flex-col overflow-hidden">
+        <div className="px-5 py-4 border-b border-border flex items-center justify-between flex-shrink-0">
           <div>
-            <p className="text-white font-semibold text-sm flex items-center gap-2"><PlayIcon className="w-4 h-4" /> Chạy thử Workflow</p>
-            <p className="text-gray-400 text-[11px] mt-0.5">{isFriendRequest ? 'Chọn người để mô phỏng lời mời kết bạn' : 'Chọn người nhận để gửi tin nhắn thử nghiệm'}</p>
+            <p className="text-foreground font-semibold text-sm flex items-center gap-2">{trx('<0/> Chạy thử Workflow', { 0: <PlayIcon className="w-4 h-4" /> })}</p>
+            <p className="text-muted-foreground text-[11px] mt-0.5">{isFriendRequest ? tr('Chọn người để mô phỏng lời mời kết bạn') : tr('Chọn người nhận để gửi tin nhắn thử nghiệm')}</p>
           </div>
-          <button onClick={onClose} className="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-white hover:bg-gray-700 transition-colors">
+          <button onClick={onClose} className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted transition-colors">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
             </svg>
@@ -537,7 +540,7 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
         <div className="p-5 space-y-4 overflow-y-auto flex-1">
           {availableAccounts.length > 1 && (
             <div>
-              <label className="text-gray-400 text-xs font-medium mb-1.5 block">Tài khoản gửi</label>
+              <label className="text-muted-foreground text-xs font-medium mb-1.5 block">{tr('Tài khoản gửi')}</label>
               <div className="space-y-1.5">
                 {availableAccounts.map(acc => (
                   <button key={acc.zalo_id} type="button"
@@ -545,7 +548,7 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
                     className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl border text-left transition-all ${
                       selectedAccount === acc.zalo_id
                         ? 'bg-blue-600/20 border-blue-500/60 ring-1 ring-blue-500/30'
-                        : 'bg-gray-800/60 border-gray-700/50 hover:border-gray-600'
+                        : 'bg-card/60 border-border/50 hover:border-input'
                     }`}>
                     {acc.avatar_url
                       ? <img src={acc.avatar_url} className="w-7 h-7 rounded-full object-cover flex-shrink-0" alt="" />
@@ -553,7 +556,7 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
                           {(acc.full_name || acc.zalo_id).charAt(0).toUpperCase()}
                         </div>}
                     <div className="min-w-0 flex-1">
-                      <p className={`text-sm font-medium truncate ${selectedAccount === acc.zalo_id ? 'text-blue-300' : 'text-gray-200'}`}>
+                      <p className={`text-sm font-medium truncate ${selectedAccount === acc.zalo_id ? 'text-blue-300' : 'text-foreground'}`}>
                         {acc.full_name || acc.zalo_id}
                       </p>
                     </div>
@@ -564,34 +567,34 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
           )}
           {!isFriendRequest && (
           <div>
-            <label className="text-gray-400 text-xs font-medium mb-1.5 block">Nội dung tin nhắn thử ($trigger.content)</label>
+            <label className="text-muted-foreground text-xs font-medium mb-1.5 block">{tr('Nội dung tin nhắn thử ($trigger.content)')}</label>
             <textarea
               value={testContent}
               onChange={e => setTestContent(e.target.value)}
-              className="w-full bg-gray-800 border border-gray-700 rounded-xl px-3 py-2 text-sm text-white placeholder-gray-600 focus:border-blue-500 outline-none resize-none"
+              className="w-full bg-card border border-border rounded-xl px-3 py-2 text-sm text-foreground placeholder-subtle-foreground focus:border-blue-500 outline-none resize-none"
               rows={2}
-              placeholder="Nhập tin nhắn thử nghiệm..."
+              placeholder={tr('Nhập tin nhắn thử nghiệm...')}
             />
           </div>
           )}
           <div>
-            <label className="text-gray-400 text-xs font-medium mb-1.5 block">
-              {isFriendRequest ? 'Chọn người gửi lời mời kết bạn' : 'Chọn người nhận'} <span className="text-gray-400">(không thể gửi cho chính mình)</span>
+            <label className="text-muted-foreground text-xs font-medium mb-1.5 block">
+              {isFriendRequest ? tr('Chọn người gửi lời mời kết bạn') : tr('Chọn người nhận')} <span className="text-muted-foreground">{tr('(không thể gửi cho chính mình)')}</span>
             </label>
             <input
               value={search}
               onChange={e => setSearch(e.target.value)}
-              className="w-full bg-gray-800 border border-gray-700 rounded-xl px-3 py-2 text-sm text-white placeholder-gray-600 focus:border-blue-500 outline-none mb-2"
-              placeholder="Tìm tên hoặc ID..."
+              className="w-full bg-card border border-border rounded-xl px-3 py-2 text-sm text-foreground placeholder-subtle-foreground focus:border-blue-500 outline-none mb-2"
+              placeholder={tr('Tìm tên hoặc ID...')}
             />
             {loadingFriends ? (
-              <div className="flex items-center gap-2 py-4 justify-center text-gray-400 text-xs">
+              <div className="flex items-center gap-2 py-4 justify-center text-muted-foreground text-xs">
                 <span className="w-4 h-4 border-2 border-blue-500/30 border-t-blue-500 rounded-full animate-spin" />
-                Đang tải danh bạ…
+                {tr('Đang tải danh bạ…')}
               </div>
             ) : filteredFriends.length === 0 ? (
-              <div className="py-4 text-center text-gray-400 text-xs">
-                {friends.length === 0 ? 'Chưa có bạn bè nào' : 'Không tìm thấy'}
+              <div className="py-4 text-center text-muted-foreground text-xs">
+                {friends.length === 0 ? tr('Chưa có bạn bè nào') : tr('Không tìm thấy')}
               </div>
             ) : (
               <div className="max-h-[200px] overflow-y-auto space-y-1 pr-1">
@@ -603,18 +606,18 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
                       className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl border text-left transition-all ${
                         isActive
                           ? 'bg-green-600/20 border-green-500/60 ring-1 ring-green-500/30'
-                          : 'bg-gray-800/40 border-gray-700/40 hover:border-gray-600'
+                          : 'bg-card/40 border-border/40 hover:border-input'
                       }`}>
                       {f.avatar
                         ? <img src={f.avatar} className="w-7 h-7 rounded-full object-cover flex-shrink-0" alt="" />
-                        : <div className="w-7 h-7 rounded-full bg-gray-700 flex items-center justify-center flex-shrink-0 text-[10px] text-gray-400 font-bold">
+                        : <div className="w-7 h-7 rounded-full bg-muted flex items-center justify-center flex-shrink-0 text-[10px] text-muted-foreground font-bold">
                             {(f.displayName || '?').charAt(0).toUpperCase()}
                           </div>}
                       <div className="min-w-0 flex-1">
-                        <p className={`text-sm font-medium truncate ${isActive ? 'text-green-300' : 'text-gray-200'}`}>
+                        <p className={`text-sm font-medium truncate ${isActive ? 'text-green-300' : 'text-foreground'}`}>
                           {f.displayName || f.userId}
                         </p>
-                        <p className="text-[10px] text-gray-400 truncate">{f.userId}</p>
+                        <p className="text-[10px] text-muted-foreground truncate">{f.userId}</p>
                       </div>
                       {isActive && (
                         <svg className="w-5 h-5 text-green-400 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
@@ -628,14 +631,14 @@ function TestRunModal({ accounts, workflowPageIds, triggerType, onRun, onClose }
             )}
           </div>
         </div>
-        <div className="px-5 py-4 border-t border-gray-700 flex gap-2 flex-shrink-0">
-          <button onClick={onClose} className="flex-1 px-4 py-2.5 bg-gray-800 hover:bg-gray-700 text-gray-300 text-sm font-medium rounded-xl transition-colors">
-            Hủy
+        <div className="px-5 py-4 border-t border-border flex gap-2 flex-shrink-0">
+          <button onClick={onClose} className="flex-1 px-4 py-2.5 bg-card hover:bg-muted text-foreground/80 text-sm font-medium rounded-xl transition-colors">
+            {tr('Hủy')}
           </button>
           <button onClick={handleRun} disabled={!selectedFriend || !selectedAccount}
             className="flex-1 px-4 py-2.5 bg-green-600 hover:bg-green-500 disabled:opacity-40 text-white text-sm font-medium rounded-xl transition-colors flex items-center justify-center gap-2">
             <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-            Chạy thử
+            {tr('Chạy thử')}
           </button>
         </div>
       </div>
@@ -660,14 +663,14 @@ function ChannelFilterButton({ value, onChange }: {
   }, []);
 
   const options: { key: 'all' | Channel; label: string }[] = [
-    { key: 'all', label: 'Tất cả kênh' },
+    { key: 'all', label: tr('Tất cả kênh') },
     { key: CHANNEL.ZALO, label: 'Zalo' },
-    { key: CHANNEL.FACEBOOK, label: 'Facebook' },
-    { key: CHANNEL.TELEGRAM_USER, label: 'Telegram (Cá nhân)' },
+    { key: CHANNEL.FACEBOOK, label: 'Facebook Messenger' },
+    { key: CHANNEL.TELEGRAM_USER, label: tr('Telegram (Cá nhân)') },
     { key: CHANNEL.TELEGRAM_BOT, label: 'Telegram (Bot)' },
   ];
 
-  const selectedLabel = options.find(o => o.key === value)?.label || 'Tất cả kênh';
+  const selectedLabel = options.find(o => o.key === value)?.label || tr('Tất cả kênh');
 
   return (
     <div ref={ref} className="relative">
@@ -676,7 +679,7 @@ function ChannelFilterButton({ value, onChange }: {
         className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors border ${
           value !== 'all'
             ? 'bg-blue-600/20 border-blue-500/50 text-blue-300 hover:bg-blue-600/30'
-            : 'bg-gray-800 border-gray-700 text-gray-300 hover:border-gray-600 hover:text-white'
+            : 'bg-card border-border text-foreground/80 hover:border-input hover:text-foreground'
         }`}
       >
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="flex-shrink-0">
@@ -690,17 +693,17 @@ function ChannelFilterButton({ value, onChange }: {
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-1.5 w-[180px] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl z-50 overflow-hidden">
+        <div className="absolute right-0 top-full mt-1.5 w-[180px] bg-popover border border-border rounded-xl shadow-2xl z-50 overflow-hidden">
           {options.map(opt => (
             <button
               key={opt.key}
               onClick={() => { onChange(opt.key); setOpen(false); }}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-gray-800/70 ${
-                value === opt.key ? 'bg-gray-800/40 text-white' : 'text-gray-400'
+              className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-card/70 ${
+                value === opt.key ? 'bg-card/40 text-foreground' : 'text-muted-foreground'
               }`}
             >
               {opt.key === CHANNEL.ZALO && <span className="w-2 h-2 rounded-full bg-blue-500 flex-shrink-0" />}
-              {opt.key === CHANNEL.FACEBOOK && <span className="w-2 h-2 rounded-full bg-[#1877F2] flex-shrink-0" />}
+              {opt.key === CHANNEL.FACEBOOK && <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: MESSENGER_GRADIENT }} />}
               {opt.key === 'all' && (
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="flex-shrink-0">
                   <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
@@ -755,7 +758,7 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
   useEffect(() => {
     load();
     if (isEmployeeMode) {
-      // Employee: accounts từ accountStore (đã load từ workspace:initialState)
+      // Employee: accounts from accountStore (already loaded by workspace:initialState)
       const accs = useAccountStore.getState().accounts;
       if (accs.length > 0) {
         setAccounts(accs.map((a: any) => ({
@@ -794,11 +797,22 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
     }
   }, [isEmployeeMode]);
 
+  // A workflow changed on another machine (saved, deleted, toggled or duplicated by the Boss or another employee; workflow:changed relay event) → load
+  // the list again; bursts of events (bulk duplicating) are merged into one load.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = ipc.on?.('workflow:changed', () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; void load(); }, 300);
+    });
+    return () => { if (timer) clearTimeout(timer); unsub?.(); };
+  }, [isEmployeeMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const createNew = async (channel: Channel) => {
     const id = uuidv4();
     const wfData = {
       channel,
-      id, name: 'Workflow mới', description: '', enabled: false,
+      id, name: tr('Workflow mới'), description: '', enabled: false,
       nodes: [], edges: [], createdAt: Date.now(), updatedAt: Date.now(),
     };
     const res = isEmployeeMode
@@ -808,7 +822,7 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
       setShowCreateChannelModal(false);
       onEdit(id);
     }
-    else showNotification('Lỗi tạo workflow', 'error');
+    else showNotification(tr('Lỗi tạo workflow'), 'error');
   };
 
   const handleToggle = async (id: string, enabled: boolean) => {
@@ -819,14 +833,14 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
       setWorkflows(ws => ws.map(w => w.id === id ? { ...w, enabled } : w));
       return;
     }
-    showNotification(res?.error || 'Không thể cập nhật trạng thái workflow', 'error');
+    showNotification(res?.error || tr('Không thể cập nhật trạng thái workflow'), 'error');
   };
 
   const handleDelete = async (id: string, name: string) => {
     const ok = await showConfirm({
-      title: `Xóa workflow "${name}"?`,
-      message: 'Tất cả lịch sử chạy cũng sẽ bị xóa. Hành động này không thể hoàn tác.',
-      confirmText: 'Xóa', cancelText: 'Hủy', variant: 'danger',
+      title: tr('Xóa workflow "{{name}}"?', { name }),
+      message: tr('Tất cả lịch sử chạy cũng sẽ bị xóa. Hành động này không thể hoàn tác.'),
+      confirmText: tr('Xóa'), cancelText: tr('Hủy'), variant: 'danger',
     });
     if (!ok) return;
     const res = isEmployeeMode
@@ -834,9 +848,9 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
       : await ipc.workflow?.delete(id);
     if (res?.success) {
       setWorkflows(ws => ws.filter(w => w.id !== id));
-      showNotification('Đã xóa workflow', 'success');
+      showNotification(tr('Đã xóa workflow'), 'success');
     } else {
-      showNotification(res?.error || 'Lỗi xóa workflow', 'error');
+      showNotification(res?.error || tr('Lỗi xóa workflow'), 'error');
     }
   };
 
@@ -859,8 +873,8 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
     setRunningId(id);
     try {
       const res = await ipc.workflow?.runManual(id, triggerData);
-      if (res?.success) showNotification(`Chạy xong - ${res.log?.status}`, 'success');
-      else showNotification(res?.error || 'Lỗi chạy workflow', 'error');
+      if (res?.success) showNotification(tr('Chạy xong - {{status}}', { status: res.log?.status }), 'success');
+      else showNotification(res?.error || tr('Lỗi chạy workflow'), 'error');
     } finally {
       setRunningId(null);
     }
@@ -887,7 +901,7 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    showNotification('Đã xuất workflow thành file JSON', 'success');
+    showNotification(tr('Đã xuất workflow thành file JSON'), 'success');
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -898,10 +912,10 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
       try {
         const data = JSON.parse(ev.target?.result as string);
         if (!data._deplaoWorkflow) {
-          showNotification('File không phải workflow Deplao hợp lệ', 'error');
+          showNotification(tr('File không phải workflow Deplao hợp lệ'), 'error');
           return;
         }
-        // File cũ không có channel → mặc định Zalo
+        // Old file without a channel → defaults to Zalo
         const importChannel = normalizeWorkflowChannel(data.channel);
         // Create new IDs for all nodes/edges
         const idMap: Record<string, string> = {};
@@ -921,7 +935,7 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
         const importWf = {
           channel: importChannel,
           id: newId,
-          name: data.name ? `${data.name} (nhập)` : 'Workflow nhập',
+          name: data.name ? tr('{{name}} (nhập)', { name: data.name }) : tr('Workflow nhập'),
           description: data.description || '',
           enabled: false,
           nodes: importedNodes,
@@ -934,13 +948,13 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
           : await ipc.workflow?.save(importWf);
 
         if (res?.success) {
-          showNotification(`Đã nhập workflow "${data.name || 'Imported'}"`, 'success');
+          showNotification(tr('Đã nhập workflow "{{v1}}"', { v1: data.name || 'Imported' }), 'success');
           load();
         } else {
-          showNotification(res?.error || 'Lỗi nhập workflow', 'error');
+          showNotification(res?.error || tr('Lỗi nhập workflow'), 'error');
         }
       } catch (err: any) {
-        showNotification('Lỗi đọc file JSON: ' + (err.message || 'Invalid JSON'), 'error');
+        showNotification(tr('Lỗi đọc file JSON: {{v1}}', { v1: (err.message || 'Invalid JSON') }), 'error');
       }
     };
     reader.readAsText(file);
@@ -984,13 +998,13 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
   })();
 
   const triggerTypeLabel: Record<string, string> = {
-    'trigger.message':       'Tin nhắn',
-    'trigger.friendRequest': 'Kết bạn',
-    'trigger.groupEvent':    'Sự kiện nhóm',
-    'trigger.reaction':      'Cảm xúc',
-    'trigger.labelAssigned': 'Gán nhãn',
-    'trigger.schedule':      'Lịch trình',
-    'trigger.manual':        'Thủ công',
+    'trigger.message':       tr('Tin nhắn'),
+    'trigger.friendRequest': tr('Kết bạn'),
+    'trigger.groupEvent':    tr('Sự kiện nhóm'),
+    'trigger.reaction':      tr('Cảm xúc'),
+    'trigger.labelAssigned': tr('Gán nhãn'),
+    'trigger.schedule':      tr('Lịch trình'),
+    'trigger.manual':        tr('Thủ công'),
   };
 
   const getTriggerLabel = (wf: any) => {
@@ -1004,12 +1018,12 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
       ? wf.pageIds
       : (wf.pageId ? [wf.pageId] : []);
     if (ids.length === 0) {
-      return <span className="text-gray-400 text-[11px]"><SmartphoneIcon className="w-4 h-4 inline" /> Tất cả tài khoản</span>;
+      return <span className="text-muted-foreground text-[11px]">{trx('<0/> Tất cả tài khoản', { 0: <SmartphoneIcon className="w-4 h-4 inline" /> })}</span>;
     }
     if (ids.length === 1) {
       const acc = accounts.find(a => a.zalo_id === ids[0]);
       return (
-        <span className="flex items-center gap-1 text-gray-400 text-[11px]">
+        <span className="flex items-center gap-1 text-muted-foreground text-[11px]">
           {acc?.avatar_url
             ? <img src={acc.avatar_url} className="w-3.5 h-3.5 rounded-full object-cover flex-shrink-0" alt="" />
             : <span><SmartphoneIcon className="w-4 h-4" /></span>
@@ -1020,9 +1034,9 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
     }
     const names = ids.map(id => accounts.find(a => a.zalo_id === id)?.full_name || id);
     return (
-      <span className="flex items-center gap-1 text-gray-400 text-[11px]" title={names.join(', ')}>
+      <span className="flex items-center gap-1 text-muted-foreground text-[11px]" title={names.join(', ')}>
         <span><SmartphoneIcon className="w-4 h-4" /></span>
-        <span>{ids.length} tài khoản</span>
+        <span>{trx('{{count}} tài khoản', { count: ids.length })}</span>
       </span>
     );
   };
@@ -1040,18 +1054,18 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
     );
   };
 
-  if (loading) return <PageLoading text="Đang tải workflow..." />;
+  if (loading) return <PageLoading text={tr('Đang tải workflow...')} />;
 
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <div className="px-6 py-5 border-b border-gray-800 flex-shrink-0">
+      <div className="px-6 py-5 border-b border-border flex-shrink-0">
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h1 className="text-white text-xl font-bold flex items-center gap-2">
-              <LightningIcon className="w-5 h-5" /> WorkFlow Automation
+            <h1 className="text-foreground text-xl font-bold flex items-center gap-2">
+              {trx('<0/> WorkFlow Automation', { 0: <LightningIcon className="w-5 h-5" /> })}
             </h1>
-            <p className="text-gray-400 text-sm mt-0.5">Tự động hoá công việc với Workflow Automation</p>
+            <p className="text-muted-foreground text-sm mt-0.5">{tr('Tự động hoá công việc với Workflow Automation')}</p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1060,13 +1074,13 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
                 <button
                     onClick={() => setCloneAllSource(filterPages[0])}
                     className="flex items-center gap-1.5 px-3.5 py-2.5 bg-amber-600/20 hover:bg-amber-600/30 border border-amber-600/30 text-amber-400 text-sm font-medium rounded-xl whitespace-nowrap transition-colors"
-                    title="Nhân bản tất cả workflows của tài khoản này sang tài khoản khác"
+                    title={tr('Nhân bản tất cả workflows của tài khoản này sang tài khoản khác')}
                 >
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
                   </svg>
-                  Clone tất cả
+                  {tr('Clone tất cả')}
                 </button>
             )}
 
@@ -1078,18 +1092,18 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>
                 </svg>
-                Kho mẫu 🔥
+                {tr('Kho mẫu 🔥')}
               </button>
             )}
             <button
               onClick={() => importFileRef.current?.click()}
-              className="flex items-center gap-2 px-4 py-2.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-300 text-sm font-medium rounded-xl transition-colors"
-              title="Nhập workflow từ file JSON"
+              className="flex items-center gap-2 px-4 py-2.5 bg-card hover:bg-muted border border-border text-foreground/80 text-sm font-medium rounded-xl transition-colors"
+              title={tr('Nhập workflow từ file JSON')}
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                 <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
               </svg>
-              Nhập JSON
+              {tr('Nhập JSON')}
             </button>
             <input ref={importFileRef} type="file" accept=".json" className="hidden" onChange={handleImportFile} />
             <button
@@ -1099,7 +1113,7 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                 <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
               </svg>
-              Tạo workflow
+              {tr('Tạo workflow')}
             </button>
           </div>
         </div>
@@ -1109,18 +1123,18 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
           <div className="flex items-center gap-3">
             <div className="relative flex-1 max-w-md">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none">
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none">
                 <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
               </svg>
               <input
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                placeholder="Tìm workflow theo tên hoặc mô tả..."
-                className="w-full bg-gray-800/80 border border-gray-700 rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-gray-500 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30 outline-none transition-all"
+                placeholder={tr('Tìm workflow theo tên hoặc mô tả...')}
+                className="w-full bg-card border border-border rounded-xl pl-10 pr-4 py-2.5 text-sm text-foreground placeholder-subtle-foreground focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30 outline-none transition-all"
               />
               {searchQuery && (
                 <button onClick={() => setSearchQuery('')}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-300 transition-colors">
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground/80 transition-colors">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
                   </svg>
@@ -1136,17 +1150,17 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
             {/* Channel filter */}
             <ChannelFilterButton value={channelFilter} onChange={setChannelFilter} />
 
-            <div className="flex items-center gap-3 text-xs text-gray-400">
+            <div className="flex items-center gap-3 text-xs text-muted-foreground">
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-green-500" />
-                {workflows.filter(w => w.enabled).length} đang bật
+                {workflows.filter(w => w.enabled).length} {tr('đang bật')}
               </span>
               <span className="text-gray-700">·</span>
-              <span>{workflows.length} tổng cộng</span>
+              <span>{trx('{{count}} tổng cộng', { count: workflows.length })}</span>
               {filteredWorkflows.length !== workflows.length && (
                 <>
                   <span className="text-gray-700">·</span>
-                  <span className="text-blue-400">{filteredWorkflows.length} kết quả</span>
+                  <span className="text-blue-400">{trx('{{count}} kết quả', { count: filteredWorkflows.length })}</span>
                 </>
               )}
             </div>
@@ -1164,8 +1178,8 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
 
         {!loading && workflows.length === 0 && (
           <div className="flex flex-col items-center justify-center py-20 text-center">
-            <div className="w-16 h-16 rounded-2xl bg-gray-800 border border-gray-700 flex items-center justify-center mb-4">
-              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-gray-400">
+            <div className="w-16 h-16 rounded-2xl bg-card border border-border flex items-center justify-center mb-4">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" className="text-muted-foreground">
                 <circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/>
                 <circle cx="12" cy="18" r="2"/>
                 <path d="M7 6h10M5 8v4a7 7 0 0 0 7 7M19 8v4a7 7 0 0 1-7 7"/>
@@ -1176,12 +1190,12 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                 <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
               </svg>
-              Tạo workflow đầu tiên
+              {tr('Tạo workflow đầu tiên')}
             </button>
             {onOpenStore && (
               <button onClick={onOpenStore}
                 className="flex items-center gap-2 px-5 py-2.5 bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-300 text-sm font-medium rounded-xl transition-colors mt-3">
-                <span><PackageIcon className="w-4 h-4" /></span> Hoặc chọn từ Kho mẫu có sẵn
+                {trx('<0><1/></0> Hoặc chọn từ Kho mẫu có sẵn', { 0: <span />, 1: <PackageIcon className="w-4 h-4" /> })}
               </button>
             )}
           </div>
@@ -1189,11 +1203,11 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
 
         {!loading && workflows.length > 0 && filteredWorkflows.length === 0 && (
           <div className="flex flex-col items-center justify-center py-16 text-center">
-            <p className="text-gray-400 text-sm">
-              {searchQuery ? `Không tìm thấy workflow nào với "${searchQuery}"` : 'Không có workflow nào khớp với bộ lọc.'}
+            <p className="text-muted-foreground text-sm">
+              {searchQuery ? tr('Không tìm thấy workflow nào với "{{searchQuery}}"', { searchQuery }) : tr('Không có workflow nào khớp với bộ lọc.')}
             </p>
             <button onClick={() => { setFilterPages([]); setSearchQuery(''); }} className="mt-3 text-blue-400 text-xs hover:text-blue-300 transition-colors">
-              Xóa bộ lọc
+              {tr('Xóa bộ lọc')}
             </button>
           </div>
         )}
@@ -1204,14 +1218,14 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
             const isRunning = runningId === wf.id;
             return (
               <div key={wf.id}
-                className="group bg-gray-900 border border-gray-700/80 rounded-2xl hover:border-gray-600 transition-all hover:shadow-lg hover:shadow-black/20 flex flex-col overflow-hidden">
+                className="group bg-card rounded-2xl shadow-sm hover:shadow-md transition-shadow flex flex-col overflow-hidden">
                 {/* Card header */}
                 <div className="px-4 pt-4 pb-3 flex items-start gap-3">
                   {/* Status indicator */}
                   <div className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 ${
                     wf.enabled
-                      ? 'bg-green-500/15 text-green-400 border border-green-500/30'
-                      : 'bg-gray-800 text-gray-400 border border-gray-700'
+                      ? 'bg-success/15 text-success'
+                      : 'bg-muted text-muted-foreground'
                   }`}>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                       <circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/>
@@ -1222,72 +1236,72 @@ export default function WorkflowList({ onEdit, onOpenStore }: Props) {
 
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2 mb-0.5">
-                      <h3 className="text-white font-semibold text-sm truncate flex-1">{wf.name}</h3>
+                      <h3 className="text-foreground font-semibold text-sm truncate flex-1">{wf.name}</h3>
                       {renderChannelBadge(wf)}
                       {/* Toggle */}
                       <button
                         onClick={(e) => { e.stopPropagation(); handleToggle(wf.id, !wf.enabled); }}
                         className="flex-shrink-0"
-                        title={wf.enabled ? 'Đang bật - nhấn để tắt' : 'Đang tắt - nhấn để bật'}
+                        title={wf.enabled ? tr('Đang bật - nhấn để tắt') : tr('Đang tắt - nhấn để bật')}
                       >
-                        <div className={`w-9 h-[20px] rounded-full transition-colors relative ${wf.enabled ? 'bg-blue-600' : 'bg-gray-700'}`}>
+                        <div className={`w-9 h-[20px] rounded-full transition-colors relative ${wf.enabled ? 'bg-blue-600' : 'bg-muted'}`}>
                           <span className={`absolute top-[3px] w-[14px] h-[14px] bg-white rounded-full shadow transition-all ${wf.enabled ? 'left-[19px]' : 'left-[3px]'}`} />
                         </div>
                       </button>
                     </div>
                     {wf.description && (
-                      <p className="text-gray-400 text-xs line-clamp-2 leading-relaxed">{wf.description}</p>
+                      <p className="text-muted-foreground text-xs line-clamp-2 leading-relaxed">{wf.description}</p>
                     )}
                   </div>
                 </div>
 
                 {/* Card meta */}
                 <div className="px-4 pb-3 flex items-center gap-2 flex-wrap">
-                  <span className="inline-flex items-center text-[11px] px-2 py-0.5 rounded-full bg-gray-800 border border-gray-700 text-gray-400">
+                  <span className="inline-flex items-center text-[11px] px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
                     {getTriggerLabel(wf)}
                   </span>
-                  <span className="text-[11px] text-gray-400">{(wf.nodes || []).length} nodes</span>
-                  <span className="text-gray-800">·</span>
+                  <span className="text-[11px] text-muted-foreground">{trx('{{count}} nodes', { count: (wf.nodes || []).length })}</span>
+                  <span className="text-subtle-foreground">·</span>
                   {renderPageBadges(wf)}
                 </div>
 
                 {/* Card footer */}
-                <div className="px-4 py-3 border-t border-gray-800 flex items-center justify-between mt-auto">
-                  <span className="text-[11px] text-gray-400">
-                    {new Date(wf.updatedAt).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' })}
+                <div className="px-4 py-3 border-t border-border/60 flex items-center justify-between mt-auto">
+                  <span className="text-[11px] text-muted-foreground">
+                    {new Date(wf.updatedAt).toLocaleDateString(appLocale(), { day: '2-digit', month: '2-digit', year: 'numeric' })}
                   </span>
 
                   <div className="flex items-center gap-1">
-                    <button onClick={() => handleRunClick(wf)} disabled={isRunning} title="Chạy thử"
-                      className="h-7 px-2.5 rounded-lg flex items-center justify-center gap-1.5 text-xs font-medium text-gray-400 hover:text-green-400 hover:bg-green-500/10 disabled:opacity-40 transition-colors">
+                    <button onClick={() => handleRunClick(wf)} disabled={isRunning} title={tr('Chạy thử')}
+                      className="h-7 px-2.5 rounded-lg flex items-center justify-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-green-400 hover:bg-green-500/10 disabled:opacity-40 transition-colors">
                       {isRunning
                         ? <span className="w-3 h-3 border-2 border-green-500/30 border-t-green-500 rounded-full animate-spin" />
                         : <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                       }
-                      <span className="hidden sm:inline">Chạy thử</span>
+                      <span className="hidden sm:inline">{tr('Chạy thử')}</span>
                     </button>
-                    <button onClick={() => handleExport(wf)} title="Xuất JSON"
-                      className="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-blue-400 hover:bg-blue-500/10 transition-colors">
+                    <button onClick={() => handleExport(wf)} title={tr('Xuất JSON')}
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-blue-400 hover:bg-blue-500/10 transition-colors">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                         <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
                       </svg>
                     </button>
-                    <button onClick={() => setCloningWf(wf)} title="Nhân bản"
-                      className="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-amber-400 hover:bg-amber-500/10 transition-colors">
+                    <button onClick={() => setCloningWf(wf)} title={tr('Nhân bản')}
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-amber-400 hover:bg-amber-500/10 transition-colors">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                         <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
                       </svg>
                     </button>
-                    <button onClick={() => onEdit(wf.id)} title="Chỉnh sửa"
-                      className="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-blue-400 hover:bg-blue-500/10 transition-colors">
+                    <button onClick={() => onEdit(wf.id)} title={tr('Chỉnh sửa')}
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-blue-400 hover:bg-blue-500/10 transition-colors">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                         <path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/>
                         <path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/>
                       </svg>
                     </button>
-                    <button onClick={() => handleDelete(wf.id, wf.name)} title="Xóa"
-                      className="w-7 h-7 rounded-lg flex items-center justify-center text-gray-400 hover:text-red-400 hover:bg-red-500/10 transition-colors">
+                    <button onClick={() => handleDelete(wf.id, wf.name)} title={tr('Xóa')}
+                      className="w-7 h-7 rounded-lg flex items-center justify-center text-muted-foreground hover:text-red-400 hover:bg-red-500/10 transition-colors">
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                         <polyline points="3 6 5 6 21 6"/>
                         <path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6"/>

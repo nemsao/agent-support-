@@ -2,23 +2,132 @@ import * as path from 'path';
 import * as fs from 'fs';
 import { app, safeStorage } from 'electron';
 import Logger from '../../utils/Logger';
+import { FB_TEMPLATE_MSG_TYPE, FB_UNDECRYPTABLE_ATTACHMENT, fbTemplateFromAttachments, fbTemplateText, isFbUnavailableTemplate, shouldUpgradeFbTemplate } from '../../shared/facebook/facebookTemplate';
+import { FB_POLL_MSG_TYPE } from '../../shared/facebook/facebookSpecialMessages';
 import BetterSqlite3 from 'better-sqlite3';
 import type { Account, Message, Contact, CRMNote, CRMCampaign, CRMCampaignContact, CRMSendLog, CRMCampaignStatus, CRMContactStatus } from '../../models';
-import type { TelegramPeer } from '../../models/telegram';
-import { CHANNEL } from '../../ui/lib/channelHelper';
-import { getTelegramMessagePreview } from '../telegram/TelegramMessagePreview';
+import type { TelegramPeer } from '../../models/telegram/telegram';
+import { CHANNEL } from '../../ui/lib/channels/channelHelper';
+import { getTelegramMessagePreview } from '../telegram/messages/TelegramMessagePreview';
+import { normalizeZaloPhotoContent, toZaloJpgUrl } from '../../utils/zalo/zaloImageUrl';
+import FileStorageService from '../file/FileStorageService';
+import { searchPickerContacts, PickerContactRow, PickerSearchOptions, PickerSearchResult } from '../../shared/workflow/contactPickerSearch';
+import { addLocalDays, localDayBuckets, localDayDiff, localDayKey, localHourBuckets, localHourKey, sqlLocalDay, sqlLocalHour } from '../../shared/analytics/localTimeBuckets';
+import {
+    addEngagement, campaignSendsMessage, emptyEngagement, engagementRates, engagementState, engagementSupport,
+    type CampaignEngagementReport, type EngagementCounts, type EngagementSupport, type OutreachStats,
+} from '../../shared/analytics/messageEngagement';
+import { campaignEngagementRows, outreachRows } from './engagementQueries';
+import { FILE_MESSAGE_FILTER, MEDIA_MESSAGE_COLUMNS, MEDIA_MESSAGE_FILTER, buildMediaCursorQuery, type MediaCursor } from './mediaMessagesQuery';
+import { escapeLikePattern, foldSearchText } from '../../shared/chat/searchFold';
+import { PINNED_READ_LIMIT, TELEGRAM_PINNED_LIMIT } from '../../shared/telegram/telegramPins';
+import {
+    buildMessageFtsQuery, isCurrentMessageFtsSql, messageSearchBodySql, MESSAGE_SEARCH_FTS_CANDIDATES, MESSAGE_SEARCH_FULL_SORT_MAX,
+    MESSAGE_SEARCH_LIMIT, MESSAGE_SEARCH_MAX_PAGE, MESSAGE_SEARCH_RECENT_SCAN,
+} from '../../shared/chat/messageSearch';
+import {
+    backfillPercent, dropRetiredIndexTable, ensureMessageSearchIndex, listRetiredIndexTables, MESSAGE_FTS_STATE_KEY,
+    parseBackfillState, runMessageSearchBackfill,
+} from './search/messageSearchIndex';
+import { whenStartupSettled } from '../../utils/startup/startupSettle';
+import { idleWaitReason, lastWakeOrStartAt, onSystemPower, systemIdleInfo } from '../../utils/startup/systemIdle';
+import { createCRMContactFilter, hasCRMContactFilters, type CRMContactFilters } from '../../shared/crm/crmContactFilters';
+import { campaignFlag, normalizeStopAfterFailures } from '../../shared/crm/campaignAutoStop';
+import { campaignInviteGroupIds, recipientForOtherAccount, withoutInviteGroups, type CopiedRecipient } from '../../shared/crm/campaignCopy';
+import { mergeZaloReactionAliases, normalizeZaloReactionEmoji } from '../../shared/zalo/zaloReactions';
+import { zinstantPreviewText } from '../../shared/zalo/zaloZinstant';
+import { parseZaloReminderCard, withReminderFullTitle } from '../../shared/zalo/zaloReminderCard';
+import { contactReplyStateSql } from '../../shared/chat/replyState';
+import { isLinkableUrl, trimUrlEnd } from '../../shared/chat/urlText';
+import { ZALO_TTL_EXPIRY_GRACE_MS, isZaloTtlExpired } from '../../shared/zalo/zaloAutoDelete';
+import { TELEGRAM_TOP_MESSAGE_ID_SQL, telegramTopMessageIdParams } from './telegramTopMessage';
+import { currentDbScope, getUiRemoteWorkspace, runWithDbPath, setUiRemoteWorkspace, type UiRemoteWorkspace } from './dbScope';
+import { dbReads } from './read/DbReadClient';
 import { AI_ZALO_TRACKING_SCHEMA } from './aiZaloTrackingSchema';
 import { QUOTE_PIPELINE_SCHEMA } from '../quote/quoteSchema';
 import { BUFFER_COMMENT_SCHEMA } from '../facebook/buffer/bufferCommentSchema';
+import { tr } from '../../shared/i18n';
+
+/** One SELECT statement of the read plan: 'all' = query(), 'get' = queryOne(). */
+type ReadStep = { op: 'all' | 'get'; sql: string; params: any[] };
+/**
+ * Read plan: the SELECT statements (yield) interleaved with the JS parts as before. runReadPlan runs each statement right on the main thread (as before);
+ * runReadPlanAsync runs them in the read worker (read/DbReadClient.ts). One logic for both → the same result.
+ */
+type ReadPlan<T> = Generator<ReadStep, T, any>;
+const readAll = (sql: string, params: any[] = []): ReadStep => ({ op: 'all', sql, params });
+const readOne = (sql: string, params: any[] = []): ReadStep => ({ op: 'get', sql, params });
+
+/** Message search (searchMessagesPage): one page of matches. */
+export interface MessageSearchOptions {
+    /** Accounts searched (the merged inbox searches all of its accounts). */
+    ownerIds: string[];
+    query: string;
+    /** Only this conversation (the search box of the chat window). */
+    threadId?: string;
+    limit?: number;
+    offset?: number;
+}
+
+export interface MessageSearchPage {
+    /** Message rows + `search_text`: the text the index matched (caption, file name, link title…), for the preview. */
+    rows: Array<Message & { search_text?: string }>;
+    hasMore: boolean;
+    /** The background indexing is still running: % done (older messages may still be missing). null = complete. */
+    indexingPercent: number | null;
+}
+
+/** The search index fills only a few minutes after the app opens / the machine wakes up, when the app has settled. */
+const MESSAGE_SEARCH_INDEX_QUIET_MS = 3 * 60_000;
+/** An old index is dropped when the machine is idle; past this wait it is dropped anyway. */
+const RETIRED_INDEX_MAX_WAIT_MS = 24 * 60 * 60_000;
 
 // better-sqlite3: native SQLite - no WASM heap, memory-mapped I/O
+/** Main DB connection = the local workspace that is running (never the remote workspace). */
 let db: BetterSqlite3.Database | null = null;
+/** Main DB path (DatabaseService.dbPath). */
+let mainDbPath = '';
+/** Cache DB of the remote workspace open on the UI: only commands from the UI (the 'ui' scope of dbScope) use it. */
+let uiDb: BetterSqlite3.Database | null = null;
+let uiDbPath = '';
+/** Query finding a Zalo message by cliMsgId (findZaloRowByCli): one copy per DB connection. */
+const zaloCliLookupStatements = new WeakMap<BetterSqlite3.Database, BetterSqlite3.Statement>();
 
 // ── Cached secondary DB for withDbPath (avoids repeated open/close) ─────────
 let _cachedSecondaryDb: BetterSqlite3.Database | null = null;
 let _cachedSecondaryPath: string | null = null;
 let _cachedSecondaryTimer: ReturnType<typeof setTimeout> | null = null;
 const SECONDARY_DB_TTL_MS = 30_000; // auto-close after 30s idle
+/** markAsRead: the newest message of the conversation marked 'read' (keeps opening a conversation to a few ms). */
+const MARK_READ_SCOPE = 200;
+/** getLinks: conversations (per DB) whose links were already backfilled from old messages in this session. */
+const linksBackfilledThreads = new Set<string>();
+/**
+ * The "same conversation" condition when looking up a message by msg_id / cli_msg_id. Writing `thread_id = ?` makes SQLite (DB not ANALYZE'd) pick
+ * idx_messages_thread(_cursor) (owner, thread_id) and SCAN THE WHOLE CONVERSATION to find one message: measured 390 ms per call on a conversation of
+ * 99k messages; on app open, quotes whose original message is not loaded yet are looked up one message at a time (getMessageById), taking ~13 s of the main thread. CAST keeps the
+ * comparison of the TEXT column (numeric parameters still match, unlike `+thread_id`) but cannot use the thread index → SQLite looks up the
+ * msg_id index (UNIQUE) / idx_messages_cli and then filters the conversation (0,3 ms). The OR of msg_id / cli_msg_id is split into 2 lookups:
+ * OR + CAST makes SQLite scan every message of the account.
+ */
+const SAME_THREAD_SQL = 'CAST(thread_id AS TEXT) = ?';
+/** last_message_time in milliseconds (old records stored seconds). */
+const CONTACT_LAST_MS_SQL = `(CASE WHEN last_message_time > 0 AND last_message_time < 100000000000 THEN last_message_time * 1000 ELSE last_message_time END)`;
+/**
+ * Saves one group member: name / avatar / role take the new value as before; an empty new @username (the caller does not have one: Zalo, message
+ * history, member scan) KEEPS the saved @username. Before this, INSERT OR REPLACE deleted the Telegram @username, so the
+ * @mention box had to ask each person through the API every time @ was typed.
+ */
+const GROUP_MEMBER_UPSERT_SQL = `
+    INSERT INTO page_group_member
+        (owner_zalo_id, group_id, member_id, display_name, avatar, role, username, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(owner_zalo_id, group_id, member_id) DO UPDATE SET
+        display_name = excluded.display_name,
+        avatar = excluded.avatar,
+        role = excluded.role,
+        username = CASE WHEN excluded.username <> '' THEN excluded.username ELSE page_group_member.username END,
+        updated_at = excluded.updated_at`;
 
 function getCachedSecondaryDb(targetDbPath: string): BetterSqlite3.Database {
     if (_cachedSecondaryPath === targetDbPath && _cachedSecondaryDb) {
@@ -36,6 +145,32 @@ function getCachedSecondaryDb(targetDbPath: string): BetterSqlite3.Database {
     return _cachedSecondaryDb;
 }
 
+/** The same database file (Windows is case-insensitive). */
+function samePath(a: string, b: string): boolean {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const ra = path.resolve(a);
+    const rb = path.resolve(b);
+    return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+/**
+ * DB connection for the running code (dbScope.ts): no scope → the main DB (the running local workspace); scope
+ * 'ui' (command from the UI of a remote workspace) → the cache DB of that workspace; scope 'path' (withDbPath) → that DB.
+ */
+function currentDb(): BetterSqlite3.Database | null {
+    const scope = currentDbScope();
+    if (!scope) return db;
+    if (scope.kind === 'ui') return uiDb && getUiRemoteWorkspace() ? uiDb : db;
+    if (samePath(scope.dbPath, mainDbPath)) return db;
+    if (uiDb && samePath(scope.dbPath, uiDbPath)) return uiDb;
+    return getCachedSecondaryDb(scope.dbPath);
+}
+
+function conn(): BetterSqlite3.Database {
+    return currentDb()!;
+}
+
 function closeCachedSecondaryDb(): void {
     if (_cachedSecondaryTimer) { clearTimeout(_cachedSecondaryTimer); _cachedSecondaryTimer = null; }
     if (_cachedSecondaryDb) {
@@ -45,11 +180,50 @@ function closeCachedSecondaryDb(): void {
     }
 }
 
+/**
+ * Accounts of an analytics query: one zaloId (every existing caller) or several (Reports with a
+ * multi-account selection). Trimmed, empty ids dropped, de-duplicated, order kept.
+ */
+function analyticsAccountIds(zaloIds: string | string[] | null | undefined): string[] {
+    const list = Array.isArray(zaloIds) ? zaloIds : [zaloIds];
+    return Array.from(new Set(list.map(id => String(id ?? '').trim()).filter(Boolean)));
+}
+
+/** `column = ?` for one account (the single-account SQL, unchanged), `column IN (?, ...)` for several. */
+function sqlAccountFilter(column: string, ids: string[]): string {
+    return ids.length === 1 ? `${column} = ?` : `${column} IN (${ids.map(() => '?').join(', ')})`;
+}
+
+/**
+ * Optional account filter on employee_message_log.zalo_id (Reports → Employees).
+ * null/undefined = every account (the report from before the filter existed); [] = no account.
+ */
+function employeeLogAccountFilter(zaloIds?: string[] | null): { sql: string; params: string[] } {
+    if (!Array.isArray(zaloIds)) return { sql: '', params: [] };
+    const ids = analyticsAccountIds(zaloIds);
+    if (ids.length === 0) return { sql: ' AND 1 = 0', params: [] };
+    return { sql: ` AND ${sqlAccountFilter('zalo_id', ids)}`, params: ids };
+}
+
+/**
+ * Result of saveFBMessage: `new` = new row; `repaired` = the row already exists (an earlier copy from another source) but is still empty / is the
+ * "File đính kèm không hiển thị" (Attachment not shown) card, and this time it was fixed; `duplicate` = the row already exists, nothing changed (MQTT and the bridge both receive
+ * the same message, or a replay).
+ */
+export type FbSaveOutcome = 'new' | 'repaired' | 'duplicate';
 
 class DatabaseService {
     private static instance: DatabaseService;
-    private dbPath: string = '';
     private initialized = false;
+
+    /** Main DB path (stored in mainDbPath so currentDb() can compare). */
+    private get dbPath(): string {
+        return mainDbPath;
+    }
+
+    private set dbPath(value: string) {
+        mainDbPath = value;
+    }
 
     /** Open a better-sqlite3 database at the given path with WAL mode */
     private openDb(dbPath: string): BetterSqlite3.Database {
@@ -72,15 +246,27 @@ class DatabaseService {
             Logger.log(`[DatabaseService] userData path: ${userDataPath}`);
 
             // ─── Workspace-aware DB path resolution ─────────────────────
+            // The main DB = the local workspace that is running, even when the app is opened while the UI is on an employee (remote) workspace:
+            // Telegram / Facebook / workflow… of the local workspace keep running. The cache DB of the remote workspace is opened separately (end of the function).
             let resolvedViaWorkspace = false;
+            let uiRemote: { workspaceId: string; dbPath: string; mediaDir: string } | null = null;
             try {
-                const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+                const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
                 const wm = WorkspaceManager.getInstance();
-                const activeDbPath = wm.getActiveDbPath();
-                if (activeDbPath) {
-                    this.dbPath = activeDbPath;
+                const runtimeWs = wm.getRuntimeWorkspace();
+                const runtimeDbPath = runtimeWs ? wm.resolveDbPath(runtimeWs.dbPath || 'deplao-tool.db') : '';
+                if (runtimeDbPath) {
+                    this.dbPath = runtimeDbPath;
                     resolvedViaWorkspace = true;
                     Logger.log(`[DatabaseService] DB path from WorkspaceManager: ${this.dbPath}`);
+                }
+                const uiWs = wm.getUiActiveWorkspace();
+                if (uiWs?.type === 'remote') {
+                    uiRemote = {
+                        workspaceId: uiWs.id,
+                        dbPath: wm.resolveDbPath(uiWs.dbPath || `workspace-${uiWs.id}/deplao-tool.db`),
+                        mediaDir: wm.resolveMediaPath(uiWs),
+                    };
                 }
             } catch { /* WorkspaceManager not yet initialized - fall back to legacy */ }
 
@@ -136,7 +322,20 @@ class DatabaseService {
             this.migrateMediaLibrary();
             this.initErpSchema();
             this.initialized = true;
+            this.encryptStoredCredentials();
+            this.repairZaloZinstantPreviewsOnce();
+            this.repairNonZaloContactChannelsOnce();
+            this.scheduleJxlImageRepair();
+            this.scheduleRemotePinTrim();
+            this.scheduleMessageSearchIndex();
             Logger.log(`[DatabaseService] Initialized at ${this.dbPath} (better-sqlite3, WAL mode)`);
+            if (uiRemote) {
+                try {
+                    this.openUiWorkspaceDb(uiRemote);
+                } catch (uiErr: any) {
+                    Logger.error(`[DatabaseService] Remote workspace DB open failed: ${uiErr?.message || uiErr}`);
+                }
+            }
         } catch (error: any) {
             Logger.error(`[DatabaseService] Failed to initialize: ${error.message}`);
             // ⚠️ DO NOT silently fall back to in-memory DB - this causes "lost data" after updates.
@@ -145,10 +344,10 @@ class DatabaseService {
                 const { dialog } = require('electron');
                 const choice = dialog.showMessageBoxSync({
                     type: 'error',
-                    title: 'Lỗi khởi tạo database',
-                    message: 'Không thể mở file database. Dữ liệu có thể bị lỗi sau khi cập nhật.',
-                    detail: `Path: ${this.dbPath}\nError: ${error.message}\n\nBạn muốn thử khôi phục không?`,
-                    buttons: ['Thử khôi phục', 'Thoát'],
+                    title: tr('Lỗi khởi tạo database'),
+                    message: tr('Không thể mở file database. Dữ liệu có thể bị lỗi sau khi cập nhật.'),
+                    detail: tr('Path: {{dbPath}}\nError: {{message}}\n\nBạn muốn thử khôi phục không?', { dbPath: this.dbPath, message: error.message }),
+                    buttons: [tr('Thử khôi phục'), tr('Thoát')],
                     defaultId: 0,
                     cancelId: 1,
                 });
@@ -217,9 +416,61 @@ class DatabaseService {
                 db.pragma('wal_checkpoint(TRUNCATE)');
                 Logger.log(`[DatabaseService] WAL checkpoint completed for ${this.dbPath}`);
             }
+            if (uiDb) uiDb.pragma('wal_checkpoint(TRUNCATE)');
         } catch (err: any) {
             Logger.warn(`[DatabaseService] WAL checkpoint error: ${err.message}`);
         }
+    }
+
+    /**
+     * The UI opens a remote workspace (employee): opens its cache DB for commands from the UI ('ui' scope of dbScope).
+     * The main DB (local workspace) stays as is, so everything running in the background for the local workspace does not write here by mistake.
+     */
+    public openUiWorkspaceDb(ws: UiRemoteWorkspace): void {
+        const target = path.resolve(ws.dbPath);
+        if (samePath(target, this.dbPath)) throw new Error(tr('Remote workspace DB trùng CSDL chính: {{target}}', { target }));
+        if (!(uiDb && samePath(uiDbPath, target))) {
+            this.closeUiWorkspaceDb();
+            const dir = path.dirname(target);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            // A secondary connection (withDbPath) to the same file → close it, use one connection
+            if (_cachedSecondaryPath && samePath(_cachedSecondaryPath, target)) closeCachedSecondaryDb();
+            let opened: BetterSqlite3.Database;
+            try {
+                opened = this.openDb(target);
+            } catch (loadErr: any) {
+                Logger.warn(`[DatabaseService] Failed to open remote workspace DB (corrupt?): ${loadErr?.message || loadErr}. Backing up and creating fresh DB.`);
+                try { fs.copyFileSync(target, `${target}.corrupt-${Date.now()}.bak`); } catch { /* no file */ }
+                try { fs.unlinkSync(target); } catch { /* no file */ }
+                opened = this.openDb(target);
+            }
+            uiDb = opened;
+            uiDbPath = target;
+            runWithDbPath(target, () => {
+                this.createTables();
+                this.migrate();
+                this.migrateFTS5();
+                this.migrateMediaLibrary();
+                this.initErpSchema();
+                this.encryptStoredCredentials();
+                this.repairZaloZinstantPreviewsOnce();
+                this.repairNonZaloContactChannelsOnce();
+            });
+        }
+        setUiRemoteWorkspace({ workspaceId: ws.workspaceId, dbPath: target, mediaDir: ws.mediaDir });
+        Logger.log(`[DatabaseService] Remote workspace DB ready at ${target} (main DB stays ${this.dbPath})`);
+    }
+
+    /** The UI leaves the remote workspace: close its cache DB. */
+    public closeUiWorkspaceDb(): void {
+        setUiRemoteWorkspace(null);
+        if (!uiDb) return;
+        dbReads.closeAllSync();
+        try { uiDb.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+        try { uiDb.close(); } catch { /* ignore */ }
+        Logger.log(`[DatabaseService] Remote workspace DB closed: ${uiDbPath}`);
+        uiDb = null;
+        uiDbPath = '';
     }
 
     /**
@@ -228,6 +479,9 @@ class DatabaseService {
      * before the NSIS installer runs (prevents DB corruption during updates).
      */
     public close(): void {
+        this.closeUiWorkspaceDb();
+        // The read worker releases the file first (Windows does not allow replacing / deleting an open file, e.g. restoring right after close())
+        dbReads.closeAllSync();
         try {
             if (db) {
                 // Flush WAL first
@@ -243,11 +497,13 @@ class DatabaseService {
     }
 
     /**
-     * Reinitialize DatabaseService từ path mới (đọc lại deplao-config.json).
-     * Gọi sau khi thay đổi dbFolder trong config để áp dụng ngay không cần restart.
+     * Reinitialize DatabaseService from the new path (re-reads deplao-config.json).
+     * Call after changing dbFolder in the config so it applies at once, without a restart.
      */
     public async reinitialize(): Promise<void> {
         Logger.log('[DatabaseService] Reinitializing from new config...');
+        this.closeUiWorkspaceDb();
+        dbReads.closeAllSync();
         try { db?.close(); } catch {}
         db = null;
         this.initialized = false;
@@ -290,6 +546,8 @@ class DatabaseService {
 
             // Close cached secondary DB (if any) before switching
             closeCachedSecondaryDb();
+            // The read worker releases the old DB file
+            dbReads.closeAllSync();
 
             // Close old DB
             try {
@@ -326,6 +584,12 @@ class DatabaseService {
             this.migrateMediaLibrary();
             this.initErpSchema();
             this.initialized = true;
+            this.encryptStoredCredentials();
+            this.repairZaloZinstantPreviewsOnce();
+            this.repairNonZaloContactChannelsOnce();
+            this.scheduleJxlImageRepair();
+            this.scheduleRemotePinTrim();
+            this.scheduleMessageSearchIndex();
 
             Logger.log(`[DatabaseService] Workspace DB ready at ${this.dbPath}`);
         } catch (err: any) {
@@ -354,48 +618,19 @@ class DatabaseService {
     }
 
     /**
-     * Temporarily switch to a different DB file, run a synchronous callback,
-     * then switch back. Used by EmployeeService to access the relay workspace DB.
-     * @deprecated Use queryOtherDb() instead - withDbPath swaps the global db and is unsafe with concurrent IPC.
+     * Runs `fn` on the DB `targetDbPath` (e.g. the Boss DB / an employee workspace's DB). Scope follows the running flow (dbScope):
+     * it does not change the DB of other code running in parallel, and the async part of `fn` stays on the right DB. Before, the function swapped the shared
+     * `db` variable and then restored it, so IPC calls running in between wrote to the wrong DB.
      */
     public withDbPath<T>(targetDbPath: string, fn: () => T): T {
-        const currentPath = this.dbPath;
-        const currentDb = db;
-        if (currentPath === targetDbPath) {
-            return fn();
-        }
-        try {
-            db = getCachedSecondaryDb(targetDbPath);
-            this.dbPath = targetDbPath;
-            const result = fn();
-            return result;
-        } finally {
-            db = currentDb;
-            this.dbPath = currentPath;
-        }
+        if (samePath(this.getDbPath(), targetDbPath)) return fn();
+        return runWithDbPath(targetDbPath, fn);
     }
 
-    /**
-     * Async variant of withDbPath — awaits the callback before restoring the DB.
-     * Use this when fn() is async (contains await), otherwise withDbPath restores
-     * the DB before the async operations complete, causing writes to go to the
-     * wrong database.
-     */
+    /** Same as withDbPath (kept for old callers that pass an async function). */
     public async withDbPathAsync<T>(targetDbPath: string, fn: () => Promise<T>): Promise<T> {
-        const currentPath = this.dbPath;
-        const currentDb = db;
-        if (currentPath === targetDbPath) {
-            return fn();
-        }
-        try {
-            db = getCachedSecondaryDb(targetDbPath);
-            this.dbPath = targetDbPath;
-            const result = await fn();
-            return result;
-        } finally {
-            db = currentDb;
-            this.dbPath = currentPath;
-        }
+        if (samePath(this.getDbPath(), targetDbPath)) return fn();
+        return runWithDbPath(targetDbPath, fn);
     }
 
     /**
@@ -417,22 +652,38 @@ class DatabaseService {
     }
 
     public exec(sql: string): void {
-        db!.exec(sql);
+        conn().exec(sql);
     }
 
     public run(sql: string, params: any[] = []): void {
-        db!.prepare(sql).run(...params);
+        try {
+            conn().prepare(sql).run(...params);
+        } catch (err: any) {
+            // Do not log parameter values: they can contain message text,
+            // tokens, or contact data. Counts still identify missing binds.
+            const placeholderCount = (sql.match(/\?/g) || []).length;
+            Logger.error(
+                `[DatabaseService] Run error: ${err.message} | ` +
+                `placeholders=${placeholderCount} params=${params.length} | SQL: ${sql}`,
+            );
+            throw err;
+        }
     }
 
     /** Execute SQL without flushing to disk - same as run() now (WAL auto-writes) */
     private runNoSave(sql: string, params: any[] = []): void {
-        db!.prepare(sql).run(...params);
+        conn().prepare(sql).run(...params);
     }
 
     /** Run an INSERT and return the new rowid. */
     public runInsert(sql: string, params: any[] = []): number {
-        const result = db!.prepare(sql).run(...params);
+        const result = conn().prepare(sql).run(...params);
         return Number(result.lastInsertRowid) || 0;
+    }
+
+    /** Run a statement and return how many rows it changed. */
+    public runChanges(sql: string, params: any[] = []): number {
+        return Number(conn().prepare(sql).run(...params).changes) || 0;
     }
 
     /**
@@ -440,28 +691,85 @@ class DatabaseService {
      * Uses better-sqlite3 native transaction → automatic ROLLBACK on throw.
      */
     public transaction<T>(fn: () => T): T {
-        return db!.transaction(fn)();
+        return conn().transaction(fn)();
     }
 
     public query<T>(sql: string, params: any[] = []): T[] {
         try {
-            return db!.prepare(sql).all(...params) as T[];
+            return conn().prepare(sql).all(...params) as T[];
         } catch (err: any) {
             Logger.error(`[DatabaseService] Query error: ${err.message} | SQL: ${sql}`);
             return [];
         }
     }
 
+    /**
+     * The DB that conn() points to, so the read worker opens that same file (read-only). null = a secondary DB of withDbPath / the workspace is
+     * being switched → read on the main thread as before.
+     */
+    private readDbPath(): string | null {
+        if (!db || this.switching) return null;
+        const scope = currentDbScope();
+        if (!scope) return mainDbPath;
+        if (scope.kind === 'ui') return uiDb && getUiRemoteWorkspace() ? uiDbPath : mainDbPath;
+        if (samePath(scope.dbPath, mainDbPath)) return mainDbPath;
+        if (uiDb && samePath(scope.dbPath, uiDbPath)) return uiDbPath;
+        return null;
+    }
+
+    /**
+     * Like query(), but the SELECT runs in the read worker (read/DbReadClient.ts): the main thread does not freeze when the disk is slow.
+     * If it cannot run in the worker (not enabled, secondary DB, worker error, statement error in the worker) → query() as before.
+     */
+    public async queryAsync<T>(sql: string, params: any[] = []): Promise<T[]> {
+        const dbPath = this.readDbPath();
+        if (dbPath) {
+            const res = await dbReads.run({ op: 'all', dbPath, sql, params });
+            if (res) return res.value as T[];
+        }
+        return this.query<T>(sql, params);
+    }
+
+    /** Like queryOne() in the read worker (see queryAsync). */
+    public async queryOneAsync<T>(sql: string, params: any[] = []): Promise<T | undefined> {
+        const dbPath = this.readDbPath();
+        if (dbPath) {
+            const res = await dbReads.run({ op: 'get', dbPath, sql, params });
+            if (res) return res.value as T | undefined;
+        }
+        return this.queryOne<T>(sql, params);
+    }
+
+    /** Runs the read plan on the main thread (exactly as before). */
+    private runReadPlan<T>(plan: ReadPlan<T>): T {
+        let step = plan.next();
+        while (!step.done) {
+            const s = step.value as ReadStep;
+            step = plan.next(s.op === 'get' ? this.queryOne(s.sql, s.params) : this.query(s.sql, s.params));
+        }
+        return step.value as T;
+    }
+
+    /** Runs the read plan with the SELECT statements in the read worker (queryAsync / queryOneAsync). */
+    private async runReadPlanAsync<T>(plan: ReadPlan<T>): Promise<T> {
+        let step = plan.next();
+        while (!step.done) {
+            const s = step.value as ReadStep;
+            step = plan.next(s.op === 'get' ? await this.queryOneAsync(s.sql, s.params) : await this.queryAsync(s.sql, s.params));
+        }
+        return step.value as T;
+    }
+
     queryOne<T>(sql: string, params: any[] = []): T | undefined {
         try {
-            return db!.prepare(sql).get(...params) as T | undefined;
+            return conn().prepare(sql).get(...params) as T | undefined;
         } catch (err: any) {
             Logger.error(`[DatabaseService] QueryOne error: ${err.message} | SQL: ${sql}`);
             return undefined;
         }
     }
 
-    /** Chuẩn hóa số điện thoại VN trước khi lưu DB: +84/84 -> 0 */
+    /** Normalise a Vietnamese phone number before saving to the DB: +84/84 -> 0 */
     private normalizeVietnamPhone(phone?: string): string {
         if (!phone) return '';
         const cleaned = String(phone).trim().replace(/[\s().-]/g, '');
@@ -479,7 +787,7 @@ class DatabaseService {
 
     private normalizeWorkflowChannel(channel?: string): 'zalo' | 'facebook' {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const { normalizeChannel } = require('../../configs/channelConfig');
+        const { normalizeChannel } = require('../../configs/channels/channelConfig');
         return normalizeChannel(channel) as 'zalo' | 'facebook';
     }
 
@@ -518,10 +826,16 @@ class DatabaseService {
                 local_paths TEXT DEFAULT '{}',
                 status TEXT DEFAULT 'received',
                 is_recalled INTEGER DEFAULT 0,
+                recalled_content TEXT DEFAULT NULL,
+                recalled_msg_type TEXT DEFAULT NULL,
                 topic_id TEXT DEFAULT NULL,
                 UNIQUE(msg_id, owner_zalo_id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(owner_zalo_id, thread_id, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_messages_owner_timestamp ON messages(owner_zalo_id, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_messages_owner_type_timestamp ON messages(owner_zalo_id, thread_type, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_messages_thread_cursor ON messages(owner_zalo_id, thread_id, timestamp DESC, msg_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_cli ON messages(owner_zalo_id, cli_msg_id) WHERE cli_msg_id IS NOT NULL;
         `);
 
         this.exec(`
@@ -561,6 +875,20 @@ class DatabaseService {
                 ON telegram_peers(owner_zalo_id, peer_type, updated_at);
         `);
 
+        // Admins of the Telegram group + self-set title (rank): the label at the right of the sender's name line. A separate table, written only
+        // by getGroupAdmins (replaces the whole group each time): page_group_member is overwritten by INSERT OR REPLACE in several places.
+        this.exec(`
+            CREATE TABLE IF NOT EXISTS telegram_group_admins (
+                owner_zalo_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                member_id TEXT NOT NULL,
+                role INTEGER NOT NULL DEFAULT 2,
+                rank TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (owner_zalo_id, group_id, member_id)
+            );
+        `);
+
         // MTProto global update cursor. This is deliberately separate from
         // per-dialog message history: Difference also carries edits, deletes,
         // typing and other updates that have no message timestamp.
@@ -588,7 +916,35 @@ class DatabaseService {
             );
         `);
 
+        // Persistent channel recovery queue. Survives app restart so channels
+        // that were mid-recovery continue draining after relaunch.
+        this.exec(`
+            CREATE TABLE IF NOT EXISTS telegram_channel_recovery_queue (
+                owner_zalo_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                access_hash TEXT DEFAULT '',
+                pts INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_msg_id INTEGER DEFAULT 0,
+                history_start_msg_id INTEGER DEFAULT NULL,
+                retry_at INTEGER DEFAULT 0,
+                attempts INTEGER DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                priority INTEGER DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (owner_zalo_id, channel_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_recovery_queue_status
+                ON telegram_channel_recovery_queue(owner_zalo_id, status, priority DESC, retry_at);
+        `);
+
         // Bot API durable cursor: one row per bot token (hashed).
+        const recoveryColumns = this.query<any>('PRAGMA table_info(telegram_channel_recovery_queue)');
+        if (!recoveryColumns.some(column => column.name === 'history_start_msg_id')) {
+            this.exec('ALTER TABLE telegram_channel_recovery_queue ADD COLUMN history_start_msg_id INTEGER DEFAULT NULL');
+        }
+
         // Prevents replay on restart and ensures exactly one consumer per token.
         this.exec(`
             CREATE TABLE IF NOT EXISTS telegram_bot_cursor (
@@ -605,6 +961,7 @@ class DatabaseService {
                 updated_at TEXT NOT NULL
             );
         `);
+
 
         this.exec(`
             CREATE TABLE IF NOT EXISTS friends (
@@ -755,6 +1112,20 @@ class DatabaseService {
             CREATE INDEX IF NOT EXISTS idx_lpc_owner ON local_pinned_conversations(owner_zalo_id, pinned_at DESC);
         `);
 
+        // "Tin đánh dấu" (starred messages, local to the app, every channel)
+        this.exec(`
+            CREATE TABLE IF NOT EXISTS starred_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_zalo_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                starred_at INTEGER NOT NULL DEFAULT 0,
+                snapshot TEXT DEFAULT NULL,
+                UNIQUE(owner_zalo_id, thread_id, msg_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_starred_owner ON starred_messages(owner_zalo_id, starred_at DESC);
+        `);
+
         // ─── CRM tables ──────────────────────────────────────────────────────
         this.exec(`
             CREATE TABLE IF NOT EXISTS crm_tags (
@@ -818,6 +1189,20 @@ class DatabaseService {
         try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN campaign_type TEXT NOT NULL DEFAULT 'message'`); } catch {}
         try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN mixed_config TEXT NOT NULL DEFAULT '{}'`); } catch {}
         try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN channel TEXT NOT NULL DEFAULT 'zalo'`); } catch {}
+        // Auto-stop on consecutive errors (shared/crm/campaignAutoStop): the threshold is set per campaign (0 = never stop), the current error streak,
+        // the reason + the auto-stop time (shown on the campaign screen until "Tiếp tục" (Continue) is clicked)
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN stop_after_failures INTEGER NOT NULL DEFAULT 0`); } catch {}
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0`); } catch {}
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN auto_stop_reason TEXT NOT NULL DEFAULT ''`); } catch {}
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN auto_stopped_at INTEGER NOT NULL DEFAULT 0`); } catch {}
+        // Auto-stop options: only count strangers (Zalo) / resume tomorrow (auto_resume_at = when it runs again automatically, 0 = nothing scheduled)
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN stop_strangers_only INTEGER NOT NULL DEFAULT 0`); } catch {}
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN stop_resume_next_day INTEGER NOT NULL DEFAULT 0`); } catch {}
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN auto_resume_at INTEGER NOT NULL DEFAULT 0`); } catch {}
+        // "Gắn nhãn khi gửi thành công": JSON arrays of local / Zalo label ids applied to the recipient after a send
+        // (services/crm/campaignLabels). Stored per campaign so every screen and a clone keep them.
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN success_local_labels TEXT NOT NULL DEFAULT '[]'`); } catch {}
+        try { this.exec(`ALTER TABLE crm_campaigns ADD COLUMN success_zalo_labels TEXT NOT NULL DEFAULT '[]'`); } catch {}
 
         this.exec(`
             CREATE TABLE IF NOT EXISTS crm_campaign_contacts (
@@ -837,7 +1222,7 @@ class DatabaseService {
             CREATE INDEX IF NOT EXISTS idx_crm_cc_campaign ON crm_campaign_contacts(campaign_id, status);
             CREATE INDEX IF NOT EXISTS idx_crm_cc_owner ON crm_campaign_contacts(owner_zalo_id, status);
         `);
-        // Migration phải chạy SAU khi bảng đã tồn tại (DB mới sẽ throw nếu ALTER trước CREATE)
+        // The migration must run AFTER the table exists (a new DB would throw if ALTER runs before CREATE)
         try { this.exec(`ALTER TABLE crm_campaign_contacts ADD COLUMN phone TEXT NOT NULL DEFAULT ''`); } catch {}
 
         this.exec(`
@@ -929,9 +1314,9 @@ class DatabaseService {
         try {
             const wfCols = this.query<any>(`PRAGMA table_info(workflows)`);
             if (!wfCols.some((c: any) => c.name === 'page_ids')) {
-                db!.exec(`ALTER TABLE workflows ADD COLUMN page_ids TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE workflows ADD COLUMN page_ids TEXT DEFAULT ''`);
                 // Backfill: migrate existing page_id → page_ids
-                db!.exec(`UPDATE workflows SET page_ids = page_id WHERE page_id != '' AND (page_ids IS NULL OR page_ids = '')`);
+                conn().exec(`UPDATE workflows SET page_ids = page_id WHERE page_id != '' AND (page_ids IS NULL OR page_ids = '')`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added page_ids column to workflows');
             }
@@ -962,7 +1347,7 @@ class DatabaseService {
                 name                  TEXT NOT NULL,
                 platform              TEXT NOT NULL DEFAULT 'openai',
                 api_key_encrypted     TEXT NOT NULL DEFAULT '',
-                model                 TEXT NOT NULL DEFAULT 'gpt-5.4-mini',
+                model                 TEXT NOT NULL DEFAULT 'gpt-5.6-luna',
                 system_prompt         TEXT NOT NULL DEFAULT '',
                 pos_integration_id    TEXT DEFAULT NULL,
                 pinned_products_json  TEXT NOT NULL DEFAULT '[]',
@@ -1146,8 +1531,8 @@ class DatabaseService {
     // ─── ERP Schema ────────────────────────────────────────────────────────────
 
     /**
-     * Khởi tạo schema cho ERP module. Idempotent - safe to call on every startup.
-     * Tất cả bảng đều prefix erp_.
+     * Creates the schema for the ERP module. Idempotent - safe to call on every startup.
+     * All tables use the prefix erp_.
      */
     public initErpSchema(): void {
         try {
@@ -1281,6 +1666,10 @@ class DatabaseService {
                 CREATE INDEX IF NOT EXISTS idx_erp_events_start ON erp_calendar_events(start_at);
                 CREATE INDEX IF NOT EXISTS idx_erp_events_organizer ON erp_calendar_events(organizer_id);
             `);
+            // Calendar events created from a message: account + source message → the reminder opens the right conversation and jumps to the message
+            for (const column of ['linked_account_id', 'linked_msg_id']) {
+                try { this.exec(`ALTER TABLE erp_calendar_events ADD COLUMN ${column} TEXT`); } catch { /* already exists */ }
+            }
 
             this.exec(`
                 CREATE TABLE IF NOT EXISTS erp_event_reminders (
@@ -1496,90 +1885,111 @@ class DatabaseService {
         }
     }
 
-    /** Dọn dẹp dữ liệu cũ bị lỗi từ các phiên bản trước */
+    /** Clean up old corrupted data left by earlier versions */
     private migrate(): void {
         try {
             // Add quote_data column if it doesn't exist
             const cols = this.query<any>(`PRAGMA table_info(messages)`);
             const hasQuoteData = cols.some((c) => c.name === 'quote_data');
             if (!hasQuoteData) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN quote_data TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN quote_data TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added quote_data column');
             }
 
             const hasReactions = cols.some((c) => c.name === 'reactions');
             if (!hasReactions) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN reactions TEXT DEFAULT '{}'`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN reactions TEXT DEFAULT '{}'`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added reactions column');
             }
 
             const hasIsRecalled = cols.some((c: any) => c.name === 'is_recalled');
             if (!hasIsRecalled) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN is_recalled INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN is_recalled INTEGER DEFAULT 0`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added is_recalled column');
             }
 
             const hasRecalledContent = cols.some((c: any) => c.name === 'recalled_content');
             if (!hasRecalledContent) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN recalled_content TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN recalled_content TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added recalled_content column');
             }
 
+            const hasRecalledMsgType = cols.some((c: any) => c.name === 'recalled_msg_type');
+            if (!hasRecalledMsgType) {
+                conn().exec(`ALTER TABLE messages ADD COLUMN recalled_msg_type TEXT DEFAULT NULL`);
+                this.save();
+                Logger.log('[DatabaseService] Migration: added recalled_msg_type column');
+            }
+
             const hasDeletedBy = cols.some((c: any) => c.name === 'deleted_by');
             if (!hasDeletedBy) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN deleted_by TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN deleted_by TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added deleted_by column');
             }
 
             const hasReplyToId = cols.some((c: any) => c.name === 'reply_to_id');
             if (!hasReplyToId) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN reply_to_id TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN reply_to_id TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added reply_to_id column');
             }
 
             const hasEditHistory = cols.some((c: any) => c.name === 'edit_history');
             if (!hasEditHistory) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN edit_history TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN edit_history TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added edit_history column');
             }
 
             const hasIsEdited = cols.some((c: any) => c.name === 'is_edited');
             if (!hasIsEdited) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN is_edited INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN is_edited INTEGER DEFAULT 0`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added is_edited column');
+            }
+
+            // Zalo sets an auto-delete time for messages (ms, ZL-05): only for showing the countdown: Deplao does not delete messages by TTL
+            const hasTtl = cols.some((c: any) => c.name === 'ttl');
+            if (!hasTtl) {
+                conn().exec(`ALTER TABLE messages ADD COLUMN ttl INTEGER DEFAULT 0`);
+                this.save();
+                Logger.log('[DatabaseService] Migration: added ttl column');
             }
 
             // Add listener_active column to accounts if missing
             const accCols = this.query<any>(`PRAGMA table_info(accounts)`);
             const hasListenerActive = accCols.some((c: any) => c.name === 'listener_active');
             if (!hasListenerActive) {
-                db!.exec(`ALTER TABLE accounts ADD COLUMN listener_active INTEGER DEFAULT 1`);
+                conn().exec(`ALTER TABLE accounts ADD COLUMN listener_active INTEGER DEFAULT 1`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added listener_active column');
             }
 
-            // Đếm trước để log
-            const badContacts = this.query<any>(`SELECT count(*) as n FROM contacts WHERE contact_id = 'undefined' OR contact_id = '' OR contact_id IS NULL`);
-            const badMessages = this.query<any>(`SELECT count(*) as n FROM messages WHERE thread_id = 'undefined' OR thread_id = '' OR thread_id IS NULL`);
-            const nContacts = badContacts[0]?.n || 0;
-            const nMessages = badMessages[0]?.n || 0;
-
-            if (nContacts > 0 || nMessages > 0) {
-                Logger.warn(`[DatabaseService] 🧹 Migration: found ${nContacts} bad contacts, ${nMessages} bad messages - deleting...`);
-                db!.exec(`DELETE FROM contacts WHERE contact_id = 'undefined' OR contact_id = '' OR contact_id IS NULL`);
-                db!.exec(`DELETE FROM messages WHERE thread_id = 'undefined' OR thread_id = '' OR thread_id IS NULL`);
-                this.save();
-                Logger.log(`[DatabaseService] ✅ Migration: deleted ${nContacts} bad contacts, ${nMessages} bad messages`);
-            } else {
-                Logger.log('[DatabaseService] ✅ Migration: no bad data found');
+            // This is a legacy clean-up. It used to scan the complete messages
+            // table every launch just to confirm there was nothing to delete.
+            // At millions of messages that blocks application startup, so run
+            // it once and record the completed data migration in app_settings.
+            const invalidRowsMigrationKey = 'migration_invalid_contact_thread_cleanup_v1';
+            const invalidRowsMigrationDone = this.queryOne<{ value: string }>(
+                'SELECT value FROM app_settings WHERE key = ?',
+                [invalidRowsMigrationKey],
+            )?.value === 'done';
+            if (!invalidRowsMigrationDone) {
+                // Releases prior to this version already ran the clean-up on
+                // each launch. Re-running a table scan now is disproportionate
+                // on large databases, so record it as retired. New writes are
+                // validated before persistence and cannot recreate these rows.
+                this.run(
+                    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, 'done', datetime('now'))
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+                    [invalidRowsMigrationKey],
+                );
+                Logger.log('[DatabaseService] Legacy invalid-row scan retired');
             }
         } catch (err: any) {
             Logger.warn(`[DatabaseService] Migration warning: ${err.message}`);
@@ -1590,14 +2000,41 @@ class DatabaseService {
             const contactCols = this.query<any>(`PRAGMA table_info(contacts)`);
             const hasChannel = contactCols.some((c: any) => c.name === 'channel');
             if (!hasChannel) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN channel TEXT DEFAULT 'zalo'`);
-                db!.exec(`ALTER TABLE messages ADD COLUMN channel TEXT DEFAULT 'zalo'`);
-                db!.exec(`ALTER TABLE accounts ADD COLUMN channel TEXT DEFAULT 'zalo'`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN channel TEXT DEFAULT 'zalo'`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN channel TEXT DEFAULT 'zalo'`);
+                conn().exec(`ALTER TABLE accounts ADD COLUMN channel TEXT DEFAULT 'zalo'`);
                 this.save();
                 Logger.log('[DatabaseService] ✅ Migration: added channel column to contacts, messages, accounts');
             }
         } catch (err: any) {
             Logger.warn(`[DatabaseService] Migration channel column: ${err.message}`);
+        }
+
+        // Zalo occasionally sends a recall/undo command through the ordinary
+        // message stream. Older versions persisted that control JSON as a chat
+        // bubble. Convert only the unambiguous control shape to a recall and
+        // remove the synthetic bubble; real JSON messages do not have all four
+        // of globalMsgId, cliMsgId, deleteMsg and srcId.
+        try {
+            // Another historical one-off migration. The four unindexed LIKE
+            // predicates force a full content scan on every launch otherwise.
+            const undoCleanupMigrationKey = 'migration_zalo_undo_cleanup_v1';
+            const undoCleanupMigrationDone = this.queryOne<{ value: string }>(
+                'SELECT value FROM app_settings WHERE key = ?',
+                [undoCleanupMigrationKey],
+            )?.value === 'done';
+            if (!undoCleanupMigrationDone) {
+                // The old conversion was also run by earlier releases. Mark it
+                // retired instead of scanning every message body at startup.
+                this.run(
+                    `INSERT INTO app_settings (key, value, updated_at) VALUES (?, 'done', datetime('now'))
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+                    [undoCleanupMigrationKey],
+                );
+                Logger.log('[DatabaseService] Legacy Zalo undo scan retired');
+            }
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] Migration undo control cleanup: ${err.message}`);
         }
 
         // ─── Migration: copy fb_* data → unified tables (Phase B3) ─────────────
@@ -1609,12 +2046,12 @@ class DatabaseService {
                     const fbAccCount = this.query<any>(`SELECT COUNT(*) as n FROM fb_accounts`);
                     if ((fbAccCount[0]?.n || 0) > 0) {
                         Logger.log('[DatabaseService] 🔄 Migration B3: copying fb_* data → unified tables...');
-                        db!.exec(`
+                        conn().exec(`
                             INSERT OR IGNORE INTO accounts (zalo_id, full_name, avatar_url, imei, user_agent, cookies, is_active, created_at, channel)
                             SELECT COALESCE(facebook_id, id), COALESCE(name, ''), COALESCE(avatar_url, ''), '', '', COALESCE(cookie_encrypted, ''), 1, datetime(created_at/1000, 'unixepoch'), 'facebook'
                             FROM fb_accounts
                         `);
-                        db!.exec(`
+                        conn().exec(`
                             INSERT OR IGNORE INTO contacts (owner_zalo_id, contact_id, display_name, avatar_url, is_friend, contact_type, unread_count, last_message, last_message_time, channel)
                             SELECT COALESCE(f.facebook_id, ft.account_id), ft.id, COALESCE(ft.name, ''), '', 0,
                                    CASE WHEN ft.type = 'user' THEN 'user' ELSE 'group' END,
@@ -1622,7 +2059,7 @@ class DatabaseService {
                             FROM fb_threads ft
                             LEFT JOIN fb_accounts f ON f.id = ft.account_id
                         `);
-                        db!.exec(`
+                        conn().exec(`
                             INSERT OR IGNORE INTO messages (msg_id, owner_zalo_id, thread_id, thread_type, sender_id, content, msg_type, timestamp, is_sent, attachments, status, channel)
                             SELECT fm.id, COALESCE(f.facebook_id, fm.account_id), fm.thread_id, 0, COALESCE(fm.sender_id, ''),
                                    COALESCE(fm.body, ''), COALESCE(fm.type, 'text'), fm.timestamp, COALESCE(fm.is_self, 0),
@@ -1641,9 +2078,15 @@ class DatabaseService {
 
         // ─── Migration: channel indexes ────────────────────────────────────────
         try {
-            db!.exec(`CREATE INDEX IF NOT EXISTS idx_contacts_channel ON contacts(channel, owner_zalo_id)`);
-            db!.exec(`CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel, owner_zalo_id, thread_id)`);
-            db!.exec(`CREATE INDEX IF NOT EXISTS idx_contacts_others ON contacts(owner_zalo_id, is_in_others)`);
+            conn().exec(`CREATE INDEX IF NOT EXISTS idx_contacts_channel ON contacts(channel, owner_zalo_id)`);
+            conn().exec(`CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel, owner_zalo_id, thread_id)`);
+            // These indexes serve the two high-volume paths: cursor based chat
+            // pagination and reports scoped to an account/date range.  Without
+            // them SQLite scans/sorts a growing share of the whole messages table.
+            conn().exec(`CREATE INDEX IF NOT EXISTS idx_messages_owner_timestamp ON messages(owner_zalo_id, timestamp)`);
+            conn().exec(`CREATE INDEX IF NOT EXISTS idx_messages_owner_type_timestamp ON messages(owner_zalo_id, thread_type, timestamp)`);
+            conn().exec(`CREATE INDEX IF NOT EXISTS idx_messages_thread_cursor ON messages(owner_zalo_id, thread_id, timestamp DESC, msg_id DESC)`);
+            conn().exec(`CREATE INDEX IF NOT EXISTS idx_contacts_others ON contacts(owner_zalo_id, is_in_others)`);
         } catch (err: any) {
             Logger.warn(`[DatabaseService] Migration channel indexes: ${err.message}`);
         }
@@ -1652,10 +2095,10 @@ class DatabaseService {
         try {
             const workflowCols = this.query<any>(`PRAGMA table_info(workflows)`);
             if (workflowCols.length > 0 && !workflowCols.some((c: any) => c.name === 'channel')) {
-                db!.exec(`ALTER TABLE workflows ADD COLUMN channel TEXT NOT NULL DEFAULT 'zalo'`);
+                conn().exec(`ALTER TABLE workflows ADD COLUMN channel TEXT NOT NULL DEFAULT 'zalo'`);
                 Logger.log('[DatabaseService] Migration: added channel column to workflows');
             }
-            db!.exec(`UPDATE workflows SET channel = 'zalo' WHERE channel IS NULL OR TRIM(channel) = ''`);
+            conn().exec(`UPDATE workflows SET channel = 'zalo' WHERE channel IS NULL OR TRIM(channel) = ''`);
             this.save();
         } catch (err: any) {
             Logger.warn(`[DatabaseService] workflow channel migration warning: ${err.message}`);
@@ -1674,11 +2117,11 @@ class DatabaseService {
                     // Check if facebook_id already exists in accounts to avoid unique constraint violation
                     const existing = this.queryOne<any>(`SELECT 1 FROM accounts WHERE zalo_id = ?`, [row.facebook_id]);
                     if (!existing) {
-                        db!.exec(`UPDATE accounts SET zalo_id = '${row.facebook_id}' WHERE zalo_id = '${row.zalo_id}' AND channel = 'facebook'`);
+                        conn().exec(`UPDATE accounts SET zalo_id = '${row.facebook_id}' WHERE zalo_id = '${row.zalo_id}' AND channel = 'facebook'`);
                         Logger.log(`[DatabaseService] ✅ Migration B4: FB account ${row.zalo_id} → ${row.facebook_id}`);
                     } else {
                         // Already migrated or duplicate - remove the old UUID row
-                        db!.exec(`DELETE FROM accounts WHERE zalo_id = '${row.zalo_id}' AND channel = 'facebook'`);
+                        conn().exec(`DELETE FROM accounts WHERE zalo_id = '${row.zalo_id}' AND channel = 'facebook'`);
                         Logger.log(`[DatabaseService] ✅ Migration B4: Removed duplicate FB account row ${row.zalo_id}`);
                     }
                 }
@@ -1692,21 +2135,34 @@ class DatabaseService {
         // Migration B3 incorrectly used account_id (UUID) as owner_zalo_id.
         // This rewrites them to the real facebook_id so UI queries match.
         try {
+            const migrateFacebookOwner = (fromOwnerId: string, toOwnerId: string) => {
+                // A target owner can already contain the same contact/message.
+                // Preserve both rows when that happens: the target is already
+                // usable and automatic deduplication could discard user data.
+                const contactsFixed = conn().prepare(
+                    `UPDATE OR IGNORE contacts
+                     SET owner_zalo_id = ?
+                     WHERE owner_zalo_id = ? AND channel = 'facebook'`,
+                ).run(toOwnerId, fromOwnerId);
+                const messagesFixed = conn().prepare(
+                    `UPDATE OR IGNORE messages
+                     SET owner_zalo_id = ?
+                     WHERE owner_zalo_id = ? AND channel = 'facebook'`,
+                ).run(toOwnerId, fromOwnerId);
+                return {
+                    contactsFixed: Number(contactsFixed.changes || 0),
+                    messagesFixed: Number(messagesFixed.changes || 0),
+                };
+            };
+
             const fbAccs = this.query<any>(
                 `SELECT id, facebook_id FROM fb_accounts WHERE facebook_id IS NOT NULL AND facebook_id != ''`
             );
             for (const acc of fbAccs) {
                 if (acc.id === acc.facebook_id) continue; // already correct
-                // Fix contacts
-                const contactsFixed = db!.prepare(
-                    `UPDATE contacts SET owner_zalo_id = ? WHERE owner_zalo_id = ? AND channel = 'facebook'`
-                ).run(acc.facebook_id, acc.id);
-                // Fix messages
-                const messagesFixed = db!.prepare(
-                    `UPDATE messages SET owner_zalo_id = ? WHERE owner_zalo_id = ? AND channel = 'facebook'`
-                ).run(acc.facebook_id, acc.id);
-                if ((contactsFixed.changes || 0) > 0 || (messagesFixed.changes || 0) > 0) {
-                    Logger.log(`[DatabaseService] ✅ Migration B5: Rewrote owner_zalo_id ${acc.id} → ${acc.facebook_id} (contacts: ${contactsFixed.changes}, messages: ${messagesFixed.changes})`);
+                const migrated = migrateFacebookOwner(acc.id, acc.facebook_id);
+                if (migrated.contactsFixed > 0 || migrated.messagesFixed > 0) {
+                    Logger.log(`[DatabaseService] ✅ Migration B5: Rewrote owner_zalo_id ${acc.id} → ${acc.facebook_id} (contacts: ${migrated.contactsFixed}, messages: ${migrated.messagesFixed})`);
                 }
             }
             // Also fix any stale UUIDs from previously deleted accounts
@@ -1727,8 +2183,7 @@ class DatabaseService {
                 if (sample?.account_id) {
                     const fbAcc = this.queryOne<any>(`SELECT facebook_id FROM fb_accounts WHERE id = ?`, [sample.account_id]);
                     if (fbAcc?.facebook_id) {
-                        db!.prepare(`UPDATE contacts SET owner_zalo_id = ? WHERE owner_zalo_id = ? AND channel = 'facebook'`).run(fbAcc.facebook_id, sc.owner_zalo_id);
-                        db!.prepare(`UPDATE messages SET owner_zalo_id = ? WHERE owner_zalo_id = ? AND channel = 'facebook'`).run(fbAcc.facebook_id, sc.owner_zalo_id);
+                        migrateFacebookOwner(sc.owner_zalo_id, fbAcc.facebook_id);
                         Logger.log(`[DatabaseService] ✅ Migration B5: Fixed stale UUID ${sc.owner_zalo_id} → ${fbAcc.facebook_id}`);
                     }
                 }
@@ -1740,9 +2195,9 @@ class DatabaseService {
         try {
             const crmTagCols = this.query<any>(`PRAGMA table_info(crm_tags)`);
             if (crmTagCols.length > 0 && !crmTagCols.some((c: any) => c.name === 'channel')) {
-                db!.exec(`ALTER TABLE crm_tags ADD COLUMN channel TEXT DEFAULT 'zalo'`);
-                db!.exec(`ALTER TABLE crm_contact_tags ADD COLUMN channel TEXT DEFAULT 'zalo'`);
-                db!.exec(`ALTER TABLE crm_notes ADD COLUMN channel TEXT DEFAULT 'zalo'`);
+                conn().exec(`ALTER TABLE crm_tags ADD COLUMN channel TEXT DEFAULT 'zalo'`);
+                conn().exec(`ALTER TABLE crm_contact_tags ADD COLUMN channel TEXT DEFAULT 'zalo'`);
+                conn().exec(`ALTER TABLE crm_notes ADD COLUMN channel TEXT DEFAULT 'zalo'`);
                 this.save();
                 Logger.log('[DatabaseService] ��� Migration: added channel to CRM tables');
             }
@@ -1754,7 +2209,7 @@ class DatabaseService {
         try {
             const accCols2 = this.query<any>(`PRAGMA table_info(accounts)`);
             if (!accCols2.some((c: any) => c.name === 'proxy_id')) {
-                db!.exec(`ALTER TABLE accounts ADD COLUMN proxy_id INTEGER DEFAULT NULL`);
+                conn().exec(`ALTER TABLE accounts ADD COLUMN proxy_id INTEGER DEFAULT NULL`);
                 Logger.log('[DatabaseService] ✅ Migration: added proxy_id column to accounts');
             }
         } catch (err: any) {
@@ -1765,7 +2220,7 @@ class DatabaseService {
         try {
             const tables = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='friends'`);
             if (tables.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS friends (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -1777,7 +2232,7 @@ class DatabaseService {
                         UNIQUE(owner_zalo_id, user_id)
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_friends_owner ON friends(owner_zalo_id)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_friends_owner ON friends(owner_zalo_id)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created friends table');
             }
@@ -1789,7 +2244,7 @@ class DatabaseService {
         try {
             const gmt = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='page_group_member'`);
             if (gmt.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS page_group_member (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -1802,7 +2257,7 @@ class DatabaseService {
                         UNIQUE(owner_zalo_id, group_id, member_id)
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_group_member ON page_group_member(owner_zalo_id, group_id)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_group_member ON page_group_member(owner_zalo_id, group_id)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created page_group_member table');
             }
@@ -1814,7 +2269,7 @@ class DatabaseService {
         try {
             const cols = this.query<any>(`PRAGMA table_info(page_group_member)`);
             if (cols.length > 0 && !cols.some((c: any) => c.name === 'username')) {
-                db!.exec(`ALTER TABLE page_group_member ADD COLUMN username TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE page_group_member ADD COLUMN username TEXT DEFAULT ''`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added username column to page_group_member');
             }
@@ -1826,7 +2281,7 @@ class DatabaseService {
         try {
             const frt = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='friend_requests'`);
             if (frt.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS friend_requests (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -1841,7 +2296,7 @@ class DatabaseService {
                         UNIQUE(owner_zalo_id, user_id, direction)
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_friend_requests_owner ON friend_requests(owner_zalo_id, direction)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_friend_requests_owner ON friend_requests(owner_zalo_id, direction)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created friend_requests table');
             }
@@ -1851,7 +2306,7 @@ class DatabaseService {
         try {
             const st = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='stickers'`);
             if (st.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS stickers (
                         sticker_id INTEGER PRIMARY KEY,
                         cat_id INTEGER DEFAULT 0,
@@ -1864,7 +2319,7 @@ class DatabaseService {
                         updated_at INTEGER DEFAULT 0
                     )
                 `);
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS recent_stickers (
                         sticker_id INTEGER PRIMARY KEY,
                         used_at INTEGER NOT NULL
@@ -1881,13 +2336,13 @@ class DatabaseService {
         try {
             const cols = this.query<any>(`PRAGMA table_info(stickers)`);
             if (cols.length > 0 && !cols.find((c: any) => c.name === 'unsupported')) {
-                db!.exec(`ALTER TABLE stickers ADD COLUMN unsupported INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE stickers ADD COLUMN unsupported INTEGER DEFAULT 0`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added unsupported column to stickers');
             }
             const sp = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='sticker_packs'`);
             if (sp.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS sticker_packs (
                         cat_id INTEGER PRIMARY KEY,
                         name TEXT DEFAULT '',
@@ -1908,7 +2363,7 @@ class DatabaseService {
         try {
             const ks = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='keyword_stickers'`);
             if (ks.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS keyword_stickers (
                         keyword TEXT PRIMARY KEY,
                         sticker_ids TEXT DEFAULT '[]',
@@ -1926,7 +2381,7 @@ class DatabaseService {
         try {
             const pm = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='pinned_messages'`);
             if (pm.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS pinned_messages (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -1943,7 +2398,7 @@ class DatabaseService {
                         UNIQUE(owner_zalo_id, thread_id, msg_id)
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_pinned ON pinned_messages(owner_zalo_id, thread_id, pinned_at)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_pinned ON pinned_messages(owner_zalo_id, thread_id, pinned_at)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created pinned_messages table');
             }
@@ -1955,7 +2410,7 @@ class DatabaseService {
         try {
             const lqm = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='local_quick_messages'`);
             if (lqm.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS local_quick_messages (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -1967,7 +2422,7 @@ class DatabaseService {
                         UNIQUE(owner_zalo_id, keyword)
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_lqm_owner ON local_quick_messages(owner_zalo_id)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_lqm_owner ON local_quick_messages(owner_zalo_id)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created local_quick_messages table');
             }
@@ -1978,19 +2433,25 @@ class DatabaseService {
         try {
             const cols = this.query<any>(`PRAGMA table_info(accounts)`);
             if (!cols.some((c: any) => c.name === 'phone')) {
-                db!.exec(`ALTER TABLE accounts ADD COLUMN phone TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE accounts ADD COLUMN phone TEXT DEFAULT ''`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added phone column to accounts');
             }
             if (!cols.some((c: any) => c.name === 'is_business')) {
-                db!.exec(`ALTER TABLE accounts ADD COLUMN is_business INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE accounts ADD COLUMN is_business INTEGER DEFAULT 0`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added is_business column to accounts');
             }
             if (!cols.some((c: any) => c.name === 'username')) {
-                db!.exec(`ALTER TABLE accounts ADD COLUMN username TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE accounts ADD COLUMN username TEXT DEFAULT ''`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added username column to accounts');
+            }
+            // Zalo "My Documents": the private conversation Zalo already provides (loginInfo.send2me_id), NOT a conversation with yourself
+            if (!cols.some((c: any) => c.name === 'send2me_id')) {
+                conn().exec(`ALTER TABLE accounts ADD COLUMN send2me_id TEXT DEFAULT ''`);
+                this.save();
+                Logger.log('[DatabaseService] Migration: added send2me_id column to accounts');
             }
         } catch (err: any) {
             Logger.warn(`[DatabaseService] accounts migration warning: ${err.message}`);
@@ -2002,38 +2463,93 @@ class DatabaseService {
             const names = contactCols.map((c: any) => c.name);
             let needSave = false;
             if (!names.includes('is_muted')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN is_muted INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN is_muted INTEGER DEFAULT 0`);
                 Logger.log('[DatabaseService] Migration: added is_muted to contacts');
                 needSave = true;
             }
             if (!names.includes('mute_until')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN mute_until INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN mute_until INTEGER DEFAULT 0`);
                 Logger.log('[DatabaseService] Migration: added mute_until to contacts');
                 needSave = true;
             }
             if (!names.includes('is_in_others')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN is_in_others INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN is_in_others INTEGER DEFAULT 0`);
                 Logger.log('[DatabaseService] Migration: added is_in_others to contacts');
                 needSave = true;
             }
+            // Facebook: the conversation is a Messenger message request (folder "pending"); it lives in "Khác" until accepted
+            if (!names.includes('fb_request')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN fb_request INTEGER DEFAULT 0`);
+                Logger.log('[DatabaseService] Migration: added fb_request to contacts');
+                needSave = true;
+            }
+            // Facebook: why Messenger does not let the account reply ("blocked" = the account blocked the person; '' = can reply)
+            if (!names.includes('fb_cannot_reply')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN fb_cannot_reply TEXT DEFAULT ''`);
+                Logger.log('[DatabaseService] Migration: added fb_cannot_reply to contacts');
+                needSave = true;
+            }
+            // Facebook: disappearing-message timer of an encrypted chat (ms; Messenger deletes, Deplao keeps the messages)
+            if (!names.includes('fb_disappearing_ttl')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN fb_disappearing_ttl INTEGER DEFAULT 0`);
+                Logger.log('[DatabaseService] Migration: added fb_disappearing_ttl to contacts');
+                needSave = true;
+            }
+            // Zalo: auto-delete time for messages (ms, ZL-05 - Deplao only displays it, does not delete messages) and conversations hidden by PIN (ZL-03)
+            if (!names.includes('zalo_auto_delete_ttl')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN zalo_auto_delete_ttl INTEGER DEFAULT 0`);
+                Logger.log('[DatabaseService] Migration: added zalo_auto_delete_ttl to contacts');
+                needSave = true;
+            }
+            if (!names.includes('zalo_hidden')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN zalo_hidden INTEGER DEFAULT 0`);
+                Logger.log('[DatabaseService] Migration: added zalo_hidden to contacts');
+                needSave = true;
+            }
             if (!names.includes('has_mention')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN has_mention INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN has_mention INTEGER DEFAULT 0`);
                 Logger.log('[DatabaseService] Migration: added has_mention to contacts');
                 needSave = true;
             }
+            // Telegram basic group upgraded to a supergroup: the old group row points to the supergroup, the supergroup row to the old group
+            if (!names.includes('telegram_migrated_to')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN telegram_migrated_to TEXT DEFAULT ''`);
+                Logger.log('[DatabaseService] Migration: added telegram_migrated_to to contacts');
+                needSave = true;
+            }
+            if (!names.includes('telegram_migrated_from')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN telegram_migrated_from TEXT DEFAULT ''`);
+                Logger.log('[DatabaseService] Migration: added telegram_migrated_from to contacts');
+                needSave = true;
+            }
+            // Time the other person received / read the messages I sent (services/receipts/peerReceipts.ts): ms; Telegram uses the message id.
+            // reply_marked_at: marked as replied by hand / in bulk (shared/chat/replyState): the timestamp of the newest message at marking time, ms
+            for (const column of ['peer_delivered_ts', 'peer_read_ts', 'peer_read_max_id', 'reply_marked_at']) {
+                if (!names.includes(column)) {
+                    conn().exec(`ALTER TABLE contacts ADD COLUMN ${column} INTEGER DEFAULT 0`);
+                    Logger.log(`[DatabaseService] Migration: added ${column} to contacts`);
+                    needSave = true;
+                }
+            }
             if (!names.includes('alias')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN alias TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN alias TEXT DEFAULT ''`);
                 Logger.log('[DatabaseService] Migration: added alias to contacts');
                 needSave = true;
             }
             if (!names.includes('gender')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN gender INTEGER DEFAULT NULL`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN gender INTEGER DEFAULT NULL`);
                 Logger.log('[DatabaseService] Migration: added gender to contacts');
                 needSave = true;
             }
             if (!names.includes('birthday')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN birthday TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN birthday TEXT DEFAULT NULL`);
                 Logger.log('[DatabaseService] Migration: added birthday to contacts');
+                needSave = true;
+            }
+            // Last time the name / avatar was refreshed in bulk from the API (unix ms). 0/NULL = never.
+            if (!names.includes('info_refreshed_at')) {
+                conn().exec(`ALTER TABLE contacts ADD COLUMN info_refreshed_at INTEGER DEFAULT 0`);
+                Logger.log('[DatabaseService] Migration: added info_refreshed_at to contacts');
                 needSave = true;
             }
             const telegramColumns: Array<[string, string]> = [
@@ -2053,15 +2569,15 @@ class DatabaseService {
             ];
             for (const [column, definition] of telegramColumns) {
                 if (!names.includes(column)) {
-                    db!.exec(`ALTER TABLE contacts ADD COLUMN ${column} ${definition}`);
+                    conn().exec(`ALTER TABLE contacts ADD COLUMN ${column} ${definition}`);
                     Logger.log(`[DatabaseService] Migration: added ${column} to contacts`);
                     needSave = true;
                 }
             }
             if (needSave) this.save();
             // Reset is_cov_bot=0 and has_main_app=0 to NULL so existing contacts get re-checked
-            try { db!.exec(`UPDATE contacts SET is_cov_bot = NULL WHERE is_cov_bot = 0 AND channel = 'telegram_user'`); } catch {}
-            try { db!.exec(`UPDATE contacts SET has_main_app = NULL WHERE has_main_app = 0 AND channel = 'telegram_user'`); } catch {}
+            try { conn().exec(`UPDATE contacts SET is_cov_bot = NULL WHERE is_cov_bot = 0 AND channel = 'telegram_user'`); } catch {}
+            try { conn().exec(`UPDATE contacts SET has_main_app = NULL WHERE has_main_app = 0 AND channel = 'telegram_user'`); } catch {}
         } catch (err: any) {
             Logger.warn(`[DatabaseService] contacts flags migration warning: ${err.message}`);
         }
@@ -2072,32 +2588,32 @@ class DatabaseService {
             const logColNames = logCols.map((c: any) => c.name);
             let needSave = false;
             if (!logColNames.includes('display_name')) {
-                db!.exec(`ALTER TABLE crm_send_log ADD COLUMN display_name TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE crm_send_log ADD COLUMN display_name TEXT DEFAULT ''`);
                 Logger.log('[DatabaseService] Migration: added display_name to crm_send_log');
                 needSave = true;
             }
             if (!logColNames.includes('phone')) {
-                db!.exec(`ALTER TABLE crm_send_log ADD COLUMN phone TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE crm_send_log ADD COLUMN phone TEXT DEFAULT ''`);
                 Logger.log('[DatabaseService] Migration: added phone to crm_send_log');
                 needSave = true;
             }
             if (!logColNames.includes('contact_type')) {
-                db!.exec(`ALTER TABLE crm_send_log ADD COLUMN contact_type TEXT DEFAULT 'user'`);
+                conn().exec(`ALTER TABLE crm_send_log ADD COLUMN contact_type TEXT DEFAULT 'user'`);
                 Logger.log('[DatabaseService] Migration: added contact_type to crm_send_log');
                 needSave = true;
             }
             if (!logColNames.includes('data_request')) {
-                db!.exec(`ALTER TABLE crm_send_log ADD COLUMN data_request TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE crm_send_log ADD COLUMN data_request TEXT DEFAULT ''`);
                 Logger.log('[DatabaseService] Migration: added data_request to crm_send_log');
                 needSave = true;
             }
             if (!logColNames.includes('data_response')) {
-                db!.exec(`ALTER TABLE crm_send_log ADD COLUMN data_response TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE crm_send_log ADD COLUMN data_response TEXT DEFAULT ''`);
                 Logger.log('[DatabaseService] Migration: added data_response to crm_send_log');
                 needSave = true;
             }
             if (!logColNames.includes('send_type')) {
-                db!.exec(`ALTER TABLE crm_send_log ADD COLUMN send_type TEXT DEFAULT ''`);
+                conn().exec(`ALTER TABLE crm_send_log ADD COLUMN send_type TEXT DEFAULT ''`);
                 Logger.log('[DatabaseService] Migration: added send_type to crm_send_log');
                 needSave = true;
             }
@@ -2110,7 +2626,7 @@ class DatabaseService {
         try {
             const llCols = this.query<any>(`PRAGMA table_info(local_labels)`);
             if (llCols.length > 0 && !llCols.some((c: any) => c.name === 'text_color')) {
-                db!.exec(`ALTER TABLE local_labels ADD COLUMN text_color TEXT NOT NULL DEFAULT '#FFFFFF'`);
+                conn().exec(`ALTER TABLE local_labels ADD COLUMN text_color TEXT NOT NULL DEFAULT '#FFFFFF'`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added text_color to local_labels');
             }
@@ -2124,11 +2640,11 @@ class DatabaseService {
             if (lqmCols.length > 0) {
                 const lqmNames = lqmCols.map((c: any) => c.name);
                 if (!lqmNames.includes('is_active')) {
-                    db!.exec(`ALTER TABLE local_quick_messages ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
+                    conn().exec(`ALTER TABLE local_quick_messages ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
                     Logger.log('[DatabaseService] Migration: added is_active to local_quick_messages');
                 }
                 if (!lqmNames.includes('sort_order')) {
-                    db!.exec(`ALTER TABLE local_quick_messages ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`);
+                    conn().exec(`ALTER TABLE local_quick_messages ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`);
                     Logger.log('[DatabaseService] Migration: added sort_order to local_quick_messages');
                 }
             }
@@ -2142,15 +2658,15 @@ class DatabaseService {
             if (llCols2.length > 0) {
                 const llNames2 = llCols2.map((c: any) => c.name);
                 if (!llNames2.includes('is_active')) {
-                    db!.exec(`ALTER TABLE local_labels ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
+                    conn().exec(`ALTER TABLE local_labels ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`);
                     Logger.log('[DatabaseService] Migration: added is_active to local_labels');
                 }
                 if (!llNames2.includes('sort_order')) {
-                    db!.exec(`ALTER TABLE local_labels ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`);
+                    conn().exec(`ALTER TABLE local_labels ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`);
                     Logger.log('[DatabaseService] Migration: added sort_order to local_labels');
                 }
                 if (!llNames2.includes('shortcut')) {
-                    db!.exec(`ALTER TABLE local_labels ADD COLUMN shortcut TEXT NOT NULL DEFAULT ''`);
+                    conn().exec(`ALTER TABLE local_labels ADD COLUMN shortcut TEXT NOT NULL DEFAULT ''`);
                     Logger.log('[DatabaseService] Migration: added shortcut to local_labels');
                 }
             }
@@ -2162,7 +2678,7 @@ class DatabaseService {
         try {
             const aiCols = this.query<any>(`PRAGMA table_info(ai_assistants)`);
             if (aiCols.length > 0 && !aiCols.some((c: any) => c.name === 'context_message_count')) {
-                db!.exec(`ALTER TABLE ai_assistants ADD COLUMN context_message_count INTEGER NOT NULL DEFAULT 30`);
+                conn().exec(`ALTER TABLE ai_assistants ADD COLUMN context_message_count INTEGER NOT NULL DEFAULT 30`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added context_message_count to ai_assistants');
             }
@@ -2174,7 +2690,7 @@ class DatabaseService {
         try {
             const aiCols2 = this.query<any>(`PRAGMA table_info(ai_assistants)`);
             if (aiCols2.length > 0 && !aiCols2.some((c: any) => c.name === 'pinned_products_json')) {
-                db!.exec(`ALTER TABLE ai_assistants ADD COLUMN pinned_products_json TEXT NOT NULL DEFAULT '[]'`);
+                conn().exec(`ALTER TABLE ai_assistants ADD COLUMN pinned_products_json TEXT NOT NULL DEFAULT '[]'`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added pinned_products_json to ai_assistants');
             }
@@ -2186,7 +2702,7 @@ class DatabaseService {
         try {
             const aat = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='ai_account_assistants'`);
             if (aat.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS ai_account_assistants (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         zalo_id TEXT NOT NULL,
@@ -2196,7 +2712,7 @@ class DatabaseService {
                         FOREIGN KEY(assistant_id) REFERENCES ai_assistants(id) ON DELETE CASCADE
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_ai_account_role ON ai_account_assistants(zalo_id, role)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_ai_account_role ON ai_account_assistants(zalo_id, role)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created ai_account_assistants table');
             }
@@ -2208,7 +2724,7 @@ class DatabaseService {
         try {
             const aul = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='ai_usage_logs'`);
             if (aul.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS ai_usage_logs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         assistant_id TEXT NOT NULL,
@@ -2223,8 +2739,8 @@ class DatabaseService {
                         created_at INTEGER NOT NULL DEFAULT 0
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_ai_usage_date ON ai_usage_logs(created_at)`);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_ai_usage_assistant ON ai_usage_logs(assistant_id, created_at)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_ai_usage_date ON ai_usage_logs(created_at)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_ai_usage_assistant ON ai_usage_logs(assistant_id, created_at)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created ai_usage_logs table');
             }
@@ -2236,7 +2752,7 @@ class DatabaseService {
         try {
             const md = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='message_drafts'`);
             if (md.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS message_drafts (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -2246,7 +2762,7 @@ class DatabaseService {
                         UNIQUE(owner_zalo_id, thread_id)
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_drafts_owner ON message_drafts(owner_zalo_id)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_drafts_owner ON message_drafts(owner_zalo_id)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created message_drafts table');
             }
@@ -2258,7 +2774,7 @@ class DatabaseService {
         try {
             const bc = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='bank_cards'`);
             if (bc.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS bank_cards (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -2271,7 +2787,7 @@ class DatabaseService {
                         updated_at INTEGER NOT NULL DEFAULT 0
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_bank_cards_owner ON bank_cards(owner_zalo_id)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_bank_cards_owner ON bank_cards(owner_zalo_id)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created bank_cards table');
             }
@@ -2283,7 +2799,7 @@ class DatabaseService {
         try {
             const lpc = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='local_pinned_conversations'`);
             if (lpc.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS local_pinned_conversations (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         owner_zalo_id TEXT NOT NULL,
@@ -2292,12 +2808,35 @@ class DatabaseService {
                         UNIQUE(owner_zalo_id, thread_id)
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_lpc_owner ON local_pinned_conversations(owner_zalo_id, pinned_at DESC)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_lpc_owner ON local_pinned_conversations(owner_zalo_id, pinned_at DESC)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: created local_pinned_conversations table');
             }
         } catch (err: any) {
             Logger.warn(`[DatabaseService] local_pinned_conversations migration: ${err.message}`);
+        }
+
+        // Migration: create starred_messages table if missing ("Tin đánh dấu" = starred messages)
+        try {
+            const starred = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='starred_messages'`);
+            if (starred.length === 0) {
+                conn().exec(`
+            CREATE TABLE IF NOT EXISTS starred_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_zalo_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                msg_id TEXT NOT NULL,
+                starred_at INTEGER NOT NULL DEFAULT 0,
+                snapshot TEXT DEFAULT NULL,
+                UNIQUE(owner_zalo_id, thread_id, msg_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_starred_owner ON starred_messages(owner_zalo_id, starred_at DESC);
+                `);
+                this.save();
+                Logger.log('[DatabaseService] Migration: created starred_messages table');
+            }
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] starred_messages migration: ${err.message}`);
         }
 
         // Migration: add topic_id and contact_type to crm_notes if missing
@@ -2307,12 +2846,12 @@ class DatabaseService {
                 const noteColNames = noteCols.map((c: any) => c.name);
                 let needSave = false;
                 if (!noteColNames.includes('topic_id')) {
-                    db!.exec(`ALTER TABLE crm_notes ADD COLUMN topic_id TEXT DEFAULT NULL`);
+                    conn().exec(`ALTER TABLE crm_notes ADD COLUMN topic_id TEXT DEFAULT NULL`);
                     Logger.log('[DatabaseService] Migration: added topic_id to crm_notes');
                     needSave = true;
                 }
                 if (!noteColNames.includes('contact_type')) {
-                    db!.exec(`ALTER TABLE crm_notes ADD COLUMN contact_type TEXT NOT NULL DEFAULT 'user'`);
+                    conn().exec(`ALTER TABLE crm_notes ADD COLUMN contact_type TEXT NOT NULL DEFAULT 'user'`);
                     Logger.log('[DatabaseService] Migration: added contact_type to crm_notes');
                     needSave = true;
                 }
@@ -2326,7 +2865,7 @@ class DatabaseService {
         try {
             const empT = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='employees'`);
             if (empT.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS employees (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         employee_id TEXT NOT NULL UNIQUE,
@@ -2341,7 +2880,7 @@ class DatabaseService {
                         last_login INTEGER DEFAULT NULL
                     )
                 `);
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS employee_permissions (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         employee_id TEXT NOT NULL,
@@ -2351,7 +2890,7 @@ class DatabaseService {
                         FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE CASCADE
                     )
                 `);
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS employee_account_access (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         employee_id TEXT NOT NULL,
@@ -2360,7 +2899,7 @@ class DatabaseService {
                         FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE CASCADE
                     )
                 `);
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS employee_message_log (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         employee_id TEXT NOT NULL,
@@ -2373,10 +2912,10 @@ class DatabaseService {
                         timestamp INTEGER NOT NULL
                     )
                 `);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_emp_msg_log_employee ON employee_message_log(employee_id)`);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_emp_msg_log_zalo ON employee_message_log(zalo_id)`);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_emp_msg_log_ts ON employee_message_log(timestamp)`);
-                db!.exec(`
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_emp_msg_log_employee ON employee_message_log(employee_id)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_emp_msg_log_zalo ON employee_message_log(zalo_id)`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_emp_msg_log_ts ON employee_message_log(timestamp)`);
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS employee_sessions (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         employee_id TEXT NOT NULL,
@@ -2398,7 +2937,7 @@ class DatabaseService {
         try {
             const grpT = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='employee_groups'`);
             if (grpT.length === 0) {
-                db!.exec(`
+                conn().exec(`
                     CREATE TABLE IF NOT EXISTS employee_groups (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         group_id TEXT NOT NULL UNIQUE,
@@ -2414,7 +2953,7 @@ class DatabaseService {
             // Add group_id column to employees if missing
             const empCols = this.query<any>(`PRAGMA table_info(employees)`);
             if (empCols.length > 0 && !empCols.some((c: any) => c.name === 'group_id')) {
-                db!.exec(`ALTER TABLE employees ADD COLUMN group_id TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE employees ADD COLUMN group_id TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added group_id to employees');
             }
@@ -2426,7 +2965,7 @@ class DatabaseService {
         try {
             const msgCols = this.query<any>(`PRAGMA table_info(messages)`);
             if (msgCols.length > 0 && !msgCols.some((c: any) => c.name === 'handled_by_employee')) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN handled_by_employee TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN handled_by_employee TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added handled_by_employee to messages');
             }
@@ -2438,8 +2977,8 @@ class DatabaseService {
         try {
             const campCols = this.query<any>(`PRAGMA table_info(crm_campaigns)`);
             if (campCols.length > 0 && !campCols.some((c: any) => c.name === 'daily_send_limit')) {
-                db!.exec(`ALTER TABLE crm_campaigns ADD COLUMN daily_send_limit INTEGER NOT NULL DEFAULT 0`);
-                db!.exec(`ALTER TABLE crm_campaigns ADD COLUMN daily_start_time TEXT NOT NULL DEFAULT '08:00'`);
+                conn().exec(`ALTER TABLE crm_campaigns ADD COLUMN daily_send_limit INTEGER NOT NULL DEFAULT 0`);
+                conn().exec(`ALTER TABLE crm_campaigns ADD COLUMN daily_start_time TEXT NOT NULL DEFAULT '08:00'`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added daily_send_limit + daily_start_time to crm_campaigns');
             }
@@ -2451,12 +2990,12 @@ class DatabaseService {
         try {
             const campCols2 = this.query<any>(`PRAGMA table_info(crm_campaigns)`);
             if (campCols2.length > 0 && !campCols2.some((c: any) => c.name === 'delay_min_seconds')) {
-                db!.exec(`ALTER TABLE crm_campaigns ADD COLUMN delay_min_seconds INTEGER NOT NULL DEFAULT 60`);
-                db!.exec(`ALTER TABLE crm_campaigns ADD COLUMN delay_max_seconds INTEGER NOT NULL DEFAULT 60`);
-                db!.exec(`ALTER TABLE crm_campaigns ADD COLUMN per_contact_delay_min_seconds INTEGER NOT NULL DEFAULT 0`);
-                db!.exec(`ALTER TABLE crm_campaigns ADD COLUMN per_contact_delay_max_seconds INTEGER NOT NULL DEFAULT 0`);
+                conn().exec(`ALTER TABLE crm_campaigns ADD COLUMN delay_min_seconds INTEGER NOT NULL DEFAULT 60`);
+                conn().exec(`ALTER TABLE crm_campaigns ADD COLUMN delay_max_seconds INTEGER NOT NULL DEFAULT 60`);
+                conn().exec(`ALTER TABLE crm_campaigns ADD COLUMN per_contact_delay_min_seconds INTEGER NOT NULL DEFAULT 0`);
+                conn().exec(`ALTER TABLE crm_campaigns ADD COLUMN per_contact_delay_max_seconds INTEGER NOT NULL DEFAULT 0`);
                 // Backfill existing campaigns: derive range from delay_seconds (±10s, min 30s)
-                db!.exec(`UPDATE crm_campaigns SET delay_min_seconds = MAX(30, delay_seconds - 10), delay_max_seconds = delay_seconds + 10 WHERE delay_min_seconds = 60 AND delay_max_seconds = 60`);
+                conn().exec(`UPDATE crm_campaigns SET delay_min_seconds = MAX(30, delay_seconds - 10), delay_max_seconds = delay_seconds + 10 WHERE delay_min_seconds = 60 AND delay_max_seconds = 60`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added delay_min/max + per_contact_delay to crm_campaigns');
             }
@@ -2468,9 +3007,15 @@ class DatabaseService {
         try {
             const threadCols = this.query<any>(`PRAGMA table_info(fb_threads)`);
             if (!threadCols.some((c: any) => c.name === 'is_e2ee')) {
-                db!.exec(`ALTER TABLE fb_threads ADD COLUMN is_e2ee INTEGER DEFAULT 0`);
+                conn().exec(`ALTER TABLE fb_threads ADD COLUMN is_e2ee INTEGER DEFAULT 0`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added is_e2ee to fb_threads');
+            }
+            // Separate Facebook thread key of an encrypted chat (LightSpeed tasks of the chat use it)
+            if (!threadCols.some((c: any) => c.name === 'fb_thread_key')) {
+                conn().exec(`ALTER TABLE fb_threads ADD COLUMN fb_thread_key TEXT DEFAULT NULL`);
+                this.save();
+                Logger.log('[DatabaseService] Migration: added fb_thread_key to fb_threads');
             }
         } catch (err: any) {
             Logger.warn(`[DatabaseService] is_e2ee migration: ${err.message}`);
@@ -2480,7 +3025,7 @@ class DatabaseService {
         try {
             const fbMsgCols = this.query<any>(`PRAGMA table_info(fb_messages)`);
             if (!fbMsgCols.some((c: any) => c.name === 'edit_history')) {
-                db!.exec(`ALTER TABLE fb_messages ADD COLUMN edit_history TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE fb_messages ADD COLUMN edit_history TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added edit_history to fb_messages');
             }
@@ -2492,7 +3037,7 @@ class DatabaseService {
         try {
             const aiCols = this.query<any>(`PRAGMA table_info(ai_assistants)`);
             if (aiCols.length > 0 && !aiCols.some((c: any) => c.name === 'base_url')) {
-                db!.exec(`ALTER TABLE ai_assistants ADD COLUMN base_url TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE ai_assistants ADD COLUMN base_url TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added base_url to ai_assistants');
             }
@@ -2500,11 +3045,23 @@ class DatabaseService {
             Logger.warn(`[DatabaseService] base_url migration: ${err.message}`);
         }
 
+        // ── ai_assistants.fallback_assistant_id (answers once when the assistant fails) ──
+        try {
+            const aiCols = this.query<any>(`PRAGMA table_info(ai_assistants)`);
+            if (aiCols.length > 0 && !aiCols.some((c: any) => c.name === 'fallback_assistant_id')) {
+                conn().exec(`ALTER TABLE ai_assistants ADD COLUMN fallback_assistant_id TEXT DEFAULT NULL`);
+                this.save();
+                Logger.log('[DatabaseService] Migration: added fallback_assistant_id to ai_assistants');
+            }
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] fallback_assistant_id migration: ${err.message}`);
+        }
+
         // ── contacts.is_forum (Telegram forum detection cache) ──────────────
         try {
             const contactCols = this.query<any>(`PRAGMA table_info(contacts)`);
             if (!contactCols.some((c: any) => c.name === 'is_forum')) {
-                db!.exec(`ALTER TABLE contacts ADD COLUMN is_forum INTEGER DEFAULT NULL`);
+                conn().exec(`ALTER TABLE contacts ADD COLUMN is_forum INTEGER DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added is_forum column to contacts');
             }
@@ -2516,7 +3073,7 @@ class DatabaseService {
         try {
             const msgCols = this.query<any>(`PRAGMA table_info(messages)`);
             if (!msgCols.some((c: any) => c.name === 'inline_buttons')) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN inline_buttons TEXT DEFAULT NULL`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN inline_buttons TEXT DEFAULT NULL`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added inline_buttons column to messages');
             }
@@ -2540,7 +3097,7 @@ class DatabaseService {
             });
 
             if (!hasScopedMessageKey) {
-                db!.exec(`
+                conn().exec(`
                     BEGIN TRANSACTION;
                     ALTER TABLE messages RENAME TO messages_legacy_unique;
                     CREATE TABLE messages (
@@ -2562,6 +3119,7 @@ class DatabaseService {
                         quote_data TEXT DEFAULT NULL,
                         reactions TEXT DEFAULT '{}',
                         recalled_content TEXT DEFAULT NULL,
+                        recalled_msg_type TEXT DEFAULT NULL,
                         deleted_by TEXT DEFAULT NULL,
                         reply_to_id TEXT DEFAULT NULL,
                         edit_history TEXT DEFAULT NULL,
@@ -2575,26 +3133,32 @@ class DatabaseService {
                         id, msg_id, cli_msg_id, owner_zalo_id, thread_id, thread_type,
                         sender_id, content, msg_type, timestamp, is_sent, attachments,
                         local_paths, status, is_recalled, quote_data, reactions,
-                        recalled_content, deleted_by, reply_to_id, edit_history, is_edited,
+                        recalled_content, recalled_msg_type, deleted_by, reply_to_id, edit_history, is_edited,
                         channel, topic_id, handled_by_employee
                     )
                     SELECT
                         id, msg_id, cli_msg_id, owner_zalo_id, thread_id, thread_type,
                         sender_id, content, msg_type, timestamp, is_sent, attachments,
                         local_paths, status, is_recalled, quote_data, reactions,
-                        recalled_content, deleted_by, reply_to_id, edit_history, is_edited,
+                        recalled_content, NULL, deleted_by, reply_to_id, edit_history, is_edited,
                         COALESCE(channel, 'zalo'), NULL, handled_by_employee
                     FROM messages_legacy_unique;
                     DROP TABLE messages_legacy_unique;
                     CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(owner_zalo_id, thread_id, timestamp);
                     CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel, owner_zalo_id, thread_id);
+                    -- Bảng cũ bị xoá kéo theo mọi chỉ mục của nó: tạo lại ngay (trước đây chỉ có 2 cái trên, phần còn lại đợi
+                    -- lần mở app sau → phiên đầu của DB mới: báo cáo / phân trang chat quét cả bảng tin)
+                    CREATE INDEX IF NOT EXISTS idx_messages_owner_timestamp ON messages(owner_zalo_id, timestamp);
+                    CREATE INDEX IF NOT EXISTS idx_messages_owner_type_timestamp ON messages(owner_zalo_id, thread_type, timestamp);
+                    CREATE INDEX IF NOT EXISTS idx_messages_thread_cursor ON messages(owner_zalo_id, thread_id, timestamp DESC, msg_id DESC);
+                    CREATE INDEX IF NOT EXISTS idx_messages_cli ON messages(owner_zalo_id, cli_msg_id) WHERE cli_msg_id IS NOT NULL;
                     COMMIT;
                 `);
                 this.save();
                 Logger.log('[DatabaseService] Migration: scoped message uniqueness by channel and thread');
             }
         } catch (err: any) {
-            try { db!.exec('ROLLBACK'); } catch {}
+            try { conn().exec('ROLLBACK'); } catch {}
             Logger.warn(`[DatabaseService] scoped message uniqueness migration: ${err.message}`);
         }
 
@@ -2604,21 +3168,64 @@ class DatabaseService {
         try {
             const messageCols = this.query<any>(`PRAGMA table_info(messages)`);
             if (messageCols.length > 0 && !messageCols.some((column: any) => column.name === 'topic_id')) {
-                db!.exec(`ALTER TABLE messages ADD COLUMN topic_id TEXT DEFAULT NULL`);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(owner_zalo_id, thread_id, topic_id, timestamp)`);
+                conn().exec(`ALTER TABLE messages ADD COLUMN topic_id TEXT DEFAULT NULL`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(owner_zalo_id, thread_id, topic_id, timestamp)`);
                 this.save();
                 Logger.log('[DatabaseService] Migration: added messages.topic_id for Telegram forum history');
             }
         } catch (err: any) {
             Logger.warn(`[DatabaseService] messages.topic_id migration: ${err.message}`);
         }
+        // DBs created from 26.8.0 already have the topic_id column in CREATE TABLE, so the branch above does not run → the topic index never existed
+        // (opening a forum topic scans the whole group history). Partial version: only messages with a topic, built quickly; normal messages add no
+        // writes. An old DB that already has the full index under the same name keeps it; getMessages by topic works with both.
+        try {
+            conn().exec(`CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(owner_zalo_id, thread_id, topic_id, timestamp) WHERE topic_id IS NOT NULL`);
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] idx_messages_topic: ${err.message}`);
+        }
+
+        try {
+            this.ensurePlainIdMapTable();
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] zalo_plain_id_map migration: ${err.message}`);
+        }
+
+        // Zalo media expired (the CDN no longer has the file) → the UI shows "Ảnh/Video đã hết hạn" (Photo/video expired), does not retry the download.
+        try {
+            const messageCols = this.query<any>(`PRAGMA table_info(messages)`);
+            if (messageCols.length > 0 && !messageCols.some((column: any) => column.name === 'media_expired')) {
+                conn().exec(`ALTER TABLE messages ADD COLUMN media_expired INTEGER DEFAULT 0`);
+                Logger.log('[DatabaseService] Migration: added messages.media_expired');
+            }
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] messages.media_expired migration: ${err.message}`);
+        }
+    }
+
+    /**
+     * Sync from phone: caches the mapping of mobile IDs (plain, 9-10 digits) → web IDs (noise) per
+     * account (the noise IDs differ between the accounts that see them), taken from the znoise API.
+     * Called again in the accessor because a secondary DB (runOnBossDb/withDbPath) does not run migrate().
+     */
+    private ensurePlainIdMapTable(): void {
+        conn().exec(`
+            CREATE TABLE IF NOT EXISTS zalo_plain_id_map (
+                owner_zalo_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                plain_id TEXT NOT NULL,
+                noise_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (owner_zalo_id, kind, plain_id)
+            )
+        `);
     }
 
     // ─── Account Operations ───────────────────────────────────────────────
 
     // ─── Forum Detection Cache ─────────────────────────────────────────────
 
-    /** Lấy is_forum từ contacts table. null = chưa check, 0 = not forum, 1 = forum */
+    /** Read is_forum from the contacts table. null = not checked yet, 0 = not forum, 1 = forum */
     public getIsForum(ownerZaloId: string, contactId: string): number | null {
         if (!this.initialized) return null;
         const row = this.queryOne<any>(
@@ -2628,7 +3235,7 @@ class DatabaseService {
         return row?.is_forum ?? null;
     }
 
-    /** Lưu is_forum vào contacts table */
+    /** Save is_forum to the contacts table */
     public setIsForum(ownerZaloId: string, contactId: string, isForum: boolean): void {
         if (!this.initialized) return;
         this.run(
@@ -2672,6 +3279,31 @@ class DatabaseService {
             `SELECT * FROM telegram_peers WHERE owner_zalo_id = ? AND peer_id = ?`,
             [ownerZaloId, peerId]
         );
+    }
+
+    /** Saved admins of a Telegram group (role 1 = creator, 2 = admin; rank = self-set title). */
+    public getTelegramGroupAdmins(ownerZaloId: string, groupId: string): Array<{ member_id: string; role: number; rank: string; updated_at: number }> {
+        if (!this.initialized || !groupId) return [];
+        return this.query(
+            `SELECT member_id, role, rank, updated_at FROM telegram_group_admins WHERE owner_zalo_id = ? AND group_id = ?`,
+            [ownerZaloId, groupId]
+        );
+    }
+
+    /** Replace the group's admin list (a person whose rights were removed no longer has the label). */
+    public replaceTelegramGroupAdmins(ownerZaloId: string, groupId: string, admins: Array<{ memberId: string; role: number; rank: string }>): void {
+        if (!this.initialized || !groupId) return;
+        const now = Date.now();
+        conn().transaction(() => {
+            conn().prepare(`DELETE FROM telegram_group_admins WHERE owner_zalo_id = ? AND group_id = ?`).run(ownerZaloId, groupId);
+            const insert = conn().prepare(
+                `INSERT OR REPLACE INTO telegram_group_admins (owner_zalo_id, group_id, member_id, role, rank, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)`
+            );
+            for (const admin of admins) {
+                if (admin.memberId) insert.run(ownerZaloId, groupId, admin.memberId, admin.role || 2, admin.rank || '', now);
+            }
+        })();
     }
 
     public getTelegramUpdateState(ownerZaloId: string): { pts: number; qts: number; date: number; seq: number; updated_at: number } | null {
@@ -2736,6 +3368,384 @@ class DatabaseService {
         );
     }
 
+    // ─── Telegram Channel Recovery Queue (persistent) ───────────────────────
+
+    /** Enqueue a channel for post-reconnect recovery. PTS takes the lower of
+     *  existing and new values to avoid missing messages in the gap. */
+    public enqueueChannelRecovery(
+        ownerZaloId: string,
+        channelId: string,
+        accessHash: string,
+        pts: number,
+        priority = 0,
+    ): void {
+        if (!this.initialized || !ownerZaloId || !channelId) return;
+        const now = Date.now();
+        // GramJS exposes `accessHash` as a Long/BigInteger object. SQLite only
+        // accepts primitive bind values, so normalize every queue value at the
+        // persistence boundary rather than trusting each caller to do it.
+        const normalizedAccessHash = accessHash == null ? '' : String(accessHash);
+        const toFiniteNumber = (value: unknown, fallback: number): number => {
+            try {
+                const numeric = Number((value as any)?.valueOf?.() ?? value);
+                return Number.isFinite(numeric) ? numeric : fallback;
+            } catch {
+                return fallback;
+            }
+        };
+        const normalizedPts = Math.max(0, Math.floor(toFiniteNumber(pts, 0)));
+        const normalizedPriority = Math.max(0, Math.floor(toFiniteNumber(priority, 0)));
+        // A row parked as `not_member` (see reconcileChannelRecoveryMembership)
+        // reopens only once the account is a verified member again; otherwise
+        // every re-enqueue would flip it back to an undequeueable `pending`.
+        const reopenParked = this.isVerifiedTelegramChannelMember(String(ownerZaloId), String(channelId));
+        // The final value binds `updated_at = ?` in the conflict-update
+        // branch, in addition to created_at/updated_at used on INSERT.
+        this.run(`
+            INSERT INTO telegram_channel_recovery_queue
+                (owner_zalo_id, channel_id, access_hash, pts, status, priority, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+            ON CONFLICT(owner_zalo_id, channel_id) DO UPDATE SET
+                access_hash = CASE WHEN excluded.access_hash != '' THEN excluded.access_hash ELSE telegram_channel_recovery_queue.access_hash END,
+                pts = CASE WHEN excluded.pts > 0 AND (telegram_channel_recovery_queue.pts = 0 OR excluded.pts < telegram_channel_recovery_queue.pts)
+                    THEN excluded.pts ELSE telegram_channel_recovery_queue.pts END,
+                -- A fresh socket PTS gap is authoritative evidence that a
+                -- previously failed recovery must be tried again. Keeping a
+                -- failed row terminal made a supergroup/channel permanently
+                -- ignore every subsequent realtime update. A parked row
+                -- reopens once the account is a member again.
+                status = CASE
+                    WHEN telegram_channel_recovery_queue.status IN ('complete', 'unavailable', 'failed') THEN 'pending'
+                    WHEN telegram_channel_recovery_queue.status = 'not_member' AND ? = 1 THEN 'pending'
+                    ELSE telegram_channel_recovery_queue.status END,
+                history_start_msg_id = CASE WHEN telegram_channel_recovery_queue.status IN ('complete', 'unavailable', 'failed')
+                      OR (telegram_channel_recovery_queue.status = 'not_member' AND ? = 1)
+                    THEN NULL ELSE telegram_channel_recovery_queue.history_start_msg_id END,
+                priority = CASE WHEN excluded.priority > telegram_channel_recovery_queue.priority
+                    THEN excluded.priority ELSE telegram_channel_recovery_queue.priority END,
+                retry_at = CASE WHEN telegram_channel_recovery_queue.status IN ('complete', 'unavailable', 'failed', 'not_member')
+                    THEN 0 ELSE telegram_channel_recovery_queue.retry_at END,
+                -- TG-05: updated_at is the lease clock used by
+                -- requeueStaleChannelRecoveries. A live PTS-gap hint is not a
+                -- worker heartbeat: bumping it here let a dead worker's lease
+                -- look permanently fresh and stopped the job from ever being
+                -- reclaimed. Only a real status transition (the worker's own
+                -- updateChannelRecoveryStatus) renews the lease.
+                updated_at = CASE WHEN telegram_channel_recovery_queue.status = 'draining'
+                    THEN telegram_channel_recovery_queue.updated_at ELSE ? END
+        `, [String(ownerZaloId), String(channelId), normalizedAccessHash, normalizedPts, normalizedPriority, now, now,
+            reopenParked ? 1 : 0, reopenParked ? 1 : 0, now]);
+        this.preserveChannelRecoveryHistoryStart(String(ownerZaloId), String(channelId));
+    }
+
+    /** Membership verified from a dialog/entity reconciliation (the condition dequeue applies). */
+    private isVerifiedTelegramChannelMember(ownerZaloId: string, channelId: string): boolean {
+        return !!this.queryOne<{ member: number }>(
+            `SELECT 1 AS member FROM contacts
+             WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'telegram_user'
+               AND telegram_membership_state = 'member' AND COALESCE(telegram_state_updated_at, 0) > 0`,
+            [ownerZaloId, channelId],
+        )?.member;
+    }
+
+    /**
+     * Keep the recovery queue consistent with membership. Rows are kept but
+     * parked as `not_member` when the conversation says the account is not a
+     * member (left, never joined, pending request, forbidden), or when no
+     * conversation exists a day after the row was queued (rows left behind by
+     * older builds). Dequeue never takes such rows, and left `pending` they
+     * kept the poller rescheduling itself. A parked row reopens once the
+     * account is a verified member again. `draining` rows belong to a worker;
+     * a fresh row whose conversation is not verified yet stays pending.
+     */
+    public reconcileChannelRecoveryMembership(ownerZaloId: string, orphanAfterMs = 24 * 60 * 60 * 1000): { parked: number; reopened: number } {
+        if (!this.initialized || !ownerZaloId) return { parked: 0, reopened: 0 };
+        const now = Date.now();
+        const sameConversation = `contact.owner_zalo_id = telegram_channel_recovery_queue.owner_zalo_id
+              AND contact.contact_id = telegram_channel_recovery_queue.channel_id
+              AND contact.channel = 'telegram_user'`;
+        const verifiedMember = `EXISTS (
+            SELECT 1 FROM contacts AS contact
+            WHERE ${sameConversation}
+              AND contact.telegram_membership_state = 'member'
+              AND COALESCE(contact.telegram_state_updated_at, 0) > 0)`;
+        const parked = this.runChanges(`
+            UPDATE telegram_channel_recovery_queue
+            SET status = 'not_member', priority = 0, retry_at = 0, history_start_msg_id = NULL,
+                last_error = 'not_member', updated_at = ?
+            WHERE owner_zalo_id = ? AND status IN ('pending', 'failed') AND (
+              EXISTS (
+                SELECT 1 FROM contacts AS contact
+                WHERE ${sameConversation}
+                  AND COALESCE(contact.telegram_membership_state, 'member') != 'member')
+              OR (
+                NOT EXISTS (SELECT 1 FROM contacts AS contact WHERE ${sameConversation})
+                AND COALESCE(created_at, 0) < ?)
+            )
+        `, [now, ownerZaloId, now - Math.max(0, orphanAfterMs)]);
+        const reopened = this.runChanges(`
+            UPDATE telegram_channel_recovery_queue
+            SET status = 'pending', retry_at = 0, last_error = NULL, updated_at = ?
+            WHERE owner_zalo_id = ? AND status = 'not_member' AND ${verifiedMember}
+        `, [now, ownerZaloId]);
+        return { parked, reopened };
+    }
+
+    /**
+     * When the next recovery the workers can actually take becomes due:
+     * `null` when there is none, `now` when one is due already, otherwise the
+     * earliest flood/backoff retry time. Uses the same eligibility as
+     * dequeueChannelRecovery, so unrecoverable rows never schedule a poll.
+     */
+    public getNextChannelRecoveryRunAt(ownerZaloId: string): number | null {
+        if (!this.initialized || !ownerZaloId) return null;
+        const now = Date.now();
+        const row = this.queryOne<{ due: number; next_at: number | null }>(
+            `SELECT
+               SUM(CASE WHEN queue.retry_at = 0 OR queue.retry_at <= ? THEN 1 ELSE 0 END) AS due,
+               MIN(CASE WHEN queue.retry_at > ? THEN queue.retry_at END) AS next_at
+             FROM telegram_channel_recovery_queue AS queue
+             INNER JOIN contacts AS contact
+               ON contact.owner_zalo_id = queue.owner_zalo_id
+              AND contact.contact_id = queue.channel_id
+              AND contact.channel = 'telegram_user'
+             WHERE queue.owner_zalo_id = ?
+               AND queue.status = 'pending'
+               AND contact.telegram_membership_state = 'member'
+               AND COALESCE(contact.telegram_state_updated_at, 0) > 0`,
+            [now, now, ownerZaloId],
+        );
+        if (Number(row?.due || 0) > 0) return now;
+        return row?.next_at ? Number(row.next_at) : null;
+    }
+
+    /** Freeze the history lower bound BEFORE a live message raises MAX(msg_id).
+     * PTS recovery may fall back to history; the newest live delivery must not hide
+     * the older missing interval. Zero is a valid frozen first-load boundary.
+     * The boundary = the largest message id among the 200 newest messages (telegramTopMessage.ts), without scanning the whole channel. */
+    public preserveChannelRecoveryHistoryStart(ownerZaloId: string, channelId: string): void {
+        if (!this.initialized) return;
+        this.run(`UPDATE telegram_channel_recovery_queue
+            SET history_start_msg_id = ${TELEGRAM_TOP_MESSAGE_ID_SQL}
+            WHERE owner_zalo_id = ? AND channel_id = ?
+              AND status IN ('pending', 'draining') AND history_start_msg_id IS NULL`,
+            [...telegramTopMessageIdParams(ownerZaloId, channelId), ownerZaloId, channelId]);
+    }
+
+    /** Dequeue up to `limit` channels ready for recovery (pending + not throttled). */
+    public dequeueChannelRecovery(
+        ownerZaloId: string,
+        limit = 20,
+    ): Array<{ channel_id: string; access_hash: string; pts: number; priority: number; attempts: number }> {
+        if (!this.initialized || !ownerZaloId) return [];
+        const now = Date.now();
+        return this.query<any>(
+            `SELECT queue.channel_id, queue.access_hash, queue.pts, queue.priority, queue.attempts
+             FROM telegram_channel_recovery_queue AS queue
+             LEFT JOIN contacts AS contact
+               ON contact.owner_zalo_id = queue.owner_zalo_id
+              AND contact.contact_id = queue.channel_id
+              AND contact.channel = 'telegram_user'
+             WHERE queue.owner_zalo_id = ?
+               AND queue.status = 'pending'
+               AND (queue.retry_at = 0 OR queue.retry_at <= ?)
+               AND contact.telegram_membership_state = 'member'
+               AND COALESCE(contact.telegram_state_updated_at, 0) > 0
+             ORDER BY
+               -- A live PTS gap is urgent regardless of the folder. Normal
+               -- reconnect work always drains the visible "Tất cả" folder
+               -- before Archived/Khác.
+               CASE WHEN queue.priority >= 1000 THEN 1 ELSE 0 END DESC,
+               CASE WHEN COALESCE(contact.telegram_folder_id, 0) = 0
+                          AND COALESCE(contact.is_in_others, 0) = 0
+                    THEN 1 ELSE 0 END DESC,
+               CASE WHEN COALESCE(contact.unread_count, 0) > 0 THEN 1 ELSE 0 END DESC,
+               COALESCE(contact.last_message_time, 0) DESC,
+               queue.retry_at ASC,
+               queue.created_at ASC
+             LIMIT ?`,
+            [ownerZaloId, now, limit],
+        );
+    }
+
+    /**
+     * Dequeue only recovery work caused by a live channel PTS gap or
+     * UpdateChannelTooLong. Reconnect can have thousands of historical
+     * channels queued; those must never delay a message that arrived while
+     * the application is already online.
+     */
+    public dequeueUrgentChannelRecovery(
+        ownerZaloId: string,
+        limit = 20,
+    ): Array<{ channel_id: string; access_hash: string; pts: number; priority: number; attempts: number }> {
+        if (!this.initialized || !ownerZaloId) return [];
+        const now = Date.now();
+        return this.query<any>(
+            `SELECT queue.channel_id, queue.access_hash, queue.pts, queue.priority, queue.attempts
+             FROM telegram_channel_recovery_queue AS queue
+             INNER JOIN contacts AS contact
+               ON contact.owner_zalo_id = queue.owner_zalo_id
+              AND contact.contact_id = queue.channel_id
+              AND contact.channel = 'telegram_user'
+             WHERE queue.owner_zalo_id = ?
+               AND queue.status = 'pending'
+               AND queue.priority >= 1000
+               AND (queue.retry_at = 0 OR queue.retry_at <= ?)
+               AND contact.telegram_membership_state = 'member'
+               AND COALESCE(contact.telegram_state_updated_at, 0) > 0
+             ORDER BY priority DESC, updated_at ASC, created_at ASC
+             LIMIT ?`,
+            [ownerZaloId, now, limit],
+        );
+    }
+
+    /** Whether a live channel recovery is ready to run. */
+    public hasPendingUrgentChannelRecovery(ownerZaloId: string): boolean {
+        if (!this.initialized || !ownerZaloId) return false;
+        const now = Date.now();
+        return !!this.queryOne<{ pending: number }>(
+            `SELECT 1 AS pending
+             FROM telegram_channel_recovery_queue AS queue
+             INNER JOIN contacts AS contact
+               ON contact.owner_zalo_id = queue.owner_zalo_id
+              AND contact.contact_id = queue.channel_id
+              AND contact.channel = 'telegram_user'
+             WHERE queue.owner_zalo_id = ?
+               AND queue.status = 'pending'
+               AND queue.priority >= 1000
+               AND (queue.retry_at = 0 OR queue.retry_at <= ?)
+               AND contact.telegram_membership_state = 'member'
+               AND COALESCE(contact.telegram_state_updated_at, 0) > 0
+             LIMIT 1`,
+            [ownerZaloId, now],
+        )?.pending;
+    }
+
+    /** Complete a recovery and clear its transient live-priority marker. */
+    public completeChannelRecovery(ownerZaloId: string, channelId: string): void {
+        if (!this.initialized || !ownerZaloId || !channelId) return;
+        this.run(
+            `UPDATE telegram_channel_recovery_queue
+             SET status = 'complete', priority = 0, retry_at = 0,
+                 history_start_msg_id = NULL, last_error = NULL, updated_at = ?
+             WHERE owner_zalo_id = ? AND channel_id = ?`,
+            [Date.now(), ownerZaloId, channelId],
+        );
+    }
+
+    /**
+     * A process crash can leave a leased channel marked draining forever.
+     * Requeue only leases old enough that no in-process worker can still own
+     * them; active workers update the row on every terminal outcome.
+     */
+    public requeueStaleChannelRecoveries(ownerZaloId: string, staleAfterMs = 5 * 60 * 1000): void {
+        if (!this.initialized || !ownerZaloId) return;
+        const now = Date.now();
+        this.run(
+            `UPDATE telegram_channel_recovery_queue
+             SET status = 'pending',
+                 last_error = 'stale_draining_requeued',
+                 updated_at = ?
+             WHERE owner_zalo_id = ?
+               AND status = 'draining'
+               AND updated_at < ?`,
+            [now, ownerZaloId, now - Math.max(1, staleAfterMs)],
+        );
+    }
+
+    /** Update recovery status. Pass retryAt to schedule a delayed retry (flood wait). */
+    public updateChannelRecoveryStatus(
+        ownerZaloId: string,
+        channelId: string,
+        status: 'pending' | 'draining' | 'complete' | 'failed' | 'unavailable' | 'not_member',
+        opts?: { retryAt?: number; lastError?: string; lastMsgId?: number; pts?: number },
+    ): void {
+        if (!this.initialized || !ownerZaloId || !channelId) return;
+        const now = Date.now();
+        this.run(`
+            UPDATE telegram_channel_recovery_queue
+            SET status = ?,
+                retry_at = COALESCE(?, retry_at),
+                last_error = COALESCE(?, last_error),
+                last_msg_id = COALESCE(?, last_msg_id),
+                pts = CASE WHEN ? > 0 AND ? > pts THEN ? ELSE pts END,
+                attempts = attempts + 1,
+                updated_at = ?
+            WHERE owner_zalo_id = ? AND channel_id = ?
+        `, [
+            status,
+            opts?.retryAt ?? null,
+            opts?.lastError ?? null,
+            opts?.lastMsgId ?? null,
+            opts?.pts ?? 0, opts?.pts ?? 0, opts?.pts ?? 0,
+            now, ownerZaloId, channelId,
+        ]);
+    }
+
+    /** Get recovery stats for UI progress display. */
+    public getChannelRecoveryStats(ownerZaloId: string): {
+        pending: number; draining: number; complete: number; failed: number; unavailable: number; not_member: number;
+    } {
+        if (!this.initialized || !ownerZaloId) return { pending: 0, draining: 0, complete: 0, failed: 0, unavailable: 0, not_member: 0 };
+        const rows = this.query<any>(
+            `SELECT status, COUNT(*) as count FROM telegram_channel_recovery_queue
+             WHERE owner_zalo_id = ? GROUP BY status`,
+            [ownerZaloId],
+        );
+        const stats = { pending: 0, draining: 0, complete: 0, failed: 0, unavailable: 0, not_member: 0 };
+        for (const row of rows) {
+            if (row.status in stats) (stats as any)[row.status] = row.count;
+        }
+        return stats;
+    }
+
+    /** Remove completed/unavailable entries older than threshold to prevent unbounded growth. */
+    public cleanupChannelRecoveryQueue(ownerZaloId: string, olderThanMs = 24 * 60 * 60 * 1000): void {
+        if (!this.initialized || !ownerZaloId) return;
+        const cutoff = Date.now() - olderThanMs;
+        this.run(
+            `DELETE FROM telegram_channel_recovery_queue
+             WHERE owner_zalo_id = ?
+               AND status IN ('complete', 'unavailable')
+               AND updated_at < ?`,
+            [ownerZaloId, cutoff],
+        );
+    }
+
+    /** Get channel IDs eligible for background recovery. Old/unjoined channel
+     * history must never repopulate the recovery queue: it creates a flood of
+     * ChannelDifference requests and starves channels the account still uses. */
+    public getTelegramChannelIdsWithMessages(ownerZaloId: string): string[] {
+        if (!this.initialized || !ownerZaloId) return [];
+        // Start from the contacts table (small) and probe EXISTS in messages through idx_messages_channel,
+        // instead of scanning all messages and then DISTINCT thread_id (slow when there are many messages).
+        return this.query<{ thread_id: string }>(
+            `SELECT contact.contact_id AS thread_id
+             FROM contacts AS contact
+             WHERE contact.owner_zalo_id = ? AND contact.channel = 'telegram_user'
+               AND contact.telegram_membership_state = 'member'
+               AND COALESCE(contact.telegram_state_updated_at, 0) > 0
+               AND contact.contact_id LIKE '-100%'
+               AND EXISTS (
+                 SELECT 1 FROM messages AS m
+                 WHERE m.owner_zalo_id = ? AND m.channel = 'telegram_user'
+                   AND m.thread_id = contact.contact_id
+                 LIMIT 1
+               )
+             UNION
+             SELECT contact.contact_id AS thread_id
+             FROM contacts AS contact
+             INNER JOIN telegram_channel_pts AS cursor
+               ON cursor.owner_zalo_id = contact.owner_zalo_id
+              AND cursor.channel_id = contact.contact_id
+             WHERE contact.owner_zalo_id = ? AND contact.channel = 'telegram_user'
+               AND contact.telegram_membership_state = 'member'
+               AND COALESCE(contact.telegram_state_updated_at, 0) > 0`,
+            [ownerZaloId, ownerZaloId, ownerZaloId],
+        ).map(r => r.thread_id);
+    }
+
+
     // ─── Telegram Bot durable cursor ────────────────────────────────────────
 
     public getBotCursor(tokenHash: string): number {
@@ -2767,36 +3777,46 @@ class DatabaseService {
     public saveAccount(account: Omit<Account, 'id'>): void {
         if (!this.initialized) return;
         const normalizedPhone = this.normalizeVietnamPhone(account.phone || '');
-        let cookiesToStore = account.cookies;
-        try {
-            // Chỉ encrypt cookies dạng JSON (Zalo/FB).
-            // Telegram sessions (GramJS base64) KHÔNG encrypt — tránh DPAPI mismatch khi restart.
-            if (safeStorage.isEncryptionAvailable() && cookiesToStore &&
-                (cookiesToStore.trimStart().startsWith('[') || cookiesToStore.trimStart().startsWith('{'))) {
-                cookiesToStore = safeStorage.encryptString(cookiesToStore).toString('base64');
-            }
-        } catch {}
+        // All channels: Zalo cookies, GramJS sessions, Telegram bot tokens (before, only the JSON-string values were encrypted)
+        const cookiesToStore = this.encryptCookiesForStorage(account.cookies);
 
-        const isBusiness = account.is_business ?? 0;
+        // is_business not passed = unknown (e.g. a QR login saved the account before asking bizPkg) → keep the stored value,
+        // a new account = 0. Before, the default 0 overwrote the flag of a Zalo Business account.
+        const isBusiness = account.is_business ?? null;
         const channel = (account as any).channel || CHANNEL.ZALO;
         const username = (account as any).username || '';
         this.run(
             `INSERT INTO accounts (zalo_id, full_name, avatar_url, phone, username, is_business, imei, user_agent, cookies, is_active, created_at, channel)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+             VALUES (?,?,?,?,?,COALESCE(?, 0),?,?,?,?,?,?)
              ON CONFLICT(zalo_id) DO UPDATE SET
                full_name=excluded.full_name,
                avatar_url=excluded.avatar_url,
                phone=excluded.phone,
                username=excluded.username,
-               is_business=excluded.is_business,
+               is_business=COALESCE(?, accounts.is_business),
                imei=excluded.imei,
                user_agent=excluded.user_agent,
                cookies=excluded.cookies,
                is_active=excluded.is_active,
                channel=excluded.channel,
                last_seen=datetime('now')`,
-            [account.zalo_id, account.full_name, account.avatar_url, normalizedPhone, username, isBusiness, account.imei, account.user_agent, cookiesToStore, account.is_active, account.created_at, channel]
+            [account.zalo_id, account.full_name, account.avatar_url, normalizedPhone, username, isBusiness, account.imei, account.user_agent, cookiesToStore, account.is_active, account.created_at, channel, isBusiness]
         );
+    }
+
+    /**
+     * Channel of one account id. Zalo and Telegram accounts live in `accounts`; Facebook accounts live only in
+     * `fb_accounts` (separate login flow), so a lookup limited to `accounts` would report them as Zalo.
+     * '' = unknown (the caller keeps its own fallback).
+     */
+    public getAccountChannel(accountId: string): string {
+        if (!this.initialized || !accountId) return '';
+        try {
+            const row = this.queryOne<{ channel?: string }>('SELECT channel FROM accounts WHERE zalo_id=?', [accountId]);
+            if (row?.channel) return row.channel;
+            if (this.queryOne<{ id?: string }>('SELECT id FROM fb_accounts WHERE id=?', [accountId])) return 'facebook';
+        } catch (err: any) { Logger.warn(`[DB] getAccountChannel: ${err.message}`); }
+        return '';
     }
 
     public getAccounts(): Account[] {
@@ -2805,25 +3825,168 @@ class DatabaseService {
         return accounts.map((acc) => ({ ...acc, cookies: this.decryptCookies(acc.cookies) }));
     }
 
+    /** Write the latest Zalo session of a connection (synced when the workspace changes), encrypted like saveAccount. */
+    public updateAccountAuth(zaloId: string, cookies: string, imei: string, userAgent: string): void {
+        this.run(
+            `UPDATE accounts SET cookies = ?, imei = ?, user_agent = ? WHERE zalo_id = ?`,
+            [this.encryptCookiesForStorage(cookies), imei, userAgent, zaloId],
+        );
+    }
+
+    /**
+     * Encrypts the login session before writing accounts.cookies with safeStorage: only this machine + this Windows account can decrypt it
+     * (dev and the installed build share the userData %APPDATA%\Deplao folder, so they share the key). A value that is already encrypted (and can be decrypted) is kept
+     * as is, not encrypted twice; safeStorage not ready → stored as is, encryptStoredCredentials encrypts it on the next DB open.
+     */
+    private encryptCookiesForStorage(value: string | null | undefined): string {
+        const plain = value ?? '';
+        if (!plain) return plain;
+        try {
+            if (!safeStorage.isEncryptionAvailable()) return plain;
+            if (this.tryDecryptStored(plain) !== null) return plain;
+            return safeStorage.encryptString(plain).toString('base64');
+        } catch {
+            return plain;
+        }
+    }
+
+    /** Decrypt a safeStorage value (base64); null = not an encrypted value of this machine. */
+    private tryDecryptStored(value: string): string | null {
+        try {
+            return safeStorage.decryptString(Buffer.from(value, 'base64'));
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Encrypts login sessions still stored raw in the DB: runs on every DB open (idempotent, only when safeStorage is ready):
+     *  - accounts.cookies: Telegram sessions / bot tokens (not encrypted before), and Zalo cookies written raw (safeStorage not
+     *    ready, synced when the workspace changes). Facebook rows: raw cookie copies from migration B3, read nowhere → deleted.
+     *  - fb_accounts.cookie_encrypted (a wrong column name: the cookie is RAW, a fallback for when the safeStorage key changes): moved into secure
+     *    storage (fb_cookie_<id>, encrypted) if there is no readable copy yet, then deleted; a removed account (accounts.is_active = 0) is just deleted.
+     */
+    private encryptStoredCredentials(): void {
+        try {
+            if (!safeStorage.isEncryptionAvailable()) return;
+        } catch {
+            return;
+        }
+        let encrypted = 0;
+        let cleared = 0;
+        try {
+            const rows = this.query<{ zalo_id: string; cookies: string; channel: string | null }>(
+                `SELECT zalo_id, cookies, channel FROM accounts WHERE cookies IS NOT NULL AND cookies <> ''`,
+            );
+            for (const row of rows) {
+                if (row.channel === 'facebook') {
+                    this.run(`UPDATE accounts SET cookies = '' WHERE zalo_id = ?`, [row.zalo_id]);
+                    cleared++;
+                    continue;
+                }
+                const stored = this.encryptCookiesForStorage(row.cookies);
+                if (stored !== row.cookies) {
+                    this.run(`UPDATE accounts SET cookies = ? WHERE zalo_id = ?`, [stored, row.zalo_id]);
+                    encrypted++;
+                }
+            }
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] encryptStoredCredentials (accounts): ${err.message}`);
+        }
+        try {
+            const fbRows = this.query<{ id: string; facebook_id: string | null; cookie_encrypted: string }>(
+                `SELECT id, facebook_id, cookie_encrypted FROM fb_accounts WHERE cookie_encrypted IS NOT NULL AND cookie_encrypted <> ''`,
+            );
+            if (fbRows.length) {
+                // Lazy require: SecureSettingsService import DatabaseService
+                const { secureGet, secureSet } = require('../secure/SecureSettingsService');
+                for (const fb of fbRows) {
+                    const unified = fb.facebook_id
+                        ? this.queryOne<{ is_active: number }>('SELECT is_active FROM accounts WHERE zalo_id = ?', [fb.facebook_id])
+                        : undefined;
+                    if (unified && Number(unified.is_active) === 0) {
+                        this.clearFBAccountSession(fb.id);
+                        cleared++;
+                        continue;
+                    }
+                    const key = `fb_cookie_${fb.id}`;
+                    if (!secureGet(key)) {
+                        secureSet(key, fb.cookie_encrypted);
+                        if (secureGet(key) !== fb.cookie_encrypted) continue; // cannot store the encrypted copy → keep the raw fallback
+                    }
+                    this.run(`UPDATE fb_accounts SET cookie_encrypted = '' WHERE id = ?`, [fb.id]);
+                    cleared++;
+                }
+            }
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] encryptStoredCredentials (fb_accounts): ${err.message}`);
+        }
+        if (encrypted || cleared) {
+            Logger.log(`[DatabaseService] Credentials at rest: encrypted ${encrypted} session(s), removed ${cleared} raw cookie copy(ies)`);
+        }
+    }
+
     public deleteAccount(zaloId: string): void {
         this.run('UPDATE accounts SET is_active = 0 WHERE zalo_id = ?', [zaloId]);
     }
 
     /**
-     * Xoá HOÀN TOÀN tài khoản và tất cả dữ liệu liên quan (hard delete).
-     * Gọi disconnect trước đó để đảm bảo listener/connection được cleanup.
-     * Hỗ trợ cả Zalo và Facebook accounts.
+     * The "My Documents" conversation of a Zalo account already in the DB: the Zalo profile returns the private folder image
+     * (`zds_cic_my_documents_*`). Used when `send2me_id` is not known yet (not connected from this version) and to cross-check.
+     */
+    public findMyDocumentsContactId(ownerZaloId: string): string {
+        if (!this.initialized || !ownerZaloId) return '';
+        const row = this.queryOne<{ contact_id: string }>(
+            `SELECT contact_id FROM contacts
+             WHERE owner_zalo_id = ? AND avatar_url LIKE '%zds_cic_my_documents%'
+             ORDER BY COALESCE(last_message_time, 0) DESC LIMIT 1`,
+            [ownerZaloId],
+        );
+        return row?.contact_id ? String(row.contact_id) : '';
+    }
+
+    /** My Documents conversation ID of an account (read from getAccounts): the saved send2me_id; if none yet, find it by the image. */
+    public resolveMyDocumentsId(account: { zalo_id: string; channel?: string | null; send2me_id?: string | null }): string {
+        if (!account?.zalo_id || (account.channel && account.channel !== 'zalo')) return '';
+        if (account.send2me_id) return String(account.send2me_id);
+        try { return this.findMyDocumentsContactId(account.zalo_id); } catch { return ''; }
+    }
+
+    /** resolveMyDocumentsId by zalo_id (SELECT * - no error on a DB without the send2me_id column). */
+    public getMyDocumentsId(zaloId: string): string {
+        if (!this.initialized || !zaloId) return '';
+        try {
+            const acc = this.queryOne<any>('SELECT * FROM accounts WHERE zalo_id = ?', [zaloId]);
+            return acc ? this.resolveMyDocumentsId(acc) : '';
+        } catch {
+            return '';
+        }
+    }
+
+    /** Save the My Documents conversation ID of a Zalo account (only writes when it changes). */
+    public setAccountSend2MeId(zaloId: string, send2meId: string): void {
+        if (!this.initialized || !zaloId || !send2meId) return;
+        this.run(
+            `UPDATE accounts SET send2me_id = ? WHERE zalo_id = ? AND COALESCE(send2me_id, '') != ?`,
+            [send2meId, zaloId, send2meId],
+        );
+    }
+
+    /**
+     * Deletes the account COMPLETELY along with all its related data (hard delete).
+     * Call disconnect first, so the listeners / connections get cleaned up.
+     * Supports both Zalo and Facebook accounts.
      */
     public deleteAccountData(zaloId: string): void {
         if (!this.initialized) return;
         Logger.log(`[DatabaseService] Permanently deleting all data for account: ${zaloId}`);
 
-        // Kiểm tra nếu là FB account → cần xử lý FB-specific tables riêng
+        // Check whether it is a FB account → its own FB-specific tables need handling
         const account = this.queryOne<{ channel?: string }>('SELECT channel FROM accounts WHERE zalo_id = ?', [zaloId]);
         const isFB = account?.channel === 'facebook';
 
         if (isFB) {
-            // FB account: xoá dữ liệu FB-specific qua UUID từ fb_accounts
+            // FB account: delete the FB-specific data by UUID from fb_accounts
             const fbAcc = this.queryOne<{ id: string }>('SELECT id FROM fb_accounts WHERE facebook_id = ?', [zaloId]);
             if (fbAcc?.id) {
                 this.run('DELETE FROM fb_messages WHERE account_id = ?', [fbAcc.id]);
@@ -2833,7 +3996,7 @@ class DatabaseService {
             }
         }
 
-        // Zalo tables (có owner_zalo_id column) - chạy an toàn, không ảnh hưởng nếu ko có row
+        // Zalo tables (with the owner_zalo_id column) - runs safely, no effect if there are no rows
         this.run('DELETE FROM messages WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM contacts WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM friends WHERE owner_zalo_id = ?', [zaloId]);
@@ -2841,6 +4004,7 @@ class DatabaseService {
         this.run('DELETE FROM telegram_peers WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM telegram_update_state WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM telegram_channel_pts WHERE owner_zalo_id = ?', [zaloId]);
+        this.run('DELETE FROM telegram_channel_recovery_queue WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM links WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM friend_requests WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM pinned_messages WHERE owner_zalo_id = ?', [zaloId]);
@@ -2856,33 +4020,33 @@ class DatabaseService {
         this.run('DELETE FROM crm_notes WHERE owner_zalo_id = ?', [zaloId]);
         this.run('DELETE FROM crm_send_log WHERE owner_zalo_id = ?', [zaloId]);
 
-        // CRM campaigns (xoá campaign_contacts trước)
+        // CRM campaigns (delete campaign_contacts first)
         this.run(`DELETE FROM crm_campaign_contacts WHERE campaign_id IN (SELECT id FROM crm_campaigns WHERE owner_zalo_id = ?)`, [zaloId]);
         this.run('DELETE FROM crm_campaigns WHERE owner_zalo_id = ?', [zaloId]);
 
-        // Workflows - page_ids là comma-separated list of account IDs
-        // Nếu workflow chỉ gắn với account này → xoá cả workflow
-        // Nếu workflow gắn với nhiều account → chỉ gỡ account này khỏi page_ids
+        // Workflows - page_ids is a comma-separated list of account IDs
+        // If the workflow is attached only to this account → delete the whole workflow
+        // If the workflow is attached to several accounts → only remove this account from page_ids
         try {
             const wfRows = this.query<{ id: string; page_ids: string }>('SELECT id, page_ids FROM workflows WHERE page_ids LIKE ?', [`%${zaloId}%`]);
             for (const wf of wfRows) {
                 const ids = (wf.page_ids || '').split(',').filter(Boolean);
                 if (ids.length <= 1) {
-                    // Chỉ có account này → xoá cả workflow
+                    // Only this account → delete the whole workflow
                     this.run('DELETE FROM workflow_run_logs WHERE workflow_id = ?', [wf.id]);
                     this.run('DELETE FROM workflows WHERE id = ?', [wf.id]);
                 } else {
-                    // Nhiều account → chỉ gỡ account này khỏi page_ids
+                    // Several accounts → only remove this account from page_ids
                     const newIds = ids.filter(id => id !== zaloId).join(',');
                     this.run('UPDATE workflows SET page_ids = ? WHERE id = ?', [newIds, wf.id]);
                 }
             }
         } catch { /* workflows table may not have page_ids column on very old DBs */ }
 
-        // Integrations - không có owner_zalo_id, bỏ qua (integration không gắn với account cụ thể)
-        // Ai assistant data - không có owner_zalo_id, bỏ qua
+        // Integrations - no owner_zalo_id, skipped (an integration is not tied to one specific account)
+        // AI assistant data - no owner_zalo_id, skipped
 
-        // Employee access (dùng zalo_id column)
+        // Employee access (uses the zalo_id column)
         this.run('DELETE FROM employee_account_access WHERE zalo_id = ?', [zaloId]);
         this.run('DELETE FROM employee_message_log WHERE zalo_id = ?', [zaloId]);
 
@@ -2890,14 +4054,14 @@ class DatabaseService {
         this.run("DELETE FROM app_settings WHERE key LIKE ?", [`notif_${zaloId}%`]);
         this.run("DELETE FROM app_settings WHERE key = ?", [`media_auto_delete_${zaloId}`]);
 
-        // Cuối cùng: hard-delete account
+        // Last: hard-delete the account
         this.run('DELETE FROM accounts WHERE zalo_id = ?', [zaloId]);
 
         Logger.log(`[DatabaseService] Deleted all data for account: ${zaloId} (isFB=${isFB})`);
     }
 
     /**
-     * Lấy cấu hình tự động xoá media cho tài khoản
+     * Gets the auto-delete media settings for the account
      */
     public getMediaAutoDeleteConfig(zaloId: string): { enabled: boolean; days: number } | null {
         if (!this.initialized) return null;
@@ -2911,7 +4075,7 @@ class DatabaseService {
     }
 
     /**
-     * Lưu cấu hình tự động xoá media cho tài khoản
+     * Saves the auto-delete media settings for the account
      */
     public setMediaAutoDeleteConfig(zaloId: string, config: { enabled: boolean; days: number }): void {
         if (!this.initialized) return;
@@ -2922,17 +4086,29 @@ class DatabaseService {
         this.run('UPDATE accounts SET last_seen = datetime(\'now\') WHERE zalo_id = ?', [zaloId]);
     }
 
-    /** Cập nhật số điện thoại cho tài khoản */
+    /** Update the phone number of the account */
     public updateAccountPhone(zaloId: string, phone: string): void {
         if (!this.initialized) return;
         this.run('UPDATE accounts SET phone = ? WHERE zalo_id = ?', [this.normalizeVietnamPhone(phone), zaloId]);
     }
 
-    /** Cập nhật thông tin profile: phone + is_business + avatar_url + full_name */
-    public updateAccountInfo(zaloId: string, phone: string, isBusiness: number, avatarUrl?: string, fullName?: string): void {
+    /**
+     * Updates the profile info: phone + is_business + avatar_url + full_name.
+     * An empty phone / null isBusiness = keep the stored value (when Zalo returns less data, the phone or the Business flag is not erased).
+     */
+    public updateAccountInfo(zaloId: string, phone: string, isBusiness: number | null, avatarUrl?: string, fullName?: string): void {
         if (!this.initialized) return;
-        const fields: string[] = ['phone = ?', 'is_business = ?'];
-        const values: any[] = [this.normalizeVietnamPhone(phone), isBusiness];
+        const fields: string[] = [];
+        const values: any[] = [];
+        const normalizedPhone = this.normalizeVietnamPhone(phone);
+        if (normalizedPhone) {
+            fields.push('phone = ?');
+            values.push(normalizedPhone);
+        }
+        if (isBusiness === 0 || isBusiness === 1) {
+            fields.push('is_business = ?');
+            values.push(isBusiness);
+        }
         if (avatarUrl !== undefined) {
             fields.push('avatar_url = ?');
             values.push(avatarUrl);
@@ -2941,6 +4117,7 @@ class DatabaseService {
             fields.push('full_name = ?');
             values.push(fullName);
         }
+        if (!fields.length) return;
         values.push(zaloId);
         this.run(
             `UPDATE accounts SET ${fields.join(', ')} WHERE zalo_id = ?`,
@@ -2948,30 +4125,39 @@ class DatabaseService {
         );
     }
 
-    /** Kiểm tra tài khoản đã tồn tại trong DB chưa */
+    /** Writes the account's Zalo Business flag (0 / 1); true when the value really changed (to notify the UI). */
+    public setAccountBusiness(zaloId: string, isBusiness: 0 | 1): boolean {
+        if (!this.initialized) return false;
+        const row = this.queryOne<{ is_business: number | null }>('SELECT is_business FROM accounts WHERE zalo_id = ?', [zaloId]);
+        if (!row || Number(row.is_business || 0) === isBusiness) return false;
+        this.run('UPDATE accounts SET is_business = ? WHERE zalo_id = ?', [isBusiness, zaloId]);
+        return true;
+    }
+
+    /** Check whether the account already exists in the DB */
     public hasAccount(zaloId: string): boolean {
         if (!this.initialized) return false;
         return !!this.queryOne<any>('SELECT id FROM accounts WHERE zalo_id = ?', [zaloId]);
     }
 
-    /** Đánh dấu trạng thái listener (1 = active, 0 = dead/failed) */
+    /** Marks the listener status (1 = active, 0 = dead/failed) */
     public setListenerActive(zaloId: string, active: boolean): void {
         this.run('UPDATE accounts SET listener_active = ? WHERE zalo_id = ?', [active ? 1 : 0, zaloId]);
     }
 
     // ─── Proxy CRUD ───────────────────────────────────────────────────────────
 
-    /** Lưu proxy mới, trả về id */
+    /** Saves a new proxy, returns its id */
     public saveProxy(proxy: { name: string; type: string; host: string; port: number; username?: string; password?: string }): number {
         const now = Date.now();
-        const result = db!.prepare(
+        const result = conn().prepare(
             `INSERT INTO proxies (name, type, host, port, username, password, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(proxy.name, proxy.type, proxy.host, proxy.port, proxy.username || '', proxy.password || '', now, now);
         return result.lastInsertRowid as number;
     }
 
-    /** Cập nhật proxy theo id */
+    /** Updates a proxy by id */
     public updateProxy(id: number, proxy: { name?: string; type?: string; host?: string; port?: number; username?: string; password?: string }): void {
         const now = Date.now();
         const sets: string[] = [];
@@ -2985,16 +4171,16 @@ class DatabaseService {
         if (sets.length === 0) return;
         sets.push('updated_at = ?'); vals.push(now);
         vals.push(id);
-        db!.prepare(`UPDATE proxies SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+        conn().prepare(`UPDATE proxies SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
     }
 
-    /** Xóa proxy và gỡ khỏi mọi tài khoản đang dùng */
+    /** Deletes a proxy and removes it from every account using it */
     public deleteProxy(id: number): void {
-        db!.prepare(`UPDATE accounts SET proxy_id = NULL WHERE proxy_id = ?`).run(id);
-        db!.prepare(`DELETE FROM proxies WHERE id = ?`).run(id);
+        conn().prepare(`UPDATE accounts SET proxy_id = NULL WHERE proxy_id = ?`).run(id);
+        conn().prepare(`DELETE FROM proxies WHERE id = ?`).run(id);
     }
 
-    /** Lấy danh sách proxies kèm số tài khoản đang dùng */
+    /** Gets the list of proxies with the number of accounts using them */
     public getProxies(): any[] {
         return this.query<any>(
             `SELECT p.*, COUNT(a.id) as account_count
@@ -3005,17 +4191,17 @@ class DatabaseService {
         );
     }
 
-    /** Lấy proxy theo id */
+    /** Gets a proxy by id */
     public getProxyById(id: number): any | null {
         return this.queryOne<any>('SELECT * FROM proxies WHERE id = ?', [id]) || null;
     }
 
-    /** Gắn/gỡ proxy cho tài khoản */
+    /** Attaches / detaches a proxy for an account */
     public setAccountProxy(zaloId: string, proxyId: number | null): void {
         this.run('UPDATE accounts SET proxy_id = ? WHERE zalo_id = ?', [proxyId, zaloId]);
     }
 
-    /** Lấy proxy đang gắn với tài khoản (null nếu không có) */
+    /** Gets the proxy attached to the account (null if none) */
     public getAccountProxy(zaloId: string): any | null {
         return this.queryOne<any>(
             `SELECT p.* FROM proxies p
@@ -3025,7 +4211,8 @@ class DatabaseService {
         ) || null;
     }
 
-    private decryptCookies(encrypted: string): string {
+    /** Decrypts accounts.cookies read directly with SQL (getAccounts already decrypts). */
+    public decryptCookies(encrypted: string): string {
         // Fast-path: empty → nothing to decrypt (e.g., Facebook accounts in unified table)
         if (!encrypted) return encrypted;
         // Fast-path: already plain JSON (saved before encryption was added, or safeStorage was unavailable)
@@ -3075,91 +4262,311 @@ class DatabaseService {
     public async saveMessage(ownerZaloId: string, rawMessage: any): Promise<void> {
         if (!this.initialized) return;
         try {
-            const isGroup = rawMessage.type === 1;
-
-            // zca-js đã tính sẵn isSelf và threadId đúng:
-            // - isSelf = true khi uidFrom == "0" (mình gửi, selfListen)
-            // - threadId = data.idTo (nếu mình gửi) hoặc data.uidFrom (nhận từ người khác)
+            // zca-js has already computed isSelf and threadId correctly:
+            // - isSelf = true when uidFrom == "0" (sent by me, selfListen)
+            // - threadId = data.idTo (if I sent it) or data.uidFrom (received from someone else)
             const isSent: boolean = rawMessage.isSelf === true;
             const threadId: string = rawMessage.threadId || '';
 
-            // DEBUG: log toàn bộ raw fields để phát hiện lỗi
+            // DEBUG: log all raw fields to detect errors
             Logger.log(`[DB.saveMessage] 📩 raw: isSelf=${rawMessage.isSelf} | type=${rawMessage.type} | threadId="${rawMessage.threadId}" | computed isSent=${isSent} | computed threadId="${threadId}" | data.uidFrom="${rawMessage.data?.uidFrom}" | data.idTo="${rawMessage.data?.idTo}" | data.msgId="${rawMessage.data?.msgId}" | top_keys=[${Object.keys(rawMessage).join(',')}]`);
 
-            // Guard: bỏ qua nếu threadId không hợp lệ
-            if (!threadId || threadId === 'undefined') {
+            const row = this.buildZaloMessageRow(ownerZaloId, rawMessage);
+            // Guard: skip if threadId is invalid
+            if (!row) {
                 Logger.warn(`[DB.saveMessage] ⚠️ SKIPPED - invalid threadId="${threadId}". rawMessage.isSelf=${rawMessage.isSelf}, rawMessage.threadId=${rawMessage.threadId}. Có thể main process chưa được rebuild với code mới!`);
                 return;
             }
 
-            const contentRaw = rawMessage.data?.content;
-            // typeof null === 'object' trong JS - check null/undefined trước khi check typeof object
-            const content = contentRaw == null
-                ? String(rawMessage.data?.message || '')
-                : typeof contentRaw === 'object'
-                    ? JSON.stringify(contentRaw)
-                    : String(contentRaw || rawMessage.data?.message || '');
-
-            // Tất cả metadata nằm trong rawMessage.data (không có ở top-level)
-            const msgId = rawMessage.data?.msgId || String(Date.now());
-            const cliMsgId = rawMessage.data?.cliMsgId || null;
-            const uidFrom = rawMessage.data?.uidFrom || ownerZaloId;
-            const msgType = rawMessage.data?.msgType || 'text';
-            // data.ts là string timestamp ms từ server
-            const timestamp = parseInt(rawMessage.data?.ts) || Date.now();
-
-            // Trích dẫn (quote) - lưu nếu có
-            let quoteData: string | null = null;
-            const rawQuote = rawMessage.data?.quote;
-            if (rawQuote && rawQuote.globalMsgId) {
-                const quoteImageUrl = this.extractImageUrlFromQuote(rawQuote);
-                // TQuote không có msgType - chỉ có cliMsgType (number), cần convert sang string
-                const quoteMsgType = DatabaseService.clientMsgTypeToMsgType(rawQuote.cliMsgType ?? 0);
-                quoteData = JSON.stringify({
-                    msg: rawQuote.msg ?? '',
-                    fromD: rawQuote.fromD || '',
-                    attach: rawQuote.attach ?? '',
-                    msgType: quoteMsgType,
-                    msgId: String(rawQuote.globalMsgId),
-                    cliMsgId: String(rawQuote.cliMsgId ?? ''),
-                    ownerId: String(rawQuote.ownerId ?? ''),
-                    imageUrl: quoteImageUrl,
-                });
+            // This message was synced from the phone earlier with a temporary id (mb_/cli_: the phone has no real id for a message
+            // sent from another device) → change that row to the real id instead of adding a second copy
+            if (!this.upgradeSyntheticZaloRow(ownerZaloId, row)) {
+                this.run(
+                    `INSERT OR IGNORE INTO messages
+                     (msg_id, cli_msg_id, owner_zalo_id, thread_id, thread_type, sender_id, content, msg_type, timestamp, is_sent, attachments, local_paths, status, quote_data)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                    row.params
+                );
             }
-
-            this.run(
-                `INSERT OR IGNORE INTO messages
-                 (msg_id, cli_msg_id, owner_zalo_id, thread_id, thread_type, sender_id, content, msg_type, timestamp, is_sent, attachments, local_paths, status, quote_data)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-                [
-                    msgId,
-                    cliMsgId,
-                    ownerZaloId,
-                    threadId,
-                    isGroup ? 1 : 0,
-                    String(uidFrom),
-                    content,
-                    msgType,
-                    timestamp,
-                    isSent ? 1 : 0,
-                    JSON.stringify(rawMessage.data?.attachments || []),
-                    '{}',
-                    'received',
-                    quoteData,
-                ]
-            );
+            // Zalo message with an auto-delete time (ms) → saved to show the countdown; Deplao does not delete messages by TTL
+            const ttl = Number(rawMessage?.data?.ttl) || 0;
+            if (ttl > 0) this.setMessageTtl(ownerZaloId, String(row.params[0]), ttl);
 
             this.updateContactLastMessage(
-                ownerZaloId, threadId,
-                isGroup ? 1 : 0,
-                content,
-                msgType,
-                timestamp,
-                !isSent
+                ownerZaloId, row.threadId,
+                row.isGroup ? 1 : 0,
+                row.content,
+                row.msgType,
+                row.timestamp,
+                !row.isSent
             );
         } catch (err: any) {
             Logger.error(`[DatabaseService] saveMessage error: ${err.message}`);
         }
+    }
+
+    /**
+     * Maps 1 zca-js message (UserMessage/GroupMessage) → the INSERT parameters of the messages table.
+     * Shared by saveMessage (realtime) and saveHistoryMessagesBulk (sync from phone).
+     * Returns null if threadId is invalid.
+     */
+    private buildZaloMessageRow(ownerZaloId: string, rawMessage: any): {
+        threadId: string; isGroup: boolean; isSent: boolean;
+        content: string; msgType: string; timestamp: number; params: any[];
+    } | null {
+        const isGroup = rawMessage.type === 1;
+        const isSent: boolean = rawMessage.isSelf === true;
+        const threadId: string = rawMessage.threadId || '';
+        if (!threadId || threadId === 'undefined') return null;
+
+        // JPEG XL image (newer Zalo phone builds) → save the URL of the JPG version (already done in EventBroadcaster for realtime messages;
+        // here to cover messages synced from the phone / direct save paths too).
+        const contentRaw = normalizeZaloPhotoContent(rawMessage.data?.content);
+        // typeof null === 'object' in JS - check null/undefined before checking typeof object
+        const content = contentRaw == null
+            ? String(rawMessage.data?.message || '')
+            : typeof contentRaw === 'object'
+                ? JSON.stringify(contentRaw)
+                : String(contentRaw || rawMessage.data?.message || '');
+
+        // All metadata is in rawMessage.data (not at the top level)
+        const msgId = rawMessage.data?.msgId || String(Date.now());
+        const cliMsgId = rawMessage.data?.cliMsgId || null;
+        const uidFrom = rawMessage.data?.uidFrom || ownerZaloId;
+        const msgType = rawMessage.data?.msgType || 'text';
+        // data.ts is the timestamp string in ms from the server
+        const timestamp = parseInt(rawMessage.data?.ts) || Date.now();
+
+        // Quote - saved if present
+        let quoteData: string | null = null;
+        const rawQuote = rawMessage.data?.quote;
+        if (rawQuote && rawQuote.globalMsgId) {
+            const quoteImageUrl = toZaloJpgUrl(this.extractImageUrlFromQuote(rawQuote));
+            // TQuote has no msgType - only cliMsgType (number), needs converting to a string
+            const quoteMsgType = DatabaseService.clientMsgTypeToMsgType(rawQuote.cliMsgType ?? 0);
+            quoteData = JSON.stringify({
+                msg: rawQuote.msg ?? '',
+                fromD: rawQuote.fromD || '',
+                attach: normalizeZaloPhotoContent(rawQuote.attach ?? ''),
+                msgType: quoteMsgType,
+                msgId: String(rawQuote.globalMsgId),
+                cliMsgId: String(rawQuote.cliMsgId ?? ''),
+                ownerId: String(rawQuote.ownerId ?? ''),
+                imageUrl: quoteImageUrl,
+            });
+        }
+
+        const rawAttachments = Array.isArray(rawMessage.data?.attachments)
+            ? rawMessage.data.attachments
+            : [];
+        const rawMentions = Array.isArray(rawMessage.data?.mentions)
+            ? rawMessage.data.mentions
+            : [];
+        // Zalo supplies authoritative uid/position/length data for group
+        // mentions. Keep it with the message so every bubble type can use
+        // the same renderer instead of guessing from visible names.
+        const mentionAttachments = rawMentions
+            .map((mention: any) => ({
+                type: 'zalo_mention',
+                offset: Math.max(0, Number(mention?.pos || 0)),
+                length: Math.max(0, Number(mention?.len || 0)),
+                user_id: String(mention?.uid || ''),
+                kind: String(mention?.uid || '') === '-1' || Number(mention?.type) === 1 ? 'all' : 'user',
+            }))
+            .filter((mention: any) => mention.user_id && mention.length > 0);
+
+        return {
+            threadId, isGroup, isSent, content, msgType, timestamp,
+            params: [
+                msgId,
+                cliMsgId,
+                ownerZaloId,
+                threadId,
+                isGroup ? 1 : 0,
+                String(uidFrom),
+                content,
+                msgType,
+                timestamp,
+                isSent ? 1 : 0,
+                JSON.stringify([...rawAttachments, ...mentionAttachments]),
+                '{}',
+                'received',
+                quoteData,
+            ],
+        };
+    }
+
+    /** Temporary id of a Zalo message without a real id: `mb_<cliMsgId>` (synced from phone), `cli_<cliMsgId>` (old imported copy). */
+    public static isSyntheticZaloMsgId(msgId: unknown): boolean {
+        return /^(mb|cli)_/.test(String(msgId || ''));
+    }
+
+    /**
+     * The same Zalo message = same account + conversation + sender + cliMsgId (the sender's id, in milliseconds). The phone
+     * does not store a real id (GlbMsgId = 0) for messages I sent from another device (Deplao / Zalo PC) → the synced copy carries the temporary id `mb_…`
+     * and before this was added as a second copy (a customer reported: syncing today's messages duplicated the sent messages).
+     */
+    private findZaloRowByCli(
+        ownerZaloId: string, threadId: string, senderId: string, cliMsgId: unknown,
+    ): { id: number; msg_id: string; content: string } | undefined {
+        const cli = String(cliMsgId || '');
+        if (!cli) return undefined;
+        // Called for every incoming Zalo message → statement prepared once per DB connection (db changes when viewing the Boss DB / a workspace).
+        // Filter only by (owner, cli_msg_id) so SQLite always uses idx_messages_cli (a few rows); adding thread_id to the WHERE sometimes makes
+        // it pick idx_messages_thread_cursor and scan the whole conversation history (measured on the real DB: tens of seconds per query)
+        let stmt = zaloCliLookupStatements.get(conn());
+        if (!stmt) {
+            stmt = conn().prepare(
+                `SELECT id, msg_id, thread_id, sender_id, content, COALESCE(channel, 'zalo') AS channel FROM messages
+                  WHERE owner_zalo_id = ? AND cli_msg_id = ?`
+            );
+            zaloCliLookupStatements.set(conn(), stmt);
+        }
+        const rows = stmt.all(ownerZaloId, cli) as Array<{ id: number; msg_id: string; thread_id: string; sender_id: string; content: string; channel: string }>;
+        const hit = rows.find(r => r.thread_id === threadId && String(r.sender_id) === senderId && r.channel === 'zalo');
+        return hit ? { id: hit.id, msg_id: String(hit.msg_id), content: String(hit.content ?? '') } : undefined;
+    }
+
+    /**
+     * Zalo sometimes delivers a message twice with different ids: same sender + cliMsgId + content, mostly group messages (real DB:
+     * 2.723 pairs, 22/10/2026) → true to drop the later copy (not saved, not shown, no workflow run). Only messages with a real id are checked;
+     * different content is still a different message.
+     */
+    public isDuplicateZaloDelivery(ownerZaloId: string, rawMessage: any): boolean {
+        if (!this.initialized) return false;
+        const row = this.buildZaloMessageRow(ownerZaloId, rawMessage);
+        const msgId = String(row?.params[0] || '');
+        if (!row || !rawMessage?.data?.msgId || DatabaseService.isSyntheticZaloMsgId(msgId)) return false;
+        const existing = this.findZaloRowByCli(ownerZaloId, row.threadId, String(row.params[5] || ''), row.params[1]);
+        return !!existing
+            && existing.msg_id !== msgId
+            && !DatabaseService.isSyntheticZaloMsgId(existing.msg_id)
+            && existing.content === row.content;
+    }
+
+    /**
+     * A message with a real id matches a temporary-id row of the same message → change that row to the real id + the server time (keeps the content, the downloaded media,
+     * the read flag…). Returns true when handled (no new row inserted).
+     */
+    private upgradeSyntheticZaloRow(
+        ownerZaloId: string,
+        row: { threadId: string; timestamp: number; params: any[] },
+    ): boolean {
+        const msgId = String(row.params[0] || '');
+        if (!msgId || DatabaseService.isSyntheticZaloMsgId(msgId)) return false;
+        const existing = this.findZaloRowByCli(ownerZaloId, row.threadId, String(row.params[5] || ''), row.params[1]);
+        if (!existing || existing.msg_id === msgId || !DatabaseService.isSyntheticZaloMsgId(existing.msg_id)) return false;
+        try {
+            conn().prepare('UPDATE messages SET msg_id = ?, timestamp = ? WHERE id = ?').run(msgId, row.timestamp, existing.id);
+        } catch (err: any) {
+            // The row with the real id already exists (UNIQUE) → INSERT OR IGNORE skips it as before
+            Logger.warn(`[DatabaseService] Đổi id tạm ${existing.msg_id} → ${msgId} lỗi: ${err?.message}`);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Saves a batch of history messages (sync from phone) in 1 transaction.
+     * Columns mapped exactly as saveMessage, but does NOT increase unread and only updates the conversation preview
+     * with the newest message just added (updateContactLastMessage keeps the preview by itself if the DB already has a newer message).
+     * `isRecalled` (message unsent on the phone) → is_recalled = 1.
+     */
+    public saveHistoryMessagesBulk(ownerZaloId: string, messages: any[]): { inserted: number; ignored: number; threads: string[] } {
+        if (!this.initialized || messages.length === 0) return { inserted: 0, ignored: 0, threads: [] };
+        const insert = conn().prepare(
+            `INSERT OR IGNORE INTO messages
+             (msg_id, cli_msg_id, owner_zalo_id, thread_id, thread_type, sender_id, content, msg_type, timestamp, is_sent, attachments, local_paths, status, quote_data, is_recalled)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        );
+        let inserted = 0;
+        let ignored = 0;
+        const touched = new Set<string>();
+        const latest = new Map<string, NonNullable<ReturnType<DatabaseService['buildZaloMessageRow']>>>();
+
+        conn().transaction(() => {
+            for (const message of messages) {
+                let row: ReturnType<DatabaseService['buildZaloMessageRow']> = null;
+                try {
+                    row = this.buildZaloMessageRow(ownerZaloId, message);
+                } catch (err: any) {
+                    Logger.warn(`[DatabaseService] saveHistoryMessagesBulk: bỏ 1 tin lỗi (${err?.message})`);
+                }
+                if (!row) {
+                    ignored++;
+                    continue;
+                }
+                // This message already exists (same sender + cliMsgId) under another id, usually a message I sent: the phone only has the temporary id
+                // mb_… while the DB has the real id from when it was sent → keep the existing row (no duplicate); an old row with a temporary id that now has a real id → upgrade it
+                const sameMessage = this.findZaloRowByCli(ownerZaloId, row.threadId, String(row.params[5] || ''), row.params[1]);
+                if (sameMessage && sameMessage.msg_id !== String(row.params[0])) {
+                    this.upgradeSyntheticZaloRow(ownerZaloId, row);
+                    ignored++;
+                    continue;
+                }
+                const isRecalled = message.isRecalled === true;
+                if (insert.run(...row.params, isRecalled ? 1 : 0).changes === 0) {
+                    ignored++;
+                    continue;
+                }
+                inserted++;
+                touched.add(row.threadId);
+                const ttl = Number(message?.data?.ttl) || 0;
+                if (ttl > 0) this.setMessageTtl(ownerZaloId, String(row.params[0]), ttl);
+                const prev = latest.get(row.threadId);
+                if (!isRecalled && (!prev || row.timestamp >= prev.timestamp)) latest.set(row.threadId, row);
+            }
+            for (const row of latest.values()) {
+                this.updateContactLastMessage(
+                    ownerZaloId, row.threadId, row.isGroup ? 1 : 0,
+                    row.content, row.msgType, row.timestamp, false,
+                );
+            }
+        })();
+        return { inserted, ignored, threads: Array.from(touched) };
+    }
+
+    // ─── Mobile ID (plain) ↔ web ID (noise) mapping: used for sync from phone ──
+
+    public getPlainIdMappings(ownerZaloId: string, kind: 'user' | 'group'): Map<string, string> {
+        if (!this.initialized) return new Map();
+        this.ensurePlainIdMapTable();
+        const rows = this.query<{ plain_id: string; noise_id: string }>(
+            `SELECT plain_id, noise_id FROM zalo_plain_id_map WHERE owner_zalo_id = ? AND kind = ?`,
+            [ownerZaloId, kind]
+        );
+        return new Map(rows.map(r => [r.plain_id, r.noise_id]));
+    }
+
+    public savePlainIdMappings(ownerZaloId: string, kind: 'user' | 'group', pairs: Array<[string, string]>): void {
+        if (!this.initialized || pairs.length === 0) return;
+        this.ensurePlainIdMapTable();
+        const stmt = conn().prepare(
+            `INSERT INTO zalo_plain_id_map (owner_zalo_id, kind, plain_id, noise_id, updated_at)
+             VALUES (?,?,?,?,?)
+             ON CONFLICT(owner_zalo_id, kind, plain_id) DO UPDATE SET noise_id = excluded.noise_id, updated_at = excluded.updated_at`
+        );
+        const now = Date.now();
+        conn().transaction(() => {
+            for (const [plainId, noiseId] of pairs) stmt.run(ownerZaloId, kind, plainId, noiseId, now);
+        })();
+    }
+
+    /** Filters the contact_ids that have no real name yet (empty display_name or still the ID itself). */
+    public getContactIdsWithoutProfile(ownerZaloId: string, contactIds: string[]): string[] {
+        if (!this.initialized || contactIds.length === 0) return [];
+        const result: string[] = [];
+        for (let i = 0; i < contactIds.length; i += 500) {
+            const chunk = contactIds.slice(i, i + 500);
+            const rows = this.query<{ contact_id: string }>(
+                `SELECT contact_id FROM contacts
+                 WHERE owner_zalo_id = ? AND contact_id IN (${chunk.map(() => '?').join(',')})
+                   AND (display_name IS NULL OR display_name = '' OR display_name = contact_id)`,
+                [ownerZaloId, ...chunk]
+            );
+            for (const r of rows) result.push(r.contact_id);
+        }
+        return result;
     }
 
     /** Mark a message as handled by a specific employee */
@@ -3179,16 +4586,23 @@ class DatabaseService {
     public setMessageHandledByEmployeeFlexible(ownerZaloId: string, msgId: string, employeeId: string): void {
         if (!this.initialized || !msgId || !employeeId) return;
         try {
+            // OR `(msg_id = ? OR cli_msg_id = ?)` disables the index → scans all messages.
+            // Split into 2 UPDATEs by index (equivalent: a row matching both ids is only written twice
+            // with the same value, harmless).
             this.run(
-                `UPDATE messages SET handled_by_employee = ? WHERE owner_zalo_id = ? AND (msg_id = ? OR cli_msg_id = ?)`,
-                [employeeId, ownerZaloId, msgId, msgId]
+                `UPDATE messages SET handled_by_employee = ? WHERE owner_zalo_id = ? AND msg_id = ?`,
+                [employeeId, ownerZaloId, msgId]
+            );
+            this.run(
+                `UPDATE messages SET handled_by_employee = ? WHERE owner_zalo_id = ? AND cli_msg_id = ?`,
+                [employeeId, ownerZaloId, msgId]
             );
         } catch (err: any) {
             Logger.warn(`[DatabaseService] setMessageHandledByEmployeeFlexible error: ${err.message}`);
         }
     }
 
-    /** Lưu tin nhắn hệ thống (sự kiện nhóm) vào DB */
+    /** Saves a system message (group event) to the DB */
     public saveSystemMessage(ownerZaloId: string, threadId: string, msgId: string, content: string, timestamp: number, updateMembers?: Array<{id: string; dName?: string; avatar?: string; avatar_25?: string}>): void {
         if (!this.initialized) return;
         try {
@@ -3207,6 +4621,15 @@ class DatabaseService {
     }
 
     public getMessages(ownerZaloId: string, threadId: string, limit = 50, offset = 0, before?: number, topicId?: string): Message[] {
+        return this.runReadPlan(this.getMessagesPlan(ownerZaloId, threadId, limit, offset, before, topicId));
+    }
+
+    /** getMessages with the SELECT running in the read worker: opening / scrolling a conversation does not block the main thread (same result). */
+    public getMessagesAsync(ownerZaloId: string, threadId: string, limit = 50, offset = 0, before?: number, topicId?: string): Promise<Message[]> {
+        return this.runReadPlanAsync(this.getMessagesPlan(ownerZaloId, threadId, limit, offset, before, topicId));
+    }
+
+    private *getMessagesPlan(ownerZaloId: string, threadId: string, limit: number, offset: number, before?: number, topicId?: string): ReadPlan<Message[]> {
         if (!this.initialized) return [];
         // Telegram General has UI topic ID "1", but its messages do not carry
         // a forum top_msg_id. Persist them as NULL and expose them through the
@@ -3216,39 +4639,74 @@ class DatabaseService {
             ? ` AND (topic_id IS NULL OR topic_id = '' OR topic_id = '1')`
             : topicId ? ' AND topic_id = ?' : '';
         const topicParams = topicId && !isTelegramGeneralTopic ? [topicId] : [];
+        // One topic: `+msg_id` (same value, same order) so SQLite uses idx_messages_topic and only sorts the messages that tie on the timestamp.
+        // Writing `msg_id DESC` makes it pick idx_messages_thread_cursor (no sort) and filter topic_id over the whole group history, measured on a real DB:
+        // 250-600 ms per open / scroll of a forum topic in a 75k-message group, now ~0,3 ms.
+        const orderBy = topicParams.length ? 'timestamp DESC, +msg_id DESC' : 'timestamp DESC, msg_id DESC';
         if (before && before > 0) {
             // Use <= instead of < to handle messages with same timestamp.
             // prependMessages() deduplicates by msg_id, so duplicates are safe.
-            const msgs = this.query<Message>(
-                `SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ?${topicFilter} AND timestamp <= ? ORDER BY timestamp DESC, msg_id DESC LIMIT ?`,
+            const msgs: Message[] = yield readAll(
+                `SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ?${topicFilter} AND timestamp <= ? ORDER BY ${orderBy} LIMIT ?`,
                 [ownerZaloId, threadId, ...topicParams, before, limit]
             );
+            if (msgs.length < limit && !topicId) return yield* this.withUpgradedGroupHistory(ownerZaloId, threadId, msgs, limit, before);
             return msgs;
         }
-        const msgs = this.query<Message>(
-            `SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ?${topicFilter} ORDER BY timestamp DESC LIMIT ? OFFSET ?`,
+        const msgs: Message[] = yield readAll(
+            // Same timestamp (Telegram only has seconds) → the later id = the later message, like the cursor query above (same index)
+            `SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ?${topicFilter} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
             [ownerZaloId, threadId, ...topicParams, limit, offset]
         );
+        if (msgs.length < limit && !topicId && offset === 0) return yield* this.withUpgradedGroupHistory(ownerZaloId, threadId, msgs, limit);
         if (msgs.length === 0) {
             Logger.log(`[DB:getMessages] No messages found for owner=${ownerZaloId} thread=${threadId}`);
         }
         return msgs;
     }
 
-    /** Lấy tin nhắn xung quanh 1 timestamp - dùng khi cần scroll đến tin nhắn cũ ngoài trang hiện tại */
+    /**
+     * Telegram supergroup upgraded from a basic group: past its first message the page goes on with the old group's messages (still
+     * under the old thread id, so actions on them reach the right chat), like Telegram shows them. The old group's copy of the upgrade
+     * notice is left out (the supergroup has its own).
+     */
+    private *withUpgradedGroupHistory(ownerZaloId: string, threadId: string, msgs: Message[], limit: number, before?: number): ReadPlan<Message[]> {
+        if (!/^-100\d+$/.test(String(threadId || '')) || !this.hasColumn('contacts', 'telegram_migrated_from')) return msgs;
+        const oldId = this.getTelegramUpgradedFrom(ownerZaloId, threadId);
+        if (!oldId) return msgs;
+        const first: Array<{ ts: number | null }> = yield readAll(
+            `SELECT MIN(timestamp) AS ts FROM messages WHERE owner_zalo_id = ? AND thread_id = ?`, [ownerZaloId, threadId]);
+        const supergroupStart = Number(first[0]?.ts) || Number.MAX_SAFE_INTEGER;
+        const upTo = Math.min(before && before > 0 ? before : Number.MAX_SAFE_INTEGER, supergroupStart - 1);
+        const older: Message[] = yield readAll(
+            `SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ? AND timestamp <= ? ORDER BY timestamp DESC, msg_id DESC LIMIT ?`,
+            [ownerZaloId, oldId, upTo, limit - msgs.length]);
+        return older.length ? [...msgs, ...older] : msgs;
+    }
+
+    /** Gets messages around 1 timestamp - used when you need to scroll to an old message outside the current page */
     public getMessagesAround(ownerZaloId: string, threadId: string, timestamp: number, limit = 50): Message[] {
+        return this.runReadPlan(this.getMessagesAroundPlan(ownerZaloId, threadId, timestamp, limit));
+    }
+
+    /** getMessagesAround in the read worker (jump to an old message). */
+    public getMessagesAroundAsync(ownerZaloId: string, threadId: string, timestamp: number, limit = 50): Promise<Message[]> {
+        return this.runReadPlanAsync(this.getMessagesAroundPlan(ownerZaloId, threadId, timestamp, limit));
+    }
+
+    private *getMessagesAroundPlan(ownerZaloId: string, threadId: string, timestamp: number, limit: number): ReadPlan<Message[]> {
         if (!this.initialized) return [];
         const half = Math.floor(limit / 2);
-        // Lấy half tin nhắn CŨ hơn hoặc bằng timestamp + half tin nhắn MỚI hơn timestamp
-        const older = this.query<Message>(
+        // Gets half of the messages OLDER than or equal to the timestamp + half of the messages NEWER than the timestamp
+        const older: Message[] = yield readAll(
             'SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT ?',
             [ownerZaloId, threadId, timestamp, half]
         );
-        const newer = this.query<Message>(
+        const newer: Message[] = yield readAll(
             'SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ? AND timestamp > ? ORDER BY timestamp ASC LIMIT ?',
             [ownerZaloId, threadId, timestamp, half]
         );
-        // Merge + sort ASC theo timestamp, trả về theo thứ tự cũ → mới
+        // Merge + sort ASC by timestamp, returned in old → new order
         const combined = [...older, ...newer];
         // Dedup by msg_id (in case timestamp overlap)
         const seen = new Set<string>();
@@ -3261,54 +4719,75 @@ class DatabaseService {
         return deduped;
     }
 
-    /** Lấy tất cả file đính kèm trong một thread - dùng cho tab File */
+    /** Gets all file attachments in a thread - used for the File tab (pictures sent as files are with the photos: mediaMessagesQuery) */
     public getFileMessages(ownerZaloId: string, threadId: string, limit = 50, offset = 0): Message[] {
+        return this.runReadPlan(this.getFileMessagesPlan(ownerZaloId, threadId, limit, offset));
+    }
+
+    /** getFileMessages in the read worker (File tab). */
+    public getFileMessagesAsync(ownerZaloId: string, threadId: string, limit = 50, offset = 0): Promise<Message[]> {
+        return this.runReadPlanAsync(this.getFileMessagesPlan(ownerZaloId, threadId, limit, offset));
+    }
+
+    private *getFileMessagesPlan(ownerZaloId: string, threadId: string, limit: number, offset: number): ReadPlan<Message[]> {
         if (!this.initialized) return [];
-        return this.query<Message>(
+        return yield readAll(
             `SELECT msg_id, owner_zalo_id, thread_id, sender_id, content, msg_type, timestamp, local_paths, attachments, channel
              FROM messages
              WHERE owner_zalo_id = ? AND thread_id = ?
-               AND (
-                 msg_type IN ('share.file', 'file', 'share.link')
-                 OR (content LIKE '%"title"%' AND content LIKE '%"href"%' AND content LIKE '%"fileExt"%')
-                 OR (channel = 'facebook' AND msg_type = 'file' AND attachments IS NOT NULL AND attachments != '[]' AND attachments != '')
-               )
+               AND ${FILE_MESSAGE_FILTER}
              ORDER BY timestamp DESC
              LIMIT ? OFFSET ?`,
             [ownerZaloId, threadId, limit, offset]
         );
     }
-    public getMediaMessages(ownerZaloId: string, threadId: string, limit = 50, offset = 0): Message[] {
+    /**
+     * Photos / videos of a conversation, newest → oldest.
+     * - No `cursor`: LIMIT/OFFSET pages as before (Photo/Video panel, Public API): the SQL and the order stay the same.
+     * - With `cursor` (the image viewer's gallery): keyset pages by (timestamp, msg_id) on
+     *   idx_messages_thread_cursor: no temp B-tree, the cost follows the page, not the OFFSET.
+     *   See mediaMessagesQuery.ts.
+     */
+    public getMediaMessages(ownerZaloId: string, threadId: string, limit = 50, offset = 0, cursor?: MediaCursor | null): Message[] {
+        return this.runReadPlan(this.getMediaMessagesPlan(ownerZaloId, threadId, limit, offset, cursor));
+    }
+
+    /** getMediaMessages in the read worker (Photo/Video panel, the image viewer's gallery). */
+    public getMediaMessagesAsync(ownerZaloId: string, threadId: string, limit = 50, offset = 0, cursor?: MediaCursor | null): Promise<Message[]> {
+        return this.runReadPlanAsync(this.getMediaMessagesPlan(ownerZaloId, threadId, limit, offset, cursor));
+    }
+
+    private *getMediaMessagesPlan(ownerZaloId: string, threadId: string, limit: number, offset: number, cursor?: MediaCursor | null): ReadPlan<Message[]> {
         if (!this.initialized) return [];
-        return this.query<Message>(
-            `SELECT msg_id, owner_zalo_id, thread_id, sender_id, content, msg_type, timestamp, local_paths, attachments, channel
+        if (cursor && (cursor.beforeTs !== undefined || cursor.afterTs !== undefined)) {
+            const page = buildMediaCursorQuery(ownerZaloId, threadId, cursor, limit);
+            const rows: Message[] = yield readAll(page.sql, page.params);
+            return page.ascending ? rows.reverse() : rows;
+        }
+        return yield readAll(
+            `SELECT ${MEDIA_MESSAGE_COLUMNS}
              FROM messages
              WHERE owner_zalo_id = ? AND thread_id = ?
-               AND (
-                 (
-                   msg_type NOT IN ('share.file', 'share.link', 'file', 'chat.recommended', 'chat.recommend',
-                                    'webchat', 'text', 'group.poll', 'chat.sticker',
-                                    'system.msg', 'notify.unread', 'chat.voice.msg', 'chat.gif')
-                   AND (
-                     msg_type IN ('photo', 'image', 'chat.photo', 'chat.video.msg')
-                     OR (local_paths IS NOT NULL AND local_paths != '{}' AND local_paths != '' AND local_paths != 'null'
-                         AND msg_type NOT IN ('share.file','share.link','file'))
-                     OR content LIKE '%"rawUrl"%'
-                   )
-                 )
-                 OR (channel = 'facebook' AND msg_type IN ('image', 'photo', 'video', 'sticker', 'animated_image')
-                     AND attachments IS NOT NULL AND attachments != '[]' AND attachments != '')
-               )
+               AND ${MEDIA_MESSAGE_FILTER}
              ORDER BY timestamp DESC
              LIMIT ? OFFSET ?`,
             [ownerZaloId, threadId, limit, offset]
         );
     }
 
-    /** Lấy tất cả ảnh đã lưu trong folder media cho một tài khoản (tất cả threads) */
+    /** Gets all images saved in the media folder for an account (all threads) */
     public getAllLocalMediaMessages(ownerZaloId: string): Message[] {
+        return this.runReadPlan(this.getAllLocalMediaMessagesPlan(ownerZaloId));
+    }
+
+    /** getAllLocalMediaMessages in the read worker. */
+    public getAllLocalMediaMessagesAsync(ownerZaloId: string): Promise<Message[]> {
+        return this.runReadPlanAsync(this.getAllLocalMediaMessagesPlan(ownerZaloId));
+    }
+
+    private *getAllLocalMediaMessagesPlan(ownerZaloId: string): ReadPlan<Message[]> {
         if (!this.initialized) return [];
-        return this.query<Message>(
+        return yield readAll(
             `SELECT msg_id, owner_zalo_id, thread_id, sender_id, content, msg_type, timestamp, local_paths
              FROM messages
              WHERE owner_zalo_id = ?
@@ -3319,38 +4798,110 @@ class DatabaseService {
         );
     }
 
-    public searchMessages(ownerZaloId: string, query: string): Message[] {
-        if (!this.initialized) return [];
+    /** One page of the messages of `ownerZaloId` matching `query` (employee REST, Public API). `opts` = searchMessagesPage options. */
+    public searchMessages(ownerZaloId: string, query: string, opts: Partial<Omit<MessageSearchOptions, 'query'>> = {}): Message[] {
+        return this.searchMessagesPage({ ...opts, ownerIds: opts.ownerIds?.length ? opts.ownerIds : [ownerZaloId], query }).rows;
+    }
 
-        // Try FTS5 first (nhanh hơn ~10-50x)
-        try {
-            const ftsExists = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='messages_fts'`);
-            if (ftsExists.length > 0) {
-                // Sanitize FTS5 query
-                const sanitized = query.replace(/['"]/g, '').trim();
-                if (sanitized.length > 0) {
-                    const ftsResults = this.query<any>(
-                        `SELECT m.* FROM messages m
-                         JOIN messages_fts fts ON m.rowid = fts.rowid
-                         WHERE messages_fts MATCH ?
-                         AND m.owner_zalo_id = ?
-                         ORDER BY m.timestamp DESC LIMIT 100`,
-                        [sanitized, ownerZaloId]
-                    );
-                    if (ftsResults.length > 0) {
-                        return ftsResults;
-                    }
+    /** searchMessages in the read worker. */
+    public async searchMessagesAsync(ownerZaloId: string, query: string): Promise<Message[]> {
+        return (await this.searchMessagesPageAsync({ ownerIds: [ownerZaloId], query })).rows;
+    }
+
+    public searchMessagesPage(opts: MessageSearchOptions): MessageSearchPage {
+        return this.runReadPlan(this.searchMessagesPagePlan(opts));
+    }
+
+    /** searchMessagesPage in the read worker (the search box of the conversation list and of the chat window). */
+    public searchMessagesPageAsync(opts: MessageSearchOptions): Promise<MessageSearchPage> {
+        return this.runReadPlanAsync(this.searchMessagesPagePlan(opts));
+    }
+
+    /**
+     * Message search: FTS5 prefix match on the searchable text (shared/chat/messageSearch), accent-insensitive, newest first.
+     *  - Up to MESSAGE_SEARCH_FULL_SORT_MAX matches (all accounts): every match is sorted by time, so paging shows all of them.
+     *  - A very common word: only its MESSAGE_SEARCH_FTS_CANDIDATES newest rows by rowid are sorted (sorting 300k rows blocked
+     *    the read worker for ~0.6 s).
+     *  - FTS finds nothing in these accounts (a piece inside a word, "freeship" for "ship", an emoji): LIKE on the
+     *    MESSAGE_SEARCH_RECENT_SCAN newest messages of each account, never the whole table (≈ 30 s on a real DB).
+     */
+    private *searchMessagesPagePlan(opts: MessageSearchOptions): ReadPlan<MessageSearchPage> {
+        const empty: MessageSearchPage = { rows: [], hasMore: false, indexingPercent: null };
+        if (!this.initialized) return empty;
+        const text = String(opts.query ?? '').trim();
+        const owners = analyticsAccountIds(opts.ownerIds);
+        if (!text || owners.length === 0) return empty;
+        const limit = Math.min(MESSAGE_SEARCH_MAX_PAGE, Math.max(1, Math.floor(Number(opts.limit) || MESSAGE_SEARCH_LIMIT)));
+        const offset = Math.min(MESSAGE_SEARCH_FTS_CANDIDATES, Math.max(0, Math.floor(Number(opts.offset) || 0)));
+        const threadId = opts.threadId ? String(opts.threadId) : '';
+        const scopeParams = threadId ? [...owners, threadId] : owners;
+        const indexingPercent: number | null = yield* this.messageSearchIndexingPlan();
+        const page = (rows: any[]): MessageSearchPage => ({ rows: rows.slice(0, limit), hasMore: rows.length > limit, indexingPercent });
+
+        const ftsQuery = buildMessageFtsQuery(text);
+        if (ftsQuery && (yield* this.hasMessagesFtsPlan())) {
+            const counted: any = yield readOne('SELECT count(*) AS n FROM messages_fts WHERE messages_fts MATCH ?', [ftsQuery]);
+            const matches = Number(counted?.n) || 0;
+            if (matches > 0) {
+                const scope = `${sqlAccountFilter('m.owner_zalo_id', owners)}${threadId ? ' AND m.thread_id = ?' : ''}`;
+                const ftsScope = `${sqlAccountFilter('owner_zalo_id', owners)}${threadId ? ' AND thread_id = ?' : ''}`;
+                const sql = matches <= MESSAGE_SEARCH_FULL_SORT_MAX
+                    ? `SELECT m.*, f.body AS search_text FROM messages_fts AS f JOIN messages AS m ON m.rowid = f.rowid
+                       WHERE messages_fts MATCH ? AND ${scope}
+                       ORDER BY m.timestamp DESC, m.rowid DESC LIMIT ? OFFSET ?`
+                    : `SELECT m.*, f.body AS search_text FROM messages_fts AS f JOIN messages AS m ON m.rowid = f.rowid
+                       WHERE f.rowid IN (
+                           SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? AND ${ftsScope}
+                           ORDER BY rowid DESC LIMIT ${MESSAGE_SEARCH_FTS_CANDIDATES})
+                         AND ${scope}
+                       ORDER BY m.timestamp DESC, m.rowid DESC LIMIT ? OFFSET ?`;
+                const params = matches <= MESSAGE_SEARCH_FULL_SORT_MAX
+                    ? [ftsQuery, ...scopeParams, limit + 1, offset]
+                    : [ftsQuery, ...scopeParams, ...scopeParams, limit + 1, offset];
+                const rows: any[] = yield readAll(sql, params);
+                if (rows.length > 0) return page(rows);
+                if (offset > 0) {
+                    // Past the last FTS page; LIKE pages only when the first page came from LIKE as well
+                    const first: any[] = yield readAll(sql, matches <= MESSAGE_SEARCH_FULL_SORT_MAX
+                        ? [ftsQuery, ...scopeParams, 1, 0]
+                        : [ftsQuery, ...scopeParams, ...scopeParams, 1, 0]);
+                    if (first.length > 0) return page([]);
                 }
             }
-        } catch {
-            // FTS5 fallback → LIKE
         }
 
-        // Fallback: LIKE (chậm hơn nhưng không phụ thuộc FTS5 index)
-        return this.query<Message>(
-            'SELECT * FROM messages WHERE owner_zalo_id = ? AND content LIKE ? ORDER BY timestamp DESC LIMIT 100',
-            [ownerZaloId, `%${query}%`]
-        );
+        // FTS finds nothing here: LIKE on the searchable text of each account's newest messages
+        const like = `%${escapeLikePattern(text)}%`;
+        const body = messageSearchBodySql('m');
+        const found: any[] = [];
+        for (const owner of owners) {
+            const rows: any[] = yield readAll(
+                `SELECT m.*, ${body} AS search_text FROM (
+                     SELECT * FROM messages WHERE owner_zalo_id = ?${threadId ? ' AND thread_id = ?' : ''}
+                     ORDER BY timestamp DESC LIMIT ${MESSAGE_SEARCH_RECENT_SCAN}
+                 ) AS m WHERE ${body} LIKE ? ESCAPE '\\'
+                 ORDER BY m.timestamp DESC LIMIT ?`,
+                [owner, ...(threadId ? [threadId] : []), like, offset + limit + 1]
+            );
+            found.push(...rows);
+        }
+        found.sort((a, b) => (Number(b.timestamp) - Number(a.timestamp)) || (Number(b.id) - Number(a.id)));
+        return page(found.slice(offset));
+    }
+
+    /** % of the background indexing done, null when it is complete (search results may still miss older messages). */
+    private *messageSearchIndexingPlan(): ReadPlan<number | null> {
+        const row: any = yield readOne('SELECT value FROM app_settings WHERE key = ?', [MESSAGE_FTS_STATE_KEY]);
+        return backfillPercent(parseBackfillState(row?.value));
+    }
+
+    /** messages_fts has the v2 layout (ensureMessageSearchIndex when the DB opens). Remembered once seen. */
+    private messagesFtsReady = false;
+    private *hasMessagesFtsPlan(): ReadPlan<boolean> {
+        if (this.messagesFtsReady) return true;
+        const row: any = yield readOne(`SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'`);
+        this.messagesFtsReady = isCurrentMessageFtsSql(row?.sql);
+        return this.messagesFtsReady;
     }
 
     // ─── Contact Operations ───────────────────────────────────────────────
@@ -3373,23 +4924,168 @@ class DatabaseService {
 
     public getContacts(ownerZaloId: string): Contact[] {
         if (!this.initialized) return [];
+        // is_replied as in getContactsFiltered: places that reload the whole contact list (sync, startup) do not lose the state
         return this.query<Contact>(
-            'SELECT * FROM contacts WHERE owner_zalo_id = ? ORDER BY last_message_time DESC',
+            `SELECT contacts.*, ${this.replyStateColumnSql()} AS is_replied FROM contacts WHERE owner_zalo_id = ?${this.notUpgradedGroupSql()} ORDER BY last_message_time DESC`,
             [ownerZaloId]
         );
     }
 
-    /** getContacts với filter channel, search, others — filter ở DB level cho nhanh */
+    /** Leaves out Telegram basic groups upgraded to a supergroup (their history shows in the supergroup). */
+    private notUpgradedGroupSql(): string {
+        return this.hasColumn('contacts', 'telegram_migrated_to') ? " AND COALESCE(telegram_migrated_to, '') = ''" : '';
+    }
+
+    /**
+     * A Telegram basic group upgraded to a supergroup ("nâng cấp lên siêu nhóm"): Telegram makes a new chat (a new id) and shows the
+     * old group's history above the supergroup's. Links both rows (old.telegram_migrated_to, new.telegram_migrated_from): the old
+     * group leaves the conversation list and the unread count, and the supergroup's chat window reads on into the old group's
+     * messages (getMessagesPlan). Either row may not exist yet. True when the link is new.
+     */
+    public linkTelegramGroupUpgrade(ownerId: string, oldId: string, newId: string): boolean {
+        if (!this.initialized || !oldId || !newId || oldId === newId || !this.hasColumn('contacts', 'telegram_migrated_to')) return false;
+        const oldRow = this.queryOne<{ migrated_to?: string }>(
+            `SELECT telegram_migrated_to AS migrated_to FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'telegram_user'`,
+            [ownerId, oldId]);
+        const newRow = this.queryOne<{ migrated_from?: string }>(
+            `SELECT telegram_migrated_from AS migrated_from FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'telegram_user'`,
+            [ownerId, newId]);
+        const changed = (!!oldRow && (oldRow.migrated_to || '') !== newId) || (!!newRow && (newRow.migrated_from || '') !== oldId);
+        if (!changed) return false;
+        this.run(`UPDATE contacts SET telegram_migrated_to = ?, unread_count = 0 WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'telegram_user'`,
+            [newId, ownerId, oldId]);
+        this.run(`UPDATE contacts SET telegram_migrated_from = ? WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'telegram_user'`,
+            [oldId, ownerId, newId]);
+        return true;
+    }
+
+    /** The basic group a Telegram supergroup was upgraded from ('' = none known). */
+    public getTelegramUpgradedFrom(ownerId: string, chatId: string): string {
+        if (!this.initialized || !/^-100\d+$/.test(String(chatId || '')) || !this.hasColumn('contacts', 'telegram_migrated_from')) return '';
+        const row = this.queryOne<{ old_id?: string }>(
+            `SELECT telegram_migrated_from AS old_id FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'telegram_user'`,
+            [ownerId, chatId]);
+        if (row?.old_id) return String(row.old_id);
+        // The supergroup row did not exist yet when the upgrade was seen
+        const linked = this.queryOne<{ contact_id?: string }>(
+            `SELECT contact_id FROM contacts WHERE owner_zalo_id = ? AND telegram_migrated_to = ? AND channel = 'telegram_user' LIMIT 1`,
+            [ownerId, chatId]);
+        return linked?.contact_id ? String(linked.contact_id) : '';
+    }
+
+    /**
+     * SQL column is_replied (replied / not replied) for the `contacts` table of the connection in use: shared/chat/replyState. A DB without the
+     * reply_marked_at column (an old secondary DB) can still be read; it just does not count the manual marks.
+     */
+    public replyStateColumnSql(): string {
+        return contactReplyStateSql('contacts', this.hasColumn('contacts', 'reply_marked_at'));
+    }
+
+    /** Whether the column exists in the table of the DB in use - remembered per connection (the main DB and the secondary DB of withDbPath differ). */
+    private static readonly knownColumns = new WeakMap<object, Map<string, boolean>>();
+
+    private hasColumn(table: string, column: string): boolean {
+        if (!currentDb()) return false;
+        let columns = DatabaseService.knownColumns.get(conn());
+        if (!columns) {
+            columns = new Map();
+            DatabaseService.knownColumns.set(conn(), columns);
+        }
+        const key = `${table}.${column}`;
+        let exists = columns.get(key);
+        if (exists === undefined) {
+            exists = this.query<{ name: string }>(`PRAGMA table_info(${table})`).some((row) => row.name === column);
+            columns.set(key, exists);
+        }
+        return exists;
+    }
+
+    /**
+     * Marks as replied / unmarks (no message is sent): in bulk or for one conversation. Mark: reply_marked_at = the time
+     * of the conversation's newest message right now (only moves forward) → a message from the other person that arrives AFTER that becomes "chưa trả lời" (Not replied) again. Unmark:
+     * 0 (the state follows the last message again). Returns the new state (is_replied) of each conversation.
+     */
+    public markConversationsReplied(
+        ownerZaloId: string,
+        contactIds: string[],
+        replied: boolean,
+    ): Array<{ contact_id: string; is_replied: number | null; reply_marked_at: number }> {
+        if (!this.initialized || !ownerZaloId || !this.hasColumn('contacts', 'reply_marked_at')) return [];
+        const ids = [...new Set((contactIds || []).map(String).filter(Boolean))];
+        const results: Array<{ contact_id: string; is_replied: number | null; reply_marked_at: number }> = [];
+        const now = Date.now();
+        for (let i = 0; i < ids.length; i += 400) {
+            const chunk = ids.slice(i, i + 400);
+            const marks = chunk.map(() => '?').join(', ');
+            conn().transaction(() => {
+                if (replied) {
+                    this.run(
+                        `UPDATE contacts SET reply_marked_at = MAX(COALESCE(reply_marked_at, 0), COALESCE(
+                            (SELECT MAX(m.timestamp) FROM messages m
+                              WHERE m.owner_zalo_id = contacts.owner_zalo_id AND m.thread_id = contacts.contact_id),
+                            NULLIF(${CONTACT_LAST_MS_SQL}, 0), ?))
+                         WHERE owner_zalo_id = ? AND contact_id IN (${marks})`,
+                        [now, ownerZaloId, ...chunk],
+                    );
+                } else {
+                    this.run(`UPDATE contacts SET reply_marked_at = 0 WHERE owner_zalo_id = ? AND contact_id IN (${marks})`, [ownerZaloId, ...chunk]);
+                }
+            })();
+            results.push(...this.query<any>(
+                `SELECT contact_id, ${this.replyStateColumnSql()} AS is_replied, COALESCE(reply_marked_at, 0) AS reply_marked_at
+                 FROM contacts WHERE owner_zalo_id = ? AND contact_id IN (${marks})`,
+                [ownerZaloId, ...chunk],
+            ));
+        }
+        return results;
+    }
+
+    /**
+     * The workflow contact picker: search (accent-insensitive) + filter by type + paging right in the main process,
+     * returns only 1 page over IPC instead of the whole contact list (several thousand rows / account).
+     */
+    public searchContactsForPicker(ownerZaloId: string, opts: PickerSearchOptions = {}): PickerSearchResult {
+        if (!this.initialized || !ownerZaloId) return { items: [], total: 0, counts: { all: 0, user: 0, group: 0 } };
+        const rows = this.query<PickerContactRow>(
+            `SELECT contact_id, display_name, alias, avatar_url, phone, contact_type, is_friend, last_message_time
+             FROM contacts WHERE owner_zalo_id = ?${this.notUpgradedGroupSql()}`,
+            [ownerZaloId]
+        );
+        return searchPickerContacts(rows, opts);
+    }
+
+    /** getContacts with channel, search and others filters, filtered at DB level for speed */
     public getContactsFiltered(ownerZaloId: string, opts?: {
         channel?: string;
         search?: string;
         othersOnly?: boolean;
         excludeOthers?: boolean;
         unreadOnly?: boolean;
+        /** Filter by conversation type (used by Public API v1 to list groups). */
+        contactType?: 'user' | 'group';
+        /** Only these conversations (e.g. pinned conversations on a later page, not loaded yet), max 200. */
+        contactIds?: string[];
+        /** 1:1 conversations whose real newest message is from the other person (the "Chưa trả lời" (Not replied) filter). */
+        unrepliedOnly?: boolean;
+        /** Last message within a time range (ms, already computed from the renderer's local date and time). */
+        fromTs?: number;
+        toTs?: number;
         limit?: number;
+        offset?: number;
     }): Contact[] {
+        return this.runReadPlan(this.getContactsFilteredPlan(ownerZaloId, opts));
+    }
+
+    /** getContactsFiltered in the read worker (conversation list, filters, conversation search). */
+    public getContactsFilteredAsync(ownerZaloId: string, opts?: Parameters<DatabaseService['getContactsFiltered']>[1]): Promise<Contact[]> {
+        return this.runReadPlanAsync(this.getContactsFilteredPlan(ownerZaloId, opts));
+    }
+
+    private *getContactsFilteredPlan(ownerZaloId: string, opts?: Parameters<DatabaseService['getContactsFiltered']>[1]): ReadPlan<Contact[]> {
         if (!this.initialized) return [];
         const conditions: string[] = ['owner_zalo_id = ?'];
+        const notUpgraded = this.notUpgradedGroupSql();
+        if (notUpgraded) conditions.push(notUpgraded.replace(/^ AND /, ''));
         const params: any[] = [ownerZaloId];
 
         if (opts?.channel && opts.channel !== 'all') {
@@ -3410,24 +5106,62 @@ class DatabaseService {
         if (opts?.unreadOnly) {
             conditions.push('unread_count > 0');
         }
+        if (opts?.contactType === 'group') {
+            conditions.push("contact_type = 'group'");
+        } else if (opts?.contactType === 'user') {
+            conditions.push("(contact_type IS NULL OR contact_type != 'group')");
+        }
+        if (Array.isArray(opts?.contactIds)) {
+            const ids = [...new Set(opts!.contactIds.map(String).filter(Boolean))].slice(0, 200);
+            if (ids.length === 0) return [];
+            conditions.push(`contact_id IN (${ids.map(() => '?').join(', ')})`);
+            params.push(...ids);
+        }
+        const fromTs = Number(opts?.fromTs);
+        if (Number.isFinite(fromTs) && fromTs > 0) {
+            conditions.push(`${CONTACT_LAST_MS_SQL} >= ?`);
+            params.push(Math.floor(fromTs));
+        }
+        const toTs = Number(opts?.toTs);
+        if (Number.isFinite(toTs) && toTs > 0) {
+            conditions.push(`${CONTACT_LAST_MS_SQL} <= ?`);
+            params.push(Math.floor(toTs));
+        }
+        if (opts?.unrepliedOnly) {
+            conditions.push("(contact_type IS NULL OR contact_type != 'group')");
+        }
 
         const where = conditions.join(' AND ');
-        const limit = opts?.limit ? ` LIMIT ${opts.limit}` : '';
-        return this.query<Contact>(
-            `SELECT * FROM contacts WHERE ${where} ORDER BY last_message_time DESC${limit}`,
+        const requestedLimit = Number(opts?.limit);
+        const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
+            ? Math.min(Math.floor(requestedLimit), 501)
+            : 0;
+        const requestedOffset = Number(opts?.offset);
+        const offset = Number.isFinite(requestedOffset) && requestedOffset > 0
+            ? Math.floor(requestedOffset)
+            : 0;
+        const pagination = limit > 0 ? ' LIMIT ? OFFSET ?' : '';
+        if (limit > 0) params.push(limit, offset);
+        // is_replied: replied / not replied based on the real newest message (shared/chat/replyState), computed here so the list is correct
+        // on app open (previously kept only in memory, lost after a restart)
+        const select = `SELECT contacts.*, ${this.replyStateColumnSql()} AS is_replied FROM contacts WHERE ${where}`;
+        return yield readAll(
+            opts?.unrepliedOnly
+                ? `SELECT * FROM (${select}) WHERE is_replied = 0 ORDER BY last_message_time DESC${pagination}`
+                : `${select} ORDER BY last_message_time DESC${pagination}`,
             params
         );
     }
 
     /**
-     * Tìm contact trong DB theo số điện thoại (normalized).
-     * So khớp cả phone đã lưu (normalized) và raw phone từ user nhập.
+     * Find a contact in the DB by phone number (normalized).
+     * Matches both the stored phone (normalized) and the raw phone typed by the user.
      */
     public searchContactByPhone(ownerZaloId: string, phone: string): Contact | null {
         if (!this.initialized || !phone) return null;
         const normalized = this.normalizeVietnamPhone(phone);
         if (!normalized) return null;
-        // So khớp chính xác hoặc so khớp phần cuối (cho trường hợp số nhập thiếu đầu)
+        // Exact match or match on the last digits (for a typed number that is missing the leading digits)
         return this.queryOne<Contact>(
             `SELECT * FROM contacts
              WHERE owner_zalo_id = ?
@@ -3451,6 +5185,114 @@ class DatabaseService {
         this.run(`UPDATE contacts SET ${sets.join(', ')} WHERE owner_zalo_id=? AND contact_id=?`, vals);
     }
 
+    /** Auto-delete messages on Zalo (ms, ZL-05) of a conversation; true when the value really changed. */
+    public setContactAutoDeleteTtl(ownerZaloId: string, contactId: string, ttl: number): boolean {
+        if (!this.initialized || !contactId) return false;
+        const next = Math.max(0, Number(ttl) || 0);
+        const row = this.queryOne<{ zalo_auto_delete_ttl: number | null }>(
+            'SELECT zalo_auto_delete_ttl FROM contacts WHERE owner_zalo_id = ? AND contact_id = ?', [ownerZaloId, contactId],
+        );
+        if (!row || (Number(row.zalo_auto_delete_ttl) || 0) === next) return false;
+        this.run('UPDATE contacts SET zalo_auto_delete_ttl = ? WHERE owner_zalo_id = ? AND contact_id = ?', [next, ownerZaloId, contactId]);
+        return true;
+    }
+
+    /**
+     * Replaces the whole list of conversations with auto-delete turned on for an account (getAutoDeleteChat): conversations no longer in the list
+     * go to 0. Returns the conversations whose value changed (to notify the UI).
+     */
+    public replaceContactAutoDeleteTtls(ownerZaloId: string, ttls: ReadonlyMap<string, number>): Array<{ contactId: string; ttl: number }> {
+        if (!this.initialized) return [];
+        const changed: Array<{ contactId: string; ttl: number }> = [];
+        const enabled = this.query<{ contact_id: string }>(
+            'SELECT contact_id FROM contacts WHERE owner_zalo_id = ? AND zalo_auto_delete_ttl > 0', [ownerZaloId],
+        );
+        conn().transaction(() => {
+            for (const row of enabled) {
+                if (ttls.has(row.contact_id)) continue;
+                this.run('UPDATE contacts SET zalo_auto_delete_ttl = 0 WHERE owner_zalo_id = ? AND contact_id = ?', [ownerZaloId, row.contact_id]);
+                changed.push({ contactId: row.contact_id, ttl: 0 });
+            }
+            for (const [contactId, ttl] of ttls) {
+                if (this.setContactAutoDeleteTtl(ownerZaloId, contactId, ttl)) changed.push({ contactId, ttl });
+            }
+        })();
+        return changed;
+    }
+
+    /** Auto-delete time (ms) that Zalo attaches to a message - for display only; Deplao does not delete messages by TTL. */
+    public setMessageTtl(ownerZaloId: string, msgId: string, ttl: number): void {
+        if (!this.initialized || !msgId || !(ttl > 0) || !this.hasColumn('messages', 'ttl')) return;
+        this.run('UPDATE messages SET ttl = ? WHERE owner_zalo_id = ? AND msg_id = ?', [ttl, ownerZaloId, msgId]);
+    }
+
+    /** Auto-delete (ms) currently on for a Zalo conversation; 0 = off / unknown. Messages sent from Deplao carry this ttl (FR-ZL05.7). */
+    public getContactAutoDeleteTtl(ownerZaloId: string, contactId: string): number {
+        if (!this.initialized || !contactId) return 0;
+        const row = this.queryOne<{ zalo_auto_delete_ttl: number | null }>(
+            'SELECT zalo_auto_delete_ttl FROM contacts WHERE owner_zalo_id = ? AND contact_id = ?', [ownerZaloId, contactId],
+        );
+        return Math.max(0, Number(row?.zalo_auto_delete_ttl) || 0);
+    }
+
+    /**
+     * The messages in `msgIds` (msg_id or cli_msg_id) have passed their auto-delete time on Zalo: their delete / unsend events come from Zalo
+     * cleaning up expired messages → Deplao keeps the content and does not mark them "đã thu hồi" (unsent) (FR-ZL05.6).
+     */
+    public zaloTtlExpiredMessageIds(
+        ownerZaloId: string, msgIds: string[], threadId?: string, now: number = Date.now(), graceMs: number = ZALO_TTL_EXPIRY_GRACE_MS,
+    ): Set<string> {
+        const expired = new Set<string>();
+        if (!this.initialized || msgIds.length === 0 || !this.hasColumn('messages', 'ttl')) return expired;
+        for (const raw of msgIds) {
+            const msgId = String(raw || '');
+            if (!msgId) continue;
+            const scope = this.messageIdScope(ownerZaloId, msgId, threadId);
+            // msg_id then cli_msg_id (2 index lookups): OR makes SQLite scan every message of the account
+            const row = this.queryOne<{ timestamp: number; ttl: number }>(
+                `SELECT timestamp, ttl FROM messages WHERE owner_zalo_id = ? AND msg_id = ? AND ttl > 0${scope.sql} LIMIT 1`,
+                [ownerZaloId, msgId, ...scope.params],
+            ) ?? this.queryOne<{ timestamp: number; ttl: number }>(
+                `SELECT timestamp, ttl FROM messages WHERE owner_zalo_id = ? AND cli_msg_id = ? AND ttl > 0${scope.sql} LIMIT 1`,
+                [ownerZaloId, msgId, ...scope.params],
+            );
+            if (row && isZaloTtlExpired(row.timestamp, row.ttl, now, graceMs)) expired.add(msgId);
+        }
+        return expired;
+    }
+
+    /** Conversation hidden by PIN on Zalo (ZL-03); true when the value really changed. */
+    public setContactHidden(ownerZaloId: string, contactId: string, hidden: boolean): boolean {
+        if (!this.initialized || !contactId || !this.hasColumn('contacts', 'zalo_hidden')) return false;
+        const next = hidden ? 1 : 0;
+        const row = this.queryOne<{ zalo_hidden: number | null }>(
+            'SELECT zalo_hidden FROM contacts WHERE owner_zalo_id = ? AND contact_id = ?', [ownerZaloId, contactId],
+        );
+        if (!row || (Number(row.zalo_hidden) || 0) === next) return false;
+        this.run('UPDATE contacts SET zalo_hidden = ? WHERE owner_zalo_id = ? AND contact_id = ?', [next, ownerZaloId, contactId]);
+        return true;
+    }
+
+    /** Replaces the whole list of hidden conversations of an account (getHiddenConversations); returns the conversations whose value changed. */
+    public replaceContactHidden(ownerZaloId: string, hiddenIds: ReadonlySet<string>): Array<{ contactId: string; hidden: boolean }> {
+        if (!this.initialized || !this.hasColumn('contacts', 'zalo_hidden')) return [];
+        const changed: Array<{ contactId: string; hidden: boolean }> = [];
+        const current = this.query<{ contact_id: string }>(
+            'SELECT contact_id FROM contacts WHERE owner_zalo_id = ? AND zalo_hidden = 1', [ownerZaloId],
+        );
+        conn().transaction(() => {
+            for (const row of current) {
+                if (hiddenIds.has(row.contact_id)) continue;
+                this.run('UPDATE contacts SET zalo_hidden = 0 WHERE owner_zalo_id = ? AND contact_id = ?', [ownerZaloId, row.contact_id]);
+                changed.push({ contactId: row.contact_id, hidden: false });
+            }
+            for (const contactId of hiddenIds) {
+                if (this.setContactHidden(ownerZaloId, contactId, true)) changed.push({ contactId, hidden: true });
+            }
+        })();
+        return changed;
+    }
+
     /** Get flag columns for a specific contact */
     public getContactFlags(ownerZaloId: string, contactId: string): { is_muted: number; mute_until: number; is_in_others: number } | null {
         if (!this.initialized) return null;
@@ -3461,18 +5303,21 @@ class DatabaseService {
     }
 
     /** Get all contacts that have flags set (for bulk load on startup) */
-    public getContactsWithFlags(ownerZaloId: string): { contact_id: string; is_muted: number; mute_until: number; is_in_others: number; telegram_archived: number }[] {
+    public getContactsWithFlags(ownerZaloId: string): { contact_id: string; is_muted: number; mute_until: number; is_in_others: number; telegram_archived: number; zalo_hidden?: number }[] {
         if (!this.initialized) return [];
+        // zalo_hidden: conversation hidden by PIN (ZL-03): if the DB has no such column yet (test build), skip it
+        const hidden = this.hasColumn('contacts', 'zalo_hidden');
         return this.query<any>(
-            'SELECT contact_id, is_muted, mute_until, is_in_others, telegram_archived FROM contacts WHERE owner_zalo_id=? AND (is_muted=1 OR mute_until>0 OR is_in_others=1 OR telegram_archived=1)',
+            `SELECT contact_id, is_muted, mute_until, is_in_others, telegram_archived${hidden ? ', zalo_hidden' : ''} FROM contacts
+             WHERE owner_zalo_id=? AND (is_muted=1 OR mute_until>0 OR is_in_others=1 OR telegram_archived=1${hidden ? ' OR zalo_hidden=1' : ''})`,
             [ownerZaloId]
         );
     }
 
     /**
-     * Lưu biệt danh (alias) cho một contact.
-     * alias='' nghĩa là xóa biệt danh.
-     * Không bao giờ overwrite display_name - alias là field riêng biệt.
+     * Saves the alias for a contact.
+     * alias='' means delete the alias.
+     * Never overwrites display_name - alias is a separate field.
      */
     public setContactAlias(ownerZaloId: string, contactId: string, alias: string): void {
         if (!this.initialized || !contactId) return;
@@ -3483,25 +5328,30 @@ class DatabaseService {
     }
 
     /**
-     * Cập nhật display_name và avatar_url của contact vào DB.
-     * Được gọi khi có thông tin tên/ảnh (từ senderInfo trong message event hoặc getUserInfo API).
+     * Updates the display_name and avatar_url of a contact in the DB.
+     * Called when name / avatar info arrives (from senderInfo in a message event or the getUserInfo API).
      */
     public updateContactProfile(ownerZaloId: string, contactId: string, displayName: string, avatarUrl: string, phone: string = '', contactType: string = '', gender?: number | null, birthday?: string | null, isBot?: number | null, manualDetails: boolean = false): void {
         if (!this.initialized || !contactId || contactId === 'undefined') return;
         try {
             const normalizedPhone = this.normalizeVietnamPhone(phone || '');
             this.run(
-                `INSERT INTO contacts (owner_zalo_id, contact_id, display_name, avatar_url, phone, is_friend, contact_type, unread_count)
-                 VALUES (?,?,?,?,?,0,?,0)
+                `INSERT INTO contacts (owner_zalo_id, contact_id, display_name, avatar_url, phone, is_friend, contact_type, unread_count, channel)
+                 VALUES (?,?,?,?,?,0,?,0, COALESCE((SELECT channel FROM accounts WHERE zalo_id = ?), 'zalo'))
                  ON CONFLICT(owner_zalo_id, contact_id) DO UPDATE SET
                    display_name=CASE WHEN ?!='' THEN ? ELSE contacts.display_name END,
                    avatar_url=CASE WHEN ?!='' THEN ? ELSE contacts.avatar_url END,
                    phone=CASE WHEN ?!='' THEN ? ELSE contacts.phone END,
-                   contact_type=CASE WHEN ?!='' THEN ? ELSE contacts.contact_type END`,
+                   contact_type=CASE WHEN ?!='' THEN ? ELSE contacts.contact_type END,
+                   -- Dòng cũ mang kênh mặc định 'zalo' của tài khoản Telegram / Facebook: sửa theo kênh của tài khoản
+                   channel=CASE WHEN COALESCE(contacts.channel, 'zalo') = 'zalo' THEN excluded.channel ELSE contacts.channel END`,
                 [
                     ownerZaloId, contactId,
                     displayName || contactId, avatarUrl || '', normalizedPhone,
                     contactType || 'user',
+                    // A new row carries the channel of the owning account: the column default is 'zalo', so Telegram people (member profiles
+                    // in a group, "Nhắn tin" (Message) from a profile) used to become Zalo contacts of a Telegram account
+                    ownerZaloId,
                     // ON CONFLICT params: display_name
                     displayName, displayName,
                     // avatar_url
@@ -3513,8 +5363,8 @@ class DatabaseService {
                 ]
             );
 
-            // Các lần đồng bộ chỉ bổ sung dữ liệu có sẵn; thao tác thủ công phải
-            // ghi chính xác cả giá trị rỗng để người dùng có thể xoá một trường.
+            // Syncs only add data that already exists; a manual action must
+            // write even empty values, so the user can clear a field.
             if (manualDetails) {
                 this.run(
                     `UPDATE contacts SET phone=?, gender=?, birthday=? WHERE owner_zalo_id=? AND contact_id=?`,
@@ -3543,31 +5393,87 @@ class DatabaseService {
         }
     }
 
-    /** Chuyển content thô (JSON) thành chuỗi hiển thị cho last_message */
+    /**
+     * Writes the results of a bulk refresh (zalo:getUserInfo) into the DB by UID.
+     * - Only UPDATEs rows that already exist (contacts + friends), does not create new rows.
+     * - A name is only written when the API returns a non-empty name; an avatar only when there is a URL.
+     * - Every UID the API was asked about (`checkedIds`, even with no profile) gets stamped with
+     *   `info_refreshed_at`, so accounts that no longer exist are not asked again and again.
+     * @returns number of contacts rows whose name / avatar was updated
+     */
+    public applyContactInfoRefresh(
+        ownerZaloId: string,
+        profiles: Array<{ contactId: string; displayName?: string; avatarUrl?: string }>,
+        checkedIds: string[] = [],
+        refreshedAt: number = Date.now(),
+    ): number {
+        if (!this.initialized || !ownerZaloId) return 0;
+        let updated = 0;
+        try {
+            this.transaction(() => {
+                const updateContact = conn().prepare(
+                    `UPDATE contacts SET
+                        display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
+                        avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
+                        info_refreshed_at = ?
+                     WHERE owner_zalo_id = ? AND contact_id = ?`
+                );
+                const updateFriend = conn().prepare(
+                    `UPDATE friends SET
+                        display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
+                        avatar = CASE WHEN ? != '' THEN ? ELSE avatar END
+                     WHERE owner_zalo_id = ? AND user_id = ?`
+                );
+                const stamp = conn().prepare(
+                    `UPDATE contacts SET info_refreshed_at = ?
+                     WHERE owner_zalo_id = ? AND contact_id = ? AND COALESCE(info_refreshed_at, 0) < ?`
+                );
+                for (const p of profiles) {
+                    const contactId = String(p?.contactId || '').trim();
+                    if (!contactId || contactId === 'undefined') continue;
+                    const name = String(p.displayName || '').trim();
+                    const avatar = String(p.avatarUrl || '').trim();
+                    if (!name && !avatar) continue;
+                    const res = updateContact.run(name, name, avatar, avatar, refreshedAt, ownerZaloId, contactId);
+                    if (Number(res.changes) > 0) updated++;
+                    updateFriend.run(name, name, avatar, avatar, ownerZaloId, contactId);
+                }
+                for (const id of checkedIds) {
+                    const contactId = String(id || '').trim();
+                    if (contactId) stamp.run(refreshedAt, ownerZaloId, contactId, refreshedAt);
+                }
+            });
+        } catch (err: any) {
+            Logger.error(`[DatabaseService] applyContactInfoRefresh error: ${err.message}`);
+        }
+        return updated;
+    }
+
+    /** Converts raw content (JSON) into display text for last_message */
     private formatLastMessageContent(content: string, msgType: string): string {
         const mt = (msgType || '').toLowerCase();
 
         // ── Explicit type checks (fast path, no JSON parse needed) ──────────
-        if (mt.includes('call')) return '📞 Cuộc gọi';
-        if (mt === 'chat.voice' || mt.includes('voice') || mt.includes('audio')) return '🎙 Tin nhắn thoại';
-        if (mt === 'chat.sticker' || mt.includes('sticker')) return '🎭 Nhãn dán';
+        if (mt.includes('call')) return tr('📞 Cuộc gọi');
+        if (mt === 'chat.voice' || mt.includes('voice') || mt.includes('audio')) return tr('🎙 Tin nhắn thoại');
+        if (mt === 'chat.sticker' || mt.includes('sticker')) return tr('🎭 Nhãn dán');
         if (mt.includes('gif')) return '🎬 GIF';
         if (mt.includes('video')) return '🎥 Video';
-        if (mt === 'photo' || mt === 'image' || mt === 'chat.photo' || mt.includes('photo')) return '📸 Hình ảnh';
+        if (mt === 'photo' || mt === 'image' || mt === 'chat.photo' || mt.includes('photo')) return tr('📸 Hình ảnh');
         if (mt === 'share.file' || mt === 'file') {
             try {
                 const p = JSON.parse(content);
-                return p?.title ? `📂 ${p.title}` : '📂 File đính kèm';
-            } catch { return '📂 File đính kèm'; }
+                return p?.title ? `📂 ${p.title}` : tr('📂 File đính kèm');
+            } catch { return tr('📂 File đính kèm'); }
         }
 
-        // ── System card (chat.ecard): nhắc hẹn, thông báo nhóm ────────────────
+        // ── System card (chat.ecard): reminders, group notices ────────────────
         if (mt === 'chat.ecard') {
             try {
                 const p = JSON.parse(content);
                 if (p?.title) return `🔔 ${p.title}`;
             } catch {}
-            return '🔔 Thông báo';
+            return tr('🔔 Thông báo');
         }
 
         // ── Link types (chat.recommended, chat.link, share.link) ───────────────
@@ -3576,13 +5482,13 @@ class DatabaseService {
                 const p = JSON.parse(content);
                 const act = String(p?.action || '');
                 // Call actions inside chat.recommended
-                if (act === 'recommened.misscall') return '📵 Cuộc gọi nhỡ';
+                if (act === 'recommened.misscall') return tr('📵 Cuộc gọi nhỡ');
                 if (act === 'recommened.calltime') {
                     let prm: any = {};
                     try { prm = typeof p.params === 'string' ? JSON.parse(p.params) : (p.params || {}); } catch {}
                     const secs = prm.duration || 0;
-                    if (secs > 0) { const m = Math.floor(secs / 60), s = secs % 60; return `📞 Cuộc gọi (${m > 0 ? `${m}p ` : ''}${s}s)`; }
-                    return '📞 Cuộc gọi';
+                    if (secs > 0) { const m = Math.floor(secs / 60), s = secs % 60; return tr('📞 Cuộc gọi ({{v1}}{{s}}s)', { v1: m > 0 ? `${m}p ` : '', s }); }
+                    return tr('📞 Cuộc gọi');
                 }
                 if (p?.title) return `🔗 ${p.title}`;
             } catch {}
@@ -3593,16 +5499,32 @@ class DatabaseService {
         if (mt === 'chat.webcontent') {
             try {
                 const p = JSON.parse(content);
-                if (p?.action === 'zinstant.bankcard') return '🏦 Tài khoản ngân hàng';
+                if (p?.action === 'zinstant.bankcard') return tr('🏦 Tài khoản ngân hàng');
                 if (p?.title) return p.title;
             } catch {}
         }
+        // ── Official Account news / notifications (zinstant) ─────────────────
+        if (mt === 'chat.webcontent' || mt === 'chat.webcontent.v2') {
+            const zinstant = zinstantPreviewText(content, mt);
+            if (zinstant) return zinstant;
+        }
+
+        // ── Official Account news (chat.list.action): content is an array of articles ──
+        if (mt === 'chat.list.action') {
+            try {
+                const p = JSON.parse(content);
+                const items = Array.isArray(p) ? p : [p];
+                const first = items.find((it: any) => it && typeof it === 'object' && String(it.title || '').trim());
+                if (first) return `📰 ${String(first.title).trim()}`;
+            } catch {}
+            return tr('📰 Bản tin');
+        }
 
         // ── Poll ───────────────────────────────────────────────────────────────
-        if (mt === 'group.poll') return '📊 Bình chọn';
+        if (mt === 'group.poll') return tr('📊 Bình chọn');
 
         // ── Todo ──────────────────────────────────────────────────────────────
-        if (mt === 'chat.todo') return '📝 Công việc';
+        if (mt === 'chat.todo') return tr('📝 Công việc');
 
         // ── Location ──────────────────────────────────────────────────────────
         if (mt === 'chat.location.new') {
@@ -3612,7 +5534,7 @@ class DatabaseService {
                 const params = typeof p?.params === 'string' ? JSON.parse(p.params) : (p?.params || {});
                 if (params?.latitude && params?.longitude) return `📍 ${params.latitude.slice(0, 8)}, ${params.longitude.slice(0, 8)}`;
             } catch {}
-            return '📍 [Vị trí]';
+            return tr('📍 [Vị trí]');
         }
 
         // ── JSON content: parse and detect type from fields ──────────────────
@@ -3621,34 +5543,34 @@ class DatabaseService {
             if (p && typeof p === 'object') {
                 // chat.recommended call actions (action field inside content)
                 const action = String(p.action || '');
-                if (action === 'recommened.misscall') return '📵 Cuộc gọi nhỡ';
+                if (action === 'recommened.misscall') return tr('📵 Cuộc gọi nhỡ');
                 if (action === 'recommened.calltime') {
                     let params: any = {};
                     try { params = typeof p.params === 'string' ? JSON.parse(p.params) : (p.params || {}); } catch {}
                     const secs = params.duration || 0;
                     if (secs > 0) {
                         const m = Math.floor(secs / 60), s = secs % 60;
-                        return `📞 Cuộc gọi (${m > 0 ? `${m}p ` : ''}${s}s)`;
+                        return tr('📞 Cuộc gọi ({{v1}}{{s}}s)', { v1: m > 0 ? `${m}p ` : '', s });
                     }
-                    return '📞 Cuộc gọi';
+                    return tr('📞 Cuộc gọi');
                 }
                 // Legacy call object
                 if (p.call_id || p.callId || p.callType !== undefined) {
                     const missed = p.missed || p.status === 2;
                     const secs = p.duration || p.call_duration;
-                    if (missed) return '📵 Cuộc gọi nhỡ';
-                    if (secs) { const m = Math.floor(secs / 60), s = secs % 60; return `📞 Cuộc gọi (${m > 0 ? `${m}p ` : ''}${s}s)`; }
-                    return '📞 Cuộc gọi';
+                    if (missed) return tr('📵 Cuộc gọi nhỡ');
+                    if (secs) { const m = Math.floor(secs / 60), s = secs % 60; return tr('📞 Cuộc gọi ({{v1}}{{s}}s)', { v1: m > 0 ? `${m}p ` : '', s }); }
+                    return tr('📞 Cuộc gọi');
                 }
                 // Sticker detected from content
-                if (p.sticker_id || p.stickerId) return '🎭 Nhãn dán';
+                if (p.sticker_id || p.stickerId) return tr('🎭 Nhãn dán');
                 // Link action (recommened.link)
                 if (action === 'recommened.link' || action === 'recommended.link') {
                     if (p.title) return `🔗 ${p.title}`;
                     return '🔗 Link';
                 }
                 // Bank card action
-                if (action === 'zinstant.bankcard') return '🏦 Tài khoản ngân hàng';
+                if (action === 'zinstant.bankcard') return tr('🏦 Tài khoản ngân hàng');
                 // parse params (may be string)
                 let params: any = p.params;
                 if (typeof params === 'string') { try { params = JSON.parse(params); } catch { params = null; } }
@@ -3657,15 +5579,15 @@ class DatabaseService {
                 // Link heuristic: title + href without image params → link, not image
                 if (p.title && p.href && !params?.rawUrl && !params?.hd) return `🔗 ${p.title}`;
                 // Image heuristic: has rawUrl/hd, or href/thumb without title
-                if (params?.rawUrl || params?.hd) return '🖼 Hình ảnh';
-                if ((p.href || p.thumb) && !p.title) return '🖼 Hình ảnh';
+                if (params?.rawUrl || params?.hd) return tr('🖼 Hình ảnh');
+                if ((p.href || p.thumb) && !p.title) return tr('🖼 Hình ảnh');
                 // Plain text stored as JSON string
                 if (typeof p === 'string') return p.length > 100 ? p.substring(0, 100) + '...' : p;
                 // title without file markers → show title as text (e.g. reminder, link preview)
                 if (p.title && typeof p.title === 'string') return p.title;
                 if (p.msg && typeof p.msg === 'string') return p.msg;
                 if (p.content && typeof p.content === 'string') return p.content;
-                return '[Đính kèm]';
+                return tr('[Đính kèm]');
             }
             if (typeof p === 'string') return p.length > 100 ? p.substring(0, 100) + '...' : p;
         } catch {}
@@ -3730,11 +5652,11 @@ class DatabaseService {
     }
 
     /**
-     * Khi nhận event vote bình chọn (group.poll action=vote):
-     * - Update content của tin nhắn group.poll gốc (cùng pollId) với content mới nhất
-     * - Update last_message của contact = "[dName] đã bình chọn: [question]"
-     * - KHÔNG tạo tin nhắn mới
-     * Trả về true nếu tìm thấy và update được tin nhắn gốc.
+     * When a poll vote event arrives (group.poll action=vote):
+     * - Updates the content of the original group.poll message (same pollId) with the latest content
+     * - Updates the contact's last_message to "[dName] đã bình chọn: [question]" ([dName] voted: [question])
+     * - Does NOT create a new message
+     * Returns true if the original message was found and updated.
      */
     public updatePollVoteMessage(
         ownerZaloId: string,
@@ -3748,7 +5670,7 @@ class DatabaseService {
     ): boolean {
         if (!this.initialized) return false;
         try {
-            // Tìm tin nhắn group.poll gốc có pollId này
+            // Find the original group.poll message with this pollId
             const rows = this.query<any>(
                 `SELECT msg_id FROM messages
                  WHERE owner_zalo_id=? AND thread_id=? AND msg_type='group.poll'
@@ -3774,16 +5696,16 @@ class DatabaseService {
 
             if (!foundMsgId) return false;
 
-            // Update content và timestamp của tin nhắn gốc
+            // Update the content and timestamp of the original message
             this.run(
                 `UPDATE messages SET content=?, timestamp=? WHERE owner_zalo_id=? AND msg_id=?`,
                 [newContent, timestamp, ownerZaloId, foundMsgId]
             );
 
-            // Update last_message của contact
+            // Update the contact's last_message
             const displayText = voterName
-                ? `${voterName} đã bình chọn: ${question}`
-                : `Có người bình chọn: ${question}`;
+                ? tr('{{voterName}} đã bình chọn: {{question}}', { voterName, question })
+                : tr('Có người bình chọn: {{question}}', { question });
             const existing = this.queryOne<any>(
                 'SELECT unread_count FROM contacts WHERE owner_zalo_id=? AND contact_id=?',
                 [ownerZaloId, threadId]
@@ -3806,7 +5728,7 @@ class DatabaseService {
         ownerZaloId: string, contactId: string, threadType: number,
         content: string, msgType: string, timestamp: number, incrementUnread: boolean
     ): void {
-        // Guard: không tạo contact với contactId không hợp lệ
+        // Guard: do not create a contact with an invalid contactId
         if (!contactId || contactId === 'undefined' || contactId === 'null' || contactId === '') {
             Logger.warn(`[DB.updateContactLastMessage] ⚠️ SKIPPED - invalid contactId="${contactId}" for owner=${ownerZaloId}`);
             return;
@@ -3814,8 +5736,8 @@ class DatabaseService {
         const display = this.formatLastMessageContent(content, msgType);
         const unreadIncrement = incrementUnread ? 1 : 0;
 
-        // Chỉ update last_message nếu tin nhắn mới hơn (hoặc chưa có contact)
-        // Tránh old messages ghi đè last_message/last_message_time của hội thoại
+        // Only update last_message if the message is newer (or there is no contact yet)
+        // Avoid old messages overwriting last_message/last_message_time of the conversation
         this.run(
             `INSERT INTO contacts (owner_zalo_id, contact_id, display_name, avatar_url, is_friend, contact_type, unread_count, last_message, last_message_time)
              VALUES (?,?,?,?,0,?,?,?,?)
@@ -3828,28 +5750,44 @@ class DatabaseService {
     }
 
     /**
-     * Cập nhật reaction của 1 user lên 1 tin nhắn (PHP-like accumulation format)
+     * Updates one user's reaction on 1 message (PHP-like accumulation format)
      * Reactions stored as: { total, lastReact, emoji: { emojiChar: { total, users: { userId: count } } } }
      */
-    public updateMessageReaction(ownerZaloId: string, msgId: string, userId: string, icon: string): void {
+    public updateMessageReaction(ownerZaloId: string, msgId: string, userId: string, rawIcon: string, threadId?: string): void {
         if (!this.initialized || !msgId) return;
         try {
-            const row = this.queryOne<{ reactions: string }>(
-                'SELECT reactions FROM messages WHERE owner_zalo_id = ? AND msg_id = ?',
-                [ownerZaloId, String(msgId)]
-            );
+            // Edit EXACTLY 1 row, preferring a match within the conversation: msg_id is not unique within one account (Telegram: each
+            // channel / group has its own ID range). Before, it read + wrote by (owner, msg_id) → the reaction of a channel post with a duplicate ID
+            // (e.g. 💩17 🌚9) was added on top and then written to EVERY message with that ID in other conversations.
+            type ReactionRow = { id: number; reactions: string; channel: string | null };
+            const row = (threadId
+                ? this.queryOne<ReactionRow>(
+                    `SELECT id, reactions, channel FROM messages WHERE owner_zalo_id = ? AND msg_id = ? AND ${SAME_THREAD_SQL} LIMIT 1`,
+                    [ownerZaloId, String(msgId), String(threadId)]
+                )
+                : undefined)
+                ?? this.queryOne<ReactionRow>(
+                    'SELECT id, reactions, channel FROM messages WHERE owner_zalo_id = ? AND msg_id = ? LIMIT 1',
+                    [ownerZaloId, String(msgId)]
+                );
             if (!row) {
                 Logger.warn(`[DatabaseService] updateMessageReaction: msg_id=${msgId} not found`);
                 return;
             }
+            // Telegram: the count is a total returned by Telegram (UpdateMessageReactions / the SendReaction result), not
+            // accumulated the Zalo way
+            if (row.channel === 'telegram_user') return;
+            // Zalo: emoji saved earlier for the same reaction (haha 😄, cry 😢) → normalise to the current one (😆, 😭) and merge the old records
+            const isZaloRow = !row.channel || row.channel === 'zalo';
+            const icon = isZaloRow && rawIcon ? normalizeZaloReactionEmoji(rawIcon) : rawIcon;
 
             let parsed: any = {};
             try { parsed = JSON.parse(row.reactions || '{}'); } catch {}
 
-            // Migrate old format { userId: emojiChar } → new format
-            let reactions: { total: number; lastReact: string; emoji: Record<string, { total: number; users: Record<string, number> }> };
+            // Migrate old format { userId: emojiChar } → new format. lastByUser: each person's latest reaction (Zalo's reaction button shows it)
+            let reactions: { total: number; lastReact: string; lastByUser?: Record<string, string>; emoji: Record<string, { total: number; users: Record<string, number> }> };
             if (parsed && parsed.emoji && typeof parsed.emoji === 'object') {
-                reactions = parsed;
+                reactions = isZaloRow ? mergeZaloReactionAliases(parsed) : parsed;
             } else {
                 reactions = { total: 0, lastReact: '', emoji: {} };
                 for (const [uid, emo] of Object.entries(parsed as Record<string, string>)) {
@@ -3873,6 +5811,7 @@ class DatabaseService {
                         if (reactions.emoji[emo].total <= 0) delete reactions.emoji[emo];
                     }
                 }
+                if (reactions.lastByUser) delete reactions.lastByUser[userId];
             } else {
                 // PHP-like: accumulate
                 if (!reactions.emoji[icon]) {
@@ -3883,19 +5822,17 @@ class DatabaseService {
                 }
                 reactions.total++;
                 reactions.lastReact = icon;
+                reactions.lastByUser = { ...(reactions.lastByUser || {}), [userId]: icon };
             }
 
-            this.run(
-                'UPDATE messages SET reactions = ? WHERE owner_zalo_id = ? AND msg_id = ?',
-                [JSON.stringify(reactions), ownerZaloId, String(msgId)]
-            );
+            this.run('UPDATE messages SET reactions = ? WHERE id = ?', [JSON.stringify(reactions), row.id]);
         } catch (err: any) {
             Logger.error(`[DatabaseService] updateMessageReaction error: ${err.message}`);
         }
     }
 
     /**
-     * Cập nhật local_paths của một tin nhắn sau khi download ảnh
+     * Updates the local_paths of a message after the image is downloaded
      */
     public updateLocalPaths(ownerZaloId: string, msgId: string, localPaths: Record<string, string>): void {
         if (!this.initialized || !msgId) return;
@@ -3917,6 +5854,211 @@ class DatabaseService {
         }
     }
 
+    /** Marks the media (image/video) of a message as expired on the Zalo CDN: the UI shows "đã hết hạn" (expired), does not download again. */
+    public setMediaExpired(ownerZaloId: string, msgId: string, expired: boolean): void {
+        if (!this.initialized || !msgId) return;
+        try {
+            this.run(
+                'UPDATE messages SET media_expired = ? WHERE owner_zalo_id = ? AND msg_id = ?',
+                [expired ? 1 : 0, ownerZaloId, String(msgId)]
+            );
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] setMediaExpired error: ${err.message}`);
+        }
+    }
+
+    public isMediaExpired(ownerZaloId: string, msgId: string): boolean {
+        if (!this.initialized || !msgId) return false;
+        try {
+            const row = this.queryOne<{ media_expired: number }>(
+                'SELECT media_expired FROM messages WHERE owner_zalo_id = ? AND msg_id = ? LIMIT 1',
+                [ownerZaloId, String(msgId)]
+            );
+            return Number(row?.media_expired) === 1;
+        } catch {
+            return false;
+        }
+    }
+
+    // ─── Saved JPEG XL images → JPG URL (runs once in the background for each DB) ────────────
+
+    // v2: v1 only matched "/jxl/", so it missed URLs in JSON-escaped strings "\/" (params.hd, quote.attach), and messages in the old format
+    // kept the URL in the attachments column → runs again once for every DB.
+    private static readonly JXL_REPAIR_SETTING = 'zalo_jxl_to_jpg_v2';
+    private jxlRepairTimer: NodeJS.Timeout | null = null;
+    // Telegram discussion groups had their whole auto-pinned channel history stored as pins (1,088,955 rows on one account)
+    private static readonly PIN_TRIM_SETTING = 'remote_pins_trimmed_v1';
+    private pinTrimTimer: NodeJS.Timeout | null = null;
+
+    /**
+     * Messages saved before `normalizeZaloPhotoContent` existed still have `.jxl` image URLs (Chromium cannot display them) →
+     * switch to the JPG URL and drop the downloaded `.jxl` file. Runs in the background after the DB opens, in id ranges.
+     */
+    /**
+     * Official Account conversations whose last message is a zinstant news / notification (chat.webcontent / .v2): the old copies stored
+     * last_message "[Đính kèm]" (Attachment) → the OA's text ("📢 …"). Runs once per DB; new messages already have the right preview when saved.
+     */
+    private repairZaloZinstantPreviewsOnce(): void {
+        const key = 'repair_zalo_zinstant_preview_v1';
+        try {
+            if (this.getSetting(key) === '1') return;
+            const rows = this.query<{ owner_zalo_id: string; contact_id: string; last_message: string | null; content: string; msg_type: string }>(`
+                SELECT c.owner_zalo_id, c.contact_id, c.last_message, m.content, m.msg_type
+                FROM contacts c
+                JOIN messages m ON m.rowid = (
+                    SELECT m2.rowid FROM messages m2
+                    WHERE m2.owner_zalo_id = c.owner_zalo_id AND m2.thread_id = c.contact_id
+                    ORDER BY m2.timestamp DESC, m2.rowid DESC
+                    LIMIT 1
+                )
+                WHERE COALESCE(c.channel, 'zalo') = 'zalo'
+                  AND COALESCE(c.last_message, '') IN ('[Đính kèm]', '')
+                  AND m.msg_type IN ('chat.webcontent', 'chat.webcontent.v2')
+            `);
+            let repaired = 0;
+            for (const row of rows) {
+                const preview = zinstantPreviewText(row.content, row.msg_type);
+                if (!preview || preview === row.last_message) continue;
+                this.run('UPDATE contacts SET last_message = ? WHERE owner_zalo_id = ? AND contact_id = ?', [preview, row.owner_zalo_id, row.contact_id]);
+                repaired++;
+            }
+            this.setSetting(key, '1');
+            if (repaired) Logger.log(`[DatabaseService] Zalo OA zinstant previews repaired: ${repaired}`);
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] repairZaloZinstantPreviewsOnce: ${err?.message}`);
+        }
+    }
+
+    /**
+     * Contacts of a Telegram / Facebook account carry the channel 'zalo' (the column default; before 26.10.3 the profile save path did not
+     * write the channel): they are missing from the channel filter (e.g. "Tin nhắn đã lưu" (Saved Messages) in Telegram), and opening one sends from the Zalo channel.
+     * Fixed once, using the channel of the owning account (Telegram / Facebook accounts have no Zalo contacts).
+     */
+    private repairNonZaloContactChannelsOnce(): void {
+        const key = 'repair_contact_channel_v1';
+        try {
+            if (this.getSetting(key) === '1') return;
+            const where = `COALESCE(channel, 'zalo') = 'zalo'
+                  AND owner_zalo_id IN (SELECT zalo_id FROM accounts WHERE COALESCE(channel, 'zalo') <> 'zalo')`;
+            const count = this.queryOne<{ n: number }>(`SELECT COUNT(*) AS n FROM contacts WHERE ${where}`)?.n || 0;
+            if (count > 0) {
+                this.run(`UPDATE contacts SET channel = (SELECT a.channel FROM accounts a WHERE a.zalo_id = contacts.owner_zalo_id) WHERE ${where}`);
+                Logger.log(`[DatabaseService] Contact channels repaired: ${count}`);
+            }
+            this.setSetting(key, '1');
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] repairNonZaloContactChannelsOnce: ${err?.message}`);
+        }
+    }
+
+    private scheduleJxlImageRepair(): void {
+        if (this.jxlRepairTimer) clearTimeout(this.jxlRepairTimer);
+        this.jxlRepairTimer = setTimeout(() => {
+            this.jxlRepairTimer = null;
+            this.repairStoredJxlImages().catch(err => Logger.warn(`[DatabaseService] repairStoredJxlImages: ${err?.message}`));
+        }, 15000);
+        this.jxlRepairTimer.unref?.();
+    }
+
+    private async repairStoredJxlImages(): Promise<void> {
+        const target = currentDb();
+        if (!target || !this.initialized) return;
+        if (this.getSetting(DatabaseService.JXL_REPAIR_SETTING) === '1') return;
+        const maxRow = target.prepare('SELECT MAX(id) AS maxId FROM messages').get() as { maxId: number | null } | undefined;
+        const maxId = Number(maxRow?.maxId) || 0;
+        // Scan for "jxl" (not "/jxl/"): URLs inside nested JSON strings are escaped as "\/jxl\/".
+        const select = target.prepare(
+            `SELECT id, content, local_paths, quote_data, attachments FROM messages
+             WHERE id > ? AND id <= ?
+               AND (content LIKE '%jxl%' OR quote_data LIKE '%jxl%' OR attachments LIKE '%jxl%' OR local_paths LIKE '%.jxl%')`
+        );
+        const update = target.prepare('UPDATE messages SET content = ?, local_paths = ?, quote_data = ?, attachments = ? WHERE id = ?');
+        // Each run scans 10.000 rows (measured on a DB of 2,7 million messages: ≤ ~140 ms per run, the whole DB ~10 s), yielding the event loop
+        // between runs so the main process is not blocked.
+        const CHUNK = 10000;
+        const staleFiles: string[] = [];
+        let fixed = 0;
+        for (let from = 0; from < maxId; from += CHUNK) {
+            if (currentDb() !== target) return; // the workspace changed midway → the next DB open runs it again
+            const rows = select.all(from, from + CHUNK) as Array<{
+                id: number; content: string; local_paths: string | null; quote_data: string | null; attachments: string | null;
+            }>;
+            if (rows.length) {
+                target.transaction(() => {
+                    for (const row of rows) {
+                        const content = normalizeZaloPhotoContent(row.content);
+                        const quoteData = this.normalizeQuoteDataJxl(row.quote_data);
+                        const attachments = this.normalizeAttachmentsJxl(row.attachments);
+                        const localPaths = this.dropJxlLocalPaths(row.local_paths, staleFiles);
+                        if (content === row.content && quoteData === row.quote_data
+                            && attachments === row.attachments && localPaths === row.local_paths) continue;
+                        update.run(content, localPaths, quoteData, attachments, row.id);
+                        fixed++;
+                    }
+                })();
+            }
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        if (currentDb() !== target) return;
+        this.setSetting(DatabaseService.JXL_REPAIR_SETTING, '1');
+        for (const file of staleFiles) {
+            try { fs.unlinkSync(FileStorageService.resolveAbsolutePath(file)); } catch { /* deleted */ }
+        }
+        Logger.log(`[DatabaseService] Ảnh JPEG XL → JPG: sửa ${fixed} tin, xoá ${staleFiles.length} file .jxl`);
+    }
+
+    private normalizeQuoteDataJxl(quoteData: string | null): string | null {
+        if (!quoteData || !/jxl/i.test(quoteData)) return quoteData;
+        try {
+            const parsed = JSON.parse(quoteData);
+            if (!parsed || typeof parsed !== 'object') return quoteData;
+            const attach = normalizeZaloPhotoContent(parsed.attach);
+            const imageUrl = typeof parsed.imageUrl === 'string' ? toZaloJpgUrl(parsed.imageUrl) : parsed.imageUrl;
+            if (attach === parsed.attach && imageUrl === parsed.imageUrl) return quoteData;
+            return JSON.stringify({ ...parsed, attach, imageUrl });
+        } catch {
+            return quoteData;
+        }
+    }
+
+    /** Old-format Zalo messages (content "[Photo]") keep the image URL in the attachments column: an array of objects with hd/href/thumb. */
+    private normalizeAttachmentsJxl(attachments: string | null): string | null {
+        if (!attachments || !/jxl/i.test(attachments)) return attachments;
+        try {
+            const parsed = JSON.parse(attachments);
+            if (!Array.isArray(parsed)) return attachments;
+            let changed = false;
+            const next = parsed.map(item => {
+                const fixed = normalizeZaloPhotoContent(item);
+                if (fixed !== item) changed = true;
+                return fixed;
+            });
+            return changed ? JSON.stringify(next) : attachments;
+        } catch {
+            return attachments;
+        }
+    }
+
+    /** Removes the `.jxl` file path from local_paths (recorded so the file gets deleted); the bubble will show the JPG from the CDN and load it again. */
+    private dropJxlLocalPaths(localPaths: string | null, staleFiles: string[]): string | null {
+        if (!localPaths || !/\.jxl"/i.test(localPaths)) return localPaths;
+        try {
+            const parsed = JSON.parse(localPaths);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return localPaths;
+            let changed = false;
+            for (const [key, value] of Object.entries(parsed)) {
+                if (typeof value === 'string' && /\.jxl$/i.test(value)) {
+                    staleFiles.push(value);
+                    delete parsed[key];
+                    changed = true;
+                }
+            }
+            return changed ? JSON.stringify(parsed) : localPaths;
+        } catch {
+            return localPaths;
+        }
+    }
+
     /**
      * Bulk-replace media path prefix in ALL messages after moving the storage folder.
      * Handles both Windows backslash paths (JSON-escaped as \\) and forward-slash paths.
@@ -3932,7 +6074,7 @@ class DatabaseService {
             ];
             let updated = 0;
             // UDF: no parameter binding - all logic runs in pure JS callback
-            db!.function('_rewrite_local_path', (jsonStr: string): string => {
+            conn().function('_rewrite_local_path', (jsonStr: string): string => {
                 if (!jsonStr) return jsonStr;
                 let text = jsonStr;
                 let changed = false;
@@ -3942,7 +6084,7 @@ class DatabaseService {
                 if (changed) updated++;
                 return text;
             });
-            db!.exec(
+            conn().exec(
                 `UPDATE messages SET local_paths = _rewrite_local_path(local_paths)
                  WHERE local_paths IS NOT NULL AND local_paths != '' AND local_paths != '{}' AND local_paths != 'null'`
             );
@@ -3963,11 +6105,19 @@ class DatabaseService {
      */
     public migrateAllAbsolutePathsToRelative(): number {
         if (!this.initialized) return 0;
+        // This migration used to execute an UPDATE/UDF over every message with
+        // local_paths at every launch. On a multi-million-message database it
+        // blocks Electron's main process even after every path is already
+        // relative. Persist completion so the compatibility scan runs at most
+        // once for this database.
+        const migrationKey = 'migration_local_paths_relative_v2';
+        if (this.getSetting(migrationKey) === 'done') return 0;
+
         let migrationCount = 0;
         try {
             // JS UDF: receives local_paths JSON string, returns transformed string.
             // No Wasm param binding - all transformation runs in JavaScript.
-            db!.function('_migrate_local_path', (jsonStr: string): string => {
+            conn().function('_migrate_local_path', (jsonStr: string): string => {
                 if (!jsonStr) return jsonStr;
                 try {
                     const lp: Record<string, string> = JSON.parse(jsonStr);
@@ -3989,16 +6139,24 @@ class DatabaseService {
                 } catch { return jsonStr; }
             });
 
-            // Single UPDATE - UDF handles everything, no bound params needed
-            db!.exec(
+            // Only feed the UDF rows that can still contain an absolute path.
+            // JSON stores Windows separators escaped as `\\`, while an absolute
+            // Unix path includes `/media/`. Already-relative `media/...` values
+            // match neither condition.
+            conn().exec(
                 `UPDATE messages SET local_paths = _migrate_local_path(local_paths)
-                 WHERE local_paths IS NOT NULL AND local_paths != '' AND local_paths != '{}' AND local_paths != 'null'`
+                 WHERE local_paths IS NOT NULL
+                   AND local_paths != ''
+                   AND local_paths != '{}'
+                   AND local_paths != 'null'
+                   AND (instr(local_paths, ':\\\\') > 0 OR instr(local_paths, '/media/') > 0)`
             );
 
-            if (migrationCount > 0) {
-                this.save();
-                Logger.log(`[DatabaseService] migrateAllAbsolutePathsToRelative: ${migrationCount} paths converted`);
-            }
+            // better-sqlite3 persists through WAL immediately. Do not force a
+            // TRUNCATE checkpoint here: that can stall startup for minutes on
+            // a large database.
+            this.setSetting(migrationKey, 'done');
+            Logger.log(`[DatabaseService] migrateAllAbsolutePathsToRelative: ${migrationCount} paths converted`);
             return migrationCount;
         } catch (err: any) {
             Logger.error(`[DatabaseService] migrateAllAbsolutePathsToRelative error: ${err?.message ?? String(err)}`);
@@ -4064,14 +6222,20 @@ class DatabaseService {
     }
 
     /**
-     * Xóa nhiều tin nhắn theo danh sách msgId
+     * Deletes several messages by a list of msgId
      */
-    public deleteMessages(ownerZaloId: string, msgIds: string[]): void {
+    public deleteMessages(ownerZaloId: string, msgIds: string[], threadId?: string): void {
         if (!this.initialized || !msgIds.length) return;
         try {
-            const stmt = db!.prepare('DELETE FROM messages WHERE owner_zalo_id = ? AND msg_id = ?');
+            // Telegram: msg_id is unique only within 1 conversation → delete within that conversation only, never delete by a bare msg_id
+            const scoped = conn().prepare(`DELETE FROM messages WHERE owner_zalo_id = ? AND msg_id = ? AND ${SAME_THREAD_SQL}`);
+            const unscoped = conn().prepare(
+                `DELETE FROM messages WHERE owner_zalo_id = ? AND msg_id = ? AND COALESCE(channel, 'zalo') NOT IN ('telegram_user', 'telegram_bot')`,
+            );
             for (const msgId of msgIds) {
-                stmt.run(ownerZaloId, String(msgId));
+                const scope = this.messageIdScope(ownerZaloId, String(msgId), threadId);
+                if (scope.params.length) scoped.run(ownerZaloId, String(msgId), scope.params[0]);
+                else unscoped.run(ownerZaloId, String(msgId));
             }
             this.save();
             Logger.log(`[DatabaseService] Deleted ${msgIds.length} messages for ${ownerZaloId}`);
@@ -4081,12 +6245,12 @@ class DatabaseService {
     }
 
     /**
-     * Đánh dấu tin nhắn bị xoá bởi trưởng/phó nhóm (không xoá khỏi DB, chỉ set deleted_by)
+     * Marks a message as deleted by the group owner / admin (not removed from the DB, only sets deleted_by)
      */
     public markMessageDeletedByAdmin(ownerZaloId: string, msgIds: string[], deletedByUid: string): void {
         if (!this.initialized || !msgIds.length) return;
         try {
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `UPDATE messages SET deleted_by = ? WHERE owner_zalo_id = ? AND msg_id = ?`
             );
             for (const msgId of msgIds) {
@@ -4101,7 +6265,7 @@ class DatabaseService {
 
     public getTotalUnread(ownerZaloId: string): number {
         const row = this.queryOne<{ total: number }>(
-            'SELECT SUM(unread_count) as total FROM contacts WHERE owner_zalo_id = ?',
+            `SELECT SUM(unread_count) as total FROM contacts WHERE owner_zalo_id = ?${this.notUpgradedGroupSql()}`,
             [ownerZaloId]
         );
         return row?.total || 0;
@@ -4109,7 +6273,7 @@ class DatabaseService {
 
     // ─── Friend Cache Operations ──────────────────────────────────────────
 
-    /** Kiểm tra nhanh 1 userId có trong bảng friends không */
+    /** Quick check whether a userId is in the friends table */
     public checkIsFriend(ownerZaloId: string, userId: string): boolean {
         if (!this.initialized) return false;
         // 1. Check dedicated friends table (populated by saveFriends / addFriend)
@@ -4127,12 +6291,12 @@ class DatabaseService {
         return contactRow?.is_friend === 1;
     }
 
-    /** Lưu toàn bộ danh sách bạn bè vào DB (upsert) - batch: single prepare + single save */
+    /** Saves the whole friend list to the DB (upsert) - batch: single prepare + single save */
     public saveFriends(ownerZaloId: string, friends: Array<{ userId: string; displayName?: string; zaloName?: string; avatar?: string; phoneNumber?: string }>): void {
         if (!this.initialized) return;
         const now = Date.now();
         try {
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `INSERT INTO friends (owner_zalo_id, user_id, display_name, avatar, phone, updated_at)
                  VALUES (?,?,?,?,?,?)
                  ON CONFLICT(owner_zalo_id, user_id) DO UPDATE SET
@@ -4154,12 +6318,12 @@ class DatabaseService {
 
     /**
      * Batch upsert contacts - single prepare + single disk write.
-     * Dùng cho fetchAllFriendsInBackground thay vì gọi saveContact() từng dòng.
+     * Used by fetchAllFriendsInBackground instead of calling saveContact() row by row.
      */
     public saveContactsBatch(contacts: Array<Omit<Contact, 'id'>>): void {
         if (!this.initialized || contacts.length === 0) return;
         try {
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `INSERT INTO contacts (owner_zalo_id, contact_id, display_name, avatar_url, phone, is_friend, contact_type, unread_count, last_message, last_message_time)
                  VALUES (?,?,?,?,?,?,?,?,?,?)
                  ON CONFLICT(owner_zalo_id, contact_id) DO UPDATE SET
@@ -4185,8 +6349,8 @@ class DatabaseService {
     }
 
     /**
-     * Kiểm tra nhanh 1 contact có tồn tại trong DB không (single-row lookup).
-     * Tránh load toàn bộ contacts chỉ để check 1 row.
+     * Quick check whether 1 contact exists in the DB (single-row lookup).
+     * Avoids loading all contacts just to check 1 row.
      */
     public getContactById(ownerZaloId: string, contactId: string): Contact | undefined {
         if (!this.initialized) return undefined;
@@ -4196,7 +6360,7 @@ class DatabaseService {
         );
     }
 
-    /** Lấy danh sách bạn bè đã cache từ DB */
+    /** Gets the cached friend list from the DB */
     public getFriends(ownerZaloId: string): Array<{ userId: string; displayName: string; avatar: string; phoneNumber: string; updatedAt: number }> {
         if (!this.initialized) return [];
         try {
@@ -4217,7 +6381,7 @@ class DatabaseService {
         }
     }
 
-    /** Trả về timestamp lần cuối cache bạn bè, 0 nếu chưa có */
+    /** Returns the timestamp of the last friend-list cache, 0 if none */
     public getFriendsLastFetched(ownerZaloId: string): number {
         if (!this.initialized) return 0;
         try {
@@ -4234,8 +6398,8 @@ class DatabaseService {
     // ─── Friend Request Cache Operations ─────────────────────────────────
 
     /**
-     * Lưu/cập nhật một lời mời kết bạn vào DB
-     * @param direction 'received' = người khác gửi cho mình | 'sent' = mình gửi đi
+     * Saves / updates a friend request in the DB
+     * @param direction 'received' = the other person sent it to me | 'sent' = I sent it
      */
     public upsertFriendRequest(
         ownerZaloId: string,
@@ -4270,7 +6434,7 @@ class DatabaseService {
         }
     }
 
-    /** Lưu hàng loạt lời mời (replace toàn bộ cho direction đó) */
+    /** Saves a batch of requests (replaces everything for that direction) */
     public saveFriendRequests(
         ownerZaloId: string,
         requests: Array<{ userId: string; displayName?: string; avatar?: string; phone?: string; msg?: string; createdAt?: number }>,
@@ -4278,13 +6442,13 @@ class DatabaseService {
     ): void {
         if (!this.initialized) return;
         try {
-            // Xóa toàn bộ record cũ cho direction này rồi insert mới
+            // Delete all old records for this direction, then insert the new ones
             this.runNoSave(
                 `DELETE FROM friend_requests WHERE owner_zalo_id = ? AND direction = ?`,
                 [ownerZaloId, direction]
             );
             const now = Date.now();
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `INSERT OR IGNORE INTO friend_requests (owner_zalo_id, user_id, display_name, avatar, phone, direction, msg, created_at, updated_at)
                  VALUES (?,?,?,?,?,?,?,?,?)`
             );
@@ -4299,7 +6463,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy danh sách lời mời từ DB */
+    /** Gets the list of requests from the DB */
     public getFriendRequests(
         ownerZaloId: string,
         direction: 'received' | 'sent'
@@ -4328,7 +6492,7 @@ class DatabaseService {
         }
     }
 
-    /** Xóa một lời mời kết bạn khỏi DB (khi chấp nhận/từ chối/hủy) */
+    /** Deletes one friend request from the DB (when accepted / refused / cancelled) */
     public removeFriendRequest(ownerZaloId: string, userId: string, direction: 'received' | 'sent'): void {
         if (!this.initialized) return;
         try {
@@ -4341,7 +6505,7 @@ class DatabaseService {
         }
     }
 
-    /** Thêm bạn bè mới vào bảng friends khi accept lời mời */
+    /** Adds a new friend to the friends table when a request is accepted */
     public addFriend(
         ownerZaloId: string,
         friend: { userId: string; displayName?: string; avatar?: string; phone?: string }
@@ -4363,7 +6527,7 @@ class DatabaseService {
         }
     }
 
-    /** Xóa bạn bè khỏi bảng friends */
+    /** Deletes a friend from the friends table */
     public removeFriend(ownerZaloId: string, userId: string): void {
         if (!this.initialized) return;
         try {
@@ -4376,7 +6540,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy timestamp lần cuối cache lời mời */
+    /** Gets the timestamp of the last friend-request cache */
     public getFriendRequestsLastFetched(ownerZaloId: string, direction: 'received' | 'sent'): number {
         if (!this.initialized) return 0;
         try {
@@ -4392,48 +6556,88 @@ class DatabaseService {
 
     public markAsRead(ownerZaloId: string, contactId: string): void {
         if (!this.initialized) return;
-        this.runNoSave('UPDATE contacts SET unread_count = 0 WHERE owner_zalo_id = ? AND contact_id = ?', [ownerZaloId, contactId]);
-        this.runNoSave('UPDATE messages SET status = \'read\' WHERE owner_zalo_id = ? AND thread_id = ? AND is_sent = 0', [ownerZaloId, contactId]);
+        this.runNoSave('UPDATE contacts SET unread_count = 0 WHERE owner_zalo_id = ? AND contact_id = ? AND unread_count != 0', [ownerZaloId, contactId]);
+        // Only look at the newest MARK_READ_SCOPE messages (the thread index, looked up by rowid): an unread message is always the newest, and
+        // the 'read' state of a RECEIVED message is not used for display. Before, is_sent/status was filtered over the whole conversation → scans
+        // every message on each open (113k messages ≈ 0,9–2 s on a cold disk), blocking main so db:getMessages has to queue.
+        this.runNoSave(
+            `UPDATE messages SET status = 'read'
+             WHERE id IN (SELECT id FROM messages WHERE owner_zalo_id = ? AND thread_id = ? ORDER BY timestamp DESC LIMIT ?)
+               AND is_sent = 0 AND status != 'read'`,
+            [ownerZaloId, contactId, MARK_READ_SCOPE],
+        );
         this.save();
     }
 
-    /** Đánh dấu tin nhắn là đã thu hồi (is_recalled = 1, giữ nguyên row, lưu nội dung gốc vào recalled_content) */
-    public markMessageRecalled(ownerZaloId: string, msgId: string): void {
+    /**
+     * Row scope for operations by msg_id. Telegram: msg_id is unique only within 1 conversation (each channel / supergroup has its own range
+     * of numbers) → with a `threadId` and the message inside that conversation, only that conversation is touched; otherwise a Telegram row is never touched
+     * by a bare msg_id (a channel post with the same number would be overwritten / deleted). Zalo / Facebook: msg_id is unique - keeps the old way
+     * when threadId does not match.
+     */
+    private messageIdScope(ownerZaloId: string, msgId: string, threadId?: string): { sql: string; params: string[] } {
+        const thread = String(threadId || '');
+        if (thread && (
+            this.queryOne<any>(`SELECT 1 FROM messages WHERE owner_zalo_id = ? AND msg_id = ? AND ${SAME_THREAD_SQL} LIMIT 1`,
+                [ownerZaloId, String(msgId), thread])
+            || this.queryOne<any>(`SELECT 1 FROM messages WHERE owner_zalo_id = ? AND cli_msg_id = ? AND ${SAME_THREAD_SQL} LIMIT 1`,
+                [ownerZaloId, String(msgId), thread])
+        )) {
+            return { sql: ` AND ${SAME_THREAD_SQL}`, params: [thread] };
+        }
+        return { sql: ` AND COALESCE(channel, 'zalo') NOT IN ('telegram_user', 'telegram_bot')`, params: [] };
+    }
+
+    /** Marks a message as unsent, keeping both the content and the original media type so it can be viewed again. */
+    public markMessageRecalled(ownerZaloId: string, msgId: string, threadId?: string): void {
         if (!this.initialized || !msgId) return;
         const recalledContent = JSON.stringify({ msg: 'Tin nhắn đã bị thu hồi' });
+        const scope = this.messageIdScope(ownerZaloId, String(msgId), threadId);
 
-        // Lưu nội dung gốc vào recalled_content trước khi ghi đè
+        // Keep the original content/type on the first recall event. Zalo can
+        // deliver duplicate undo events; a duplicate must never overwrite the
+        // preserved media metadata with the recalled placeholder.
         const existing = this.queryOne<any>(
-            'SELECT msg_id, content FROM messages WHERE owner_zalo_id = ? AND msg_id = ?',
-            [ownerZaloId, String(msgId)]
+            `SELECT msg_id, content, msg_type, recalled_content, recalled_msg_type FROM messages WHERE owner_zalo_id = ? AND msg_id = ?${scope.sql}`,
+            [ownerZaloId, String(msgId), ...scope.params]
         ) || this.queryOne<any>(
-            'SELECT msg_id, content FROM messages WHERE owner_zalo_id = ? AND cli_msg_id = ? AND msg_type != \'recalled\'',
-            [ownerZaloId, String(msgId)]
+            `SELECT msg_id, content, msg_type, recalled_content, recalled_msg_type FROM messages WHERE owner_zalo_id = ? AND cli_msg_id = ? AND msg_type != 'recalled'${scope.sql}`,
+            [ownerZaloId, String(msgId), ...scope.params]
         );
-        const originalContent = existing?.content ?? null;
+        // No message (not saved / out of scope) → nothing to mark (the UPDATE below does not match any row either)
+        if (!existing) return;
+        const originalContent = existing?.recalled_content ?? existing?.content ?? null;
+        const originalMsgType = existing?.recalled_msg_type || (existing?.msg_type !== 'recalled' ? existing?.msg_type : null);
 
-        const SQL = 'UPDATE messages SET is_recalled = 1, msg_type = "recalled", content = ?, recalled_content = ? WHERE owner_zalo_id = ? AND ';
-        if (this.queryOne<any>('SELECT 1 FROM messages WHERE owner_zalo_id = ? AND msg_id = ?', [ownerZaloId, String(msgId)])) {
-            this.run(SQL + `msg_id = ?`, [recalledContent, originalContent, ownerZaloId, String(msgId)]);
+        const SQL = `UPDATE messages SET
+            is_recalled = 1,
+            status = 'recalled',
+            msg_type = 'recalled',
+            content = ?,
+            recalled_content = CASE WHEN recalled_content IS NULL OR recalled_content = '' THEN ? ELSE recalled_content END,
+            recalled_msg_type = CASE WHEN recalled_msg_type IS NULL OR recalled_msg_type = '' THEN ? ELSE recalled_msg_type END
+            WHERE owner_zalo_id = ? AND `;
+        if (this.queryOne<any>(`SELECT 1 FROM messages WHERE owner_zalo_id = ? AND msg_id = ?${scope.sql}`, [ownerZaloId, String(msgId), ...scope.params])) {
+            this.run(SQL + `msg_id = ?${scope.sql}`, [recalledContent, originalContent, originalMsgType, ownerZaloId, String(msgId), ...scope.params]);
         } else {
-            this.run(SQL + `cli_msg_id = ? AND msg_type != 'recalled'`, [recalledContent, originalContent, ownerZaloId, String(msgId)]);
+            this.run(SQL + `cli_msg_id = ? AND msg_type != 'recalled'${scope.sql}`, [recalledContent, originalContent, originalMsgType, ownerZaloId, String(msgId), ...scope.params]);
         }
     }
 
-    /** Nếu tin nhắn bị thu hồi là last_message của conversation, cập nhật preview */
+    /** If the unsent message is the conversation's last_message, updates the preview */
     public updateLastMessageIfRecalled(ownerZaloId: string, threadId: string, msgId: string): void {
         if (!this.initialized || !threadId) return;
         try {
             const contact = this.queryOne<any>('SELECT last_message FROM contacts WHERE owner_zalo_id = ? AND contact_id = ?', [ownerZaloId, threadId]);
             if (!contact) return;
             const lastMsg = this.queryOne<any>(
-                'SELECT content, msg_type, timestamp FROM messages WHERE owner_zalo_id = ? AND thread_id = ? AND msg_id = ?',
+                `SELECT content, msg_type, timestamp FROM messages WHERE owner_zalo_id = ? AND ${SAME_THREAD_SQL} AND msg_id = ?`,
                 [ownerZaloId, threadId, String(msgId)]
             );
             if (lastMsg) {
                 this.run(
                     'UPDATE contacts SET last_message = ? WHERE owner_zalo_id = ? AND contact_id = ?',
-                    ['Tin nhắn đã bị thu hồi', ownerZaloId, threadId]
+                    [tr('Tin nhắn đã bị thu hồi'), ownerZaloId, threadId]
                 );
             }
         } catch (err: any) {
@@ -4443,19 +6647,64 @@ class DatabaseService {
 
     public getMessageById(ownerZaloId: string, msgId: string, threadId?: string): Message | undefined {
         if (!this.initialized || !msgId) return undefined;
-        if (threadId) {
-            return this.queryOne<Message>(
-                'SELECT * FROM messages WHERE owner_zalo_id = ? AND thread_id = ? AND msg_id = ?',
-                [ownerZaloId, threadId, String(msgId)]
+        const m = String(msgId);
+        // Zalo TQuote points at globalMsgId; media events may have been persisted
+        // with a distinct cli_msg_id, while ordinary text commonly has both IDs
+        // equal. The old `(msg_id = ? OR cli_msg_id = ?)` OR defeats the
+        // (msg_id, owner, channel, thread_id) unique index → full scan (measured ~28s
+        // on an account of 1.3M messages). Split into 2 index lookups instead of OR.
+        //
+        // 1) Look up msg_id first (unique index). msg_id is unique only per (owner,
+        //    channel, thread); with Telegram msg_id can repeat across chats, so
+        //    make the choice deterministic with `id DESC` (the newest row wins).
+        //    Conversation: SAME_THREAD_SQL (thread_id = ? makes SQLite scan the whole conversation).
+        const byMsgId = threadId
+            ? this.queryOne<Message>(
+                `SELECT * FROM messages
+                 WHERE owner_zalo_id = ? AND msg_id = ? AND ${SAME_THREAD_SQL}
+                 ORDER BY id DESC LIMIT 1`,
+                [ownerZaloId, m, threadId]
+            )
+            : this.queryOne<Message>(
+                `SELECT * FROM messages
+                 WHERE owner_zalo_id = ? AND msg_id = ?
+                 ORDER BY id DESC LIMIT 1`,
+                [ownerZaloId, m]
             );
-        }
-        return this.queryOne<Message>(
-            'SELECT * FROM messages WHERE owner_zalo_id = ? AND msg_id = ?',
-            [ownerZaloId, String(msgId)]
-        );
+        if (byMsgId) return byMsgId;
+        // 2) Fallback sang cli_msg_id (idx_messages_cli) cho tin media/quote
+        //    stores only the client id.
+        return threadId
+            ? this.queryOne<Message>(
+                `SELECT * FROM messages
+                 WHERE owner_zalo_id = ? AND cli_msg_id = ? AND ${SAME_THREAD_SQL}
+                 ORDER BY id DESC LIMIT 1`,
+                [ownerZaloId, m, threadId]
+            )
+            : this.queryOne<Message>(
+                `SELECT * FROM messages
+                 WHERE owner_zalo_id = ? AND cli_msg_id = ?
+                 ORDER BY id DESC LIMIT 1`,
+                [ownerZaloId, m]
+            );
     }
 
-    /** Batch lookup: lấy nhiều messages theo IDs trong 1 query */
+    /**
+     * Zalo reminder card (shared/zalo/zaloReminderCard): saves the whole title looked up on the group board as
+     * `fullTitle` in the message content, so the card shows it without asking Zalo again. False when the message is
+     * missing or is not a reminder card.
+     */
+    public saveZaloReminderFullTitle(ownerZaloId: string, msgId: string, threadId: string | undefined, fullTitle: string): boolean {
+        if (!this.initialized || !msgId || !String(fullTitle || '').trim()) return false;
+        const row = this.getMessageById(ownerZaloId, msgId, threadId) as (Message & { id?: number }) | undefined;
+        if (!row?.id || !parseZaloReminderCard(row.content)) return false;
+        const content = withReminderFullTitle(String(row.content || ''), fullTitle);
+        if (!content) return false;
+        this.run('UPDATE messages SET content = ? WHERE id = ?', [content, row.id]);
+        return true;
+    }
+
+    /** Batch lookup: fetch many messages by IDs in 1 query */
     public getMessagesByIds(ownerZaloId: string, msgIds: string[]): Message[] {
         if (!this.initialized || !msgIds.length) return [];
         const placeholders = msgIds.map(() => '?').join(',');
@@ -4465,7 +6714,7 @@ class DatabaseService {
         );
     }
 
-    /** Xóa hội thoại khỏi DB (xóa contact + toàn bộ tin nhắn) */
+    /** Deletes a conversation from the DB (deletes the contact + all its messages) */
     public deleteConversation(ownerZaloId: string, contactId: string): void {
         if (!this.initialized) return;
         try {
@@ -4497,7 +6746,7 @@ class DatabaseService {
 
     // ─── Image URL Helpers ────────────────────────────────────────────────
 
-    /** Trích xuất URL ảnh từ object content Zalo */
+    /** Extract the image URL from a Zalo content object */
     public static extractImageUrlFromContent(contentRaw: any): string {
         if (!contentRaw || typeof contentRaw !== 'object') return '';
         let p: any = contentRaw.params;
@@ -4506,8 +6755,8 @@ class DatabaseService {
     }
 
     /**
-     * Chuyển đổi cliMsgType (số nguyên từ TQuote) sang msgType (string dùng trong zca-js)
-     * Ánh xạ ngược của getClientMessageType() trong zca-js/utils.js
+     * Converts cliMsgType (an integer from TQuote) to msgType (the string used by zca-js)
+     * The reverse mapping of getClientMessageType() in zca-js/utils.js
      */
     public static clientMsgTypeToMsgType(cliMsgType: number): string {
         switch (cliMsgType) {
@@ -4525,20 +6774,20 @@ class DatabaseService {
         }
     }
 
-    /** Trích xuất URL ảnh từ quote data */
+    /** Extract the image URL from quote data */
     public extractImageUrlFromQuote(rawQuote: any): string {
         if (!rawQuote) return '';
         const attach = rawQuote.attach;
         const msg = rawQuote.msg;
 
-        /** chỉ trả về URL ảnh CDN, tránh trả về href trang web thông thường */
+        /** only returns CDN image URLs, avoiding a plain web page href */
         const isImageUrl = (url: string): boolean => {
             if (!url) return false;
             return /\.(jpe?g|png|gif|webp|bmp)(\?|$)/i.test(url) ||
                 /zdn\.vn|zadn\.vn|cloudfront\.net/i.test(url);
         };
 
-        // 1. Thử attach
+        // 1. Try attach
         if (attach) {
             try {
                 const parsed = typeof attach === 'string' ? JSON.parse(attach) : attach;
@@ -4549,22 +6798,22 @@ class DatabaseService {
                 }
             } catch {}
         }
-        // 2. Thử msg
+        // 2. Try msg
         const msgObj: any = (msg && typeof msg === 'string' && msg !== '' && msg !== 'null')
             ? (() => { try { return JSON.parse(msg); } catch { return null; } })()
             : (msg && typeof msg === 'object' ? msg : null);
 
         if (msgObj && typeof msgObj === 'object') {
             const action = String(msgObj.action || '');
-            // Parse params để lấy hd/rawUrl
+            // Parse params to get hd / rawUrl
             let p: any = msgObj.params;
             if (typeof p === 'string') { try { p = JSON.parse(p); } catch { p = null; } }
             if (p?.hd || p?.rawUrl) return p.hd || p.rawUrl;
-            // Link preview: chỉ dùng thumb (thumbnail), KHÔNG dùng href (URL trang web)
+            // Link preview: use only the thumb (thumbnail), NOT the href (the web page URL)
             if (action === 'recommened.link' || action === 'recommended.link') {
                 return String(msgObj.thumb || '');
             }
-            // Các loại khác: chỉ trả href nếu trông như ảnh CDN
+            // Other types: return href only if it looks like a CDN image
             const hrefUrl = String(msgObj.href || '');
             if (hrefUrl && isImageUrl(hrefUrl)) return hrefUrl;
             return String(msgObj.thumb || '');
@@ -4572,7 +6821,11 @@ class DatabaseService {
         return '';
     }
 
+    /** DB path of the running code (see currentDb). */
     public getDbPath(): string {
+        const scope = currentDbScope();
+        if (scope?.kind === 'path') return scope.dbPath;
+        if (scope?.kind === 'ui' && uiDb && getUiRemoteWorkspace()) return uiDbPath;
         return this.dbPath;
     }
 
@@ -4596,12 +6849,29 @@ class DatabaseService {
         try {
             const tables = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='links'`);
             if (tables.length === 0) {
-                db!.exec(`CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_zalo_id TEXT NOT NULL, thread_id TEXT NOT NULL, msg_id TEXT NOT NULL, url TEXT NOT NULL, title TEXT DEFAULT '', domain TEXT DEFAULT '', thumb_url TEXT DEFAULT '', timestamp INTEGER NOT NULL, UNIQUE(owner_zalo_id, msg_id))`);
-                db!.exec(`CREATE INDEX IF NOT EXISTS idx_links_thread ON links(owner_zalo_id, thread_id, timestamp)`);
+                conn().exec(`CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_zalo_id TEXT NOT NULL, thread_id TEXT NOT NULL, msg_id TEXT NOT NULL, url TEXT NOT NULL, title TEXT DEFAULT '', domain TEXT DEFAULT '', thumb_url TEXT DEFAULT '', timestamp INTEGER NOT NULL, UNIQUE(owner_zalo_id, msg_id))`);
+                conn().exec(`CREATE INDEX IF NOT EXISTS idx_links_thread ON links(owner_zalo_id, thread_id, timestamp)`);
                 this.save();
             }
         } catch {}
 
+        // Backfill links from old messages (data that predates the links table): once / conversation / session, new messages save links right when received
+        // (saveLink, saveFBMessage). Before, it ran on every open of the Links tab: a conversation without links was rescanned in full, and
+        // the Facebook message query scanned all messages of the Zalo / Telegram conversation (never matched), 113k messages ≈ 0,7 s.
+        const backfillKey = `${this.getDbPath()}|${ownerZaloId}|${threadId}`;
+        if (!linksBackfilledThreads.has(backfillKey)) {
+            linksBackfilledThreads.add(backfillKey);
+            this.backfillThreadLinks(ownerZaloId, threadId);
+        }
+
+        return this.query(
+            'SELECT * FROM links WHERE owner_zalo_id = ? AND thread_id = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+            [ownerZaloId, threadId, limit, offset]
+        );
+    }
+
+    /** getLinks: backfills the links table from messages saved before the table existed (Zalo links not yet in the table; URLs in Facebook messages). */
+    private backfillThreadLinks(ownerZaloId: string, threadId: string): void {
         // Backfill from messages table - only if no links exist yet for this thread
         try {
             const existing = this.queryOne<any>(
@@ -4614,7 +6884,7 @@ class DatabaseService {
                     [ownerZaloId, threadId]
                 );
                 if (msgs.length > 0) {
-                    const stmt = db!.prepare(
+                    const stmt = conn().prepare(
                         'INSERT OR IGNORE INTO links (owner_zalo_id, thread_id, msg_id, url, title, domain, thumb_url, timestamp) VALUES (?,?,?,?,?,?,?,?)'
                     );
                     let backfilled = 0;
@@ -4638,8 +6908,13 @@ class DatabaseService {
             }
         } catch {}
 
-        // Also backfill from FB text messages containing URLs
+        // Backfill from Facebook messages that have URLs, only Facebook conversations (the newest message is a Facebook message)
         try {
+            const newest = this.queryOne<{ channel: string | null }>(
+                'SELECT channel FROM messages WHERE owner_zalo_id = ? AND thread_id = ? ORDER BY timestamp DESC LIMIT 1',
+                [ownerZaloId, threadId]
+            );
+            if (newest?.channel !== 'facebook') return;
             const fbMsgs = this.query<any>(
                 `SELECT msg_id, content, timestamp FROM messages
                  WHERE owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
@@ -4649,7 +6924,7 @@ class DatabaseService {
             );
             if (fbMsgs.length > 0) {
                 const urlRegex = /(https?:\/\/[^\s"'<>]+)/g;
-                const stmt = db!.prepare(
+                const stmt = conn().prepare(
                     'INSERT OR IGNORE INTO links (owner_zalo_id, thread_id, msg_id, url, title, domain, thumb_url, timestamp) VALUES (?,?,?,?,?,?,?,?)'
                 );
                 let backfilled = 0;
@@ -4657,7 +6932,8 @@ class DatabaseService {
                     const text = m.content || '';
                     const matches = text.match(urlRegex);
                     if (!matches) continue;
-                    for (const url of matches) {
+                    // Trailing punctuation / closing brackets are not part of the link (as in the chat frame, shared/chat/urlText)
+                    for (const url of matches.map(trimUrlEnd).filter(isLinkableUrl)) {
                         try {
                             const domain = new URL(url).hostname;
                             stmt.run(ownerZaloId, threadId, m.msg_id + '_' + url.slice(0, 20), url, url, domain, '', m.timestamp);
@@ -4668,11 +6944,6 @@ class DatabaseService {
                 if (backfilled > 0) this.save();
             }
         } catch {}
-
-        return this.query(
-            'SELECT * FROM links WHERE owner_zalo_id = ? AND thread_id = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            [ownerZaloId, threadId, limit, offset]
-        );
     }
 
     // ─── Group Member Cache ───────────────────────────────────────────────
@@ -4684,14 +6955,13 @@ class DatabaseService {
     ): void {
         if (!this.initialized) return;
         const now = Date.now();
-        const stmt = db!.prepare(`
-            INSERT OR REPLACE INTO page_group_member
-                (owner_zalo_id, group_id, member_id, display_name, avatar, role, username, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const m of members) {
-            stmt.run(ownerZaloId, groupId, m.memberId, m.displayName || '', m.avatar || '', m.role || 0, m.username || '', now);
-        }
+        const stmt = conn().prepare(GROUP_MEMBER_UPSERT_SQL);
+        // 1 transaction for the whole list (a group of several thousand members: each command committing by itself blocks the main thread many times longer)
+        conn().transaction(() => {
+            for (const m of members) {
+                stmt.run(ownerZaloId, groupId, m.memberId, m.displayName || '', m.avatar || '', m.role || 0, m.username || '', now);
+            }
+        })();
         this.save();
         Logger.log(`[DB] Saved ${members.length} group members for group ${groupId}`);
     }
@@ -4703,19 +6973,18 @@ class DatabaseService {
         member: { memberId: string; displayName: string; avatar: string; role: number; username?: string }
     ): void {
         if (!this.initialized) return;
-        db!.prepare(
-            `INSERT OR REPLACE INTO page_group_member
-                (owner_zalo_id, group_id, member_id, display_name, avatar, role, username, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        ).run(ownerZaloId, groupId, member.memberId, member.displayName || '', member.avatar || '', member.role || 0, member.username || '', Date.now());
+        conn().prepare(GROUP_MEMBER_UPSERT_SQL)
+            .run(ownerZaloId, groupId, member.memberId, member.displayName || '', member.avatar || '', member.role || 0, member.username || '', Date.now());
         this.save();
-        Logger.log(`[DB] Upserted member ${member.memberId} role=${member.role} in group ${groupId}`);
+        // Individual member hydration is expected during Telegram catch-up;
+        // emitting one line per member makes the Electron log unusable.
+        // Logger.log(`[DB] Upserted member ${member.memberId} role=${member.role} in group ${groupId}`);
     }
 
     /** Remove a SINGLE group member from DB */
     public removeGroupMember(ownerZaloId: string, groupId: string, memberId: string): void {
         if (!this.initialized) return;
-        db!.prepare(
+        conn().prepare(
             `DELETE FROM page_group_member WHERE owner_zalo_id = ? AND group_id = ? AND member_id = ?`
         ).run(ownerZaloId, groupId, memberId);
         this.save();
@@ -4740,7 +7009,106 @@ class DatabaseService {
         );
     }
 
-    /** Lấy tất cả thành viên nhóm cho tất cả các nhóm của một tài khoản (bulk load) */
+    /** The connection already has the SQL function `deplao_fold` (the main DB and the secondary DB of withDbPath are different connections). */
+    private static readonly foldFunctionDbs = new WeakSet<object>();
+
+    /** SQL function `deplao_fold(text)`: strips Vietnamese diacritics + lowercase (foldSearchText), for searching / sorting member names. */
+    private ensureFoldFunction(): void {
+        if (!currentDb() || DatabaseService.foldFunctionDbs.has(conn())) return;
+        conn().function('deplao_fold', { deterministic: true }, (value: unknown) => foldSearchText(value));
+        DatabaseService.foldFunctionDbs.add(conn());
+    }
+
+    /**
+     * One page of group members (the "Thành viên" (Members) panel of the chat frame): every member already in the DB: member scan,
+     * hidden members, members collected from Telegram message history, API sync. Search by name / @username / id, accent- and case-insensitive.
+     * Fixed order for paging: group owner, deputy / admin, member; people with a name before people with only an
+     * id; then by name. `ownerRole` = the role value of the group owner for the channel (Zalo 2, Telegram 1; shared/chat/groupMemberRoles).
+     * @username: from the row; if the row has none, the Telegram @username known for that person is used (telegram_peers). `namedOnly`: skips
+     * people without a name (id only), the @mention box.
+     */
+    public getGroupMembersPage(
+        ownerZaloId: string,
+        groupId: string,
+        options: { query?: string; limit?: number; offset?: number; ownerRole?: number; namedOnly?: boolean } = {},
+    ): {
+        members: Array<{ member_id: string; display_name: string; avatar: string; role: number; username: string; updated_at: number }>;
+        total: number;
+    } {
+        if (!this.initialized || !ownerZaloId || !groupId) return { members: [], total: 0 };
+        this.ensureFoldFunction();
+        const limit = Math.min(Math.max(Math.floor(Number(options.limit) || 50), 1), 500);
+        const offset = Math.max(Math.floor(Number(options.offset) || 0), 0);
+        const ownerRole = Number(options.ownerRole) === 1 ? 1 : 2;
+        const { join, username } = this.groupMemberSource();
+        // A member id made only of digits (drops the junk from old parse errors such as "profiles"), as in CRM Groups
+        const conditions = [`gm.owner_zalo_id = ?`, `gm.group_id = ?`, `gm.member_id GLOB '[0-9]*'`, `gm.member_id NOT GLOB '*[^0-9]*'`];
+        const params: unknown[] = [ownerZaloId, groupId];
+        if (options.namedOnly) conditions.push(`TRIM(COALESCE(gm.display_name, '')) <> ''`, `gm.display_name <> gm.member_id`);
+        const query = foldSearchText(options.query);
+        if (query) {
+            const like = `%${escapeLikePattern(query)}%`;
+            conditions.push(`(deplao_fold(gm.display_name) LIKE ? ESCAPE '\\' OR deplao_fold(${username}) LIKE ? ESCAPE '\\' OR gm.member_id LIKE ? ESCAPE '\\')`);
+            params.push(like, like, like);
+        }
+        const where = conditions.join(' AND ');
+        const columns = `gm.member_id, gm.display_name, gm.avatar, gm.role, ${username} AS username, gm.updated_at`;
+        const order = `ORDER BY CASE WHEN gm.role = ? THEN 0 WHEN gm.role > 0 THEN 1 ELSE 2 END,
+                      CASE WHEN TRIM(COALESCE(gm.display_name, '')) = '' OR gm.display_name = gm.member_id THEN 1 ELSE 0 END,
+                      deplao_fold(gm.display_name), gm.member_id`;
+        if (query) {
+            // Search by @username: a required condition from telegram_peers for every row
+            const total = Number(this.queryOne<{ n: number }>(`SELECT COUNT(*) AS n FROM page_group_member gm ${join} WHERE ${where}`, params)?.n || 0);
+            const members = this.query<any>(
+                `SELECT ${columns} FROM page_group_member gm ${join} WHERE ${where} ${order} LIMIT ? OFFSET ?`,
+                [...params, ownerRole, limit, offset],
+            );
+            return { members, total };
+        }
+        // Not searching: count, sort and cut the page only on page_group_member; @username is only fetched for the rows of the page. The JOIN uses the
+        // primary key, so it does not change the row count, and re-sorting on the same key (member_id is unique within the group) keeps the old order. A group of 5k people:
+        // count 8 → 0,7 ms, page 28 → 12 ms (the rest is deplao_fold for each name).
+        const total = Number(this.queryOne<{ n: number }>(`SELECT COUNT(*) AS n FROM page_group_member gm WHERE ${where}`, params)?.n || 0);
+        const members = this.query<any>(
+            `SELECT ${columns}
+             FROM (SELECT * FROM page_group_member gm WHERE ${where} ${order} LIMIT ? OFFSET ?) gm ${join}
+             ${order}`,
+            [...params, ownerRole, limit, offset, ownerRole],
+        );
+        return { members, total };
+    }
+
+    /**
+     * @username of a group member (`gm` = page_group_member): from the row; if missing, the Telegram @username known for that person
+     * (`join` with telegram_peers, saved each time that person is seen anywhere, including before page_group_member kept @username).
+     */
+    private groupMemberSource(): { join: string; username: string } {
+        if (!this.hasTable('telegram_peers')) return { join: '', username: `COALESCE(gm.username, '')` };
+        return {
+            join: 'LEFT JOIN telegram_peers tp ON tp.owner_zalo_id = gm.owner_zalo_id AND tp.peer_id = gm.member_id',
+            username: `COALESCE(NULLIF(gm.username, ''), tp.username, '')`,
+        };
+    }
+
+    /** Whether the table exists in the DB in use - remembered per connection (the main DB and the secondary DB of withDbPath differ). */
+    private static readonly knownTables = new WeakMap<object, Map<string, boolean>>();
+
+    private hasTable(name: string): boolean {
+        if (!currentDb()) return false;
+        let tables = DatabaseService.knownTables.get(conn());
+        if (!tables) {
+            tables = new Map();
+            DatabaseService.knownTables.set(conn(), tables);
+        }
+        let exists = tables.get(name);
+        if (exists === undefined) {
+            exists = !!this.queryOne<{ ok: number }>(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`, [name]);
+            tables.set(name, exists);
+        }
+        return exists;
+    }
+
+    /** Get all group members of all groups of an account (bulk load) */
     public getAllGroupMembers(ownerZaloId: string): Array<{
         group_id: string;
         member_id: string;
@@ -4761,11 +7129,11 @@ class DatabaseService {
 
     // ─── Sticker Cache (device-wide) ─────────────────────────────────────
 
-    /** Lưu danh sách sticker vào cache DB */
+    /** Save the sticker list to the DB cache */
     public saveStickers(stickers: any[]): void {
         if (!this.initialized || !stickers?.length) return;
         try {
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `INSERT OR REPLACE INTO stickers
                  (sticker_id, cat_id, type, text, sticker_url, sticker_sprite_url, checksum, data_json, unsupported, updated_at)
                  VALUES (?,?,?,?,?,?,?,?,?,?)`
@@ -4795,7 +7163,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy sticker theo ID từ cache DB (bao gồm cờ unsupported) */
+    /** Get a sticker by ID from the DB cache (including the unsupported flag) */
     public getStickerById(stickerId: number): any | undefined {
         if (!this.initialized) return undefined;
         const row = this.queryOne<any>(`SELECT data_json, unsupported FROM stickers WHERE sticker_id = ?`, [stickerId]);
@@ -4807,10 +7175,10 @@ class DatabaseService {
         } catch { return undefined; }
     }
 
-    /** Đánh dấu sticker là không hỗ trợ (tránh gọi API lại) */
+    /** Mark a sticker as unsupported (avoids calling the API again) */
     public markStickerUnsupported(stickerId: number): void {
         if (!this.initialized) return;
-        // Nếu sticker chưa tồn tại, tạo bản ghi tối thiểu
+        // If the sticker does not exist yet, create a minimal record
         this.run(
             `INSERT OR IGNORE INTO stickers (sticker_id, unsupported, data_json, updated_at) VALUES (?,1,'{}',?)`,
             [stickerId, Date.now()]
@@ -4821,7 +7189,7 @@ class DatabaseService {
         );
     }
 
-    /** Kiểm tra sticker có bị đánh dấu unsupported không */
+    /** Check whether a sticker is marked unsupported */
     public isStickerUnsupported(stickerId: number): boolean {
         if (!this.initialized) return false;
         const row = this.queryOne<any>(`SELECT unsupported FROM stickers WHERE sticker_id = ?`, [stickerId]);
@@ -4830,11 +7198,11 @@ class DatabaseService {
 
     // ─── Sticker Packs ───────────────────────────────────────────────────
 
-    /** Lưu sticker packs vào DB */
+    /** Save sticker packs to the DB */
     public saveStickerPacks(packs: any[]): void {
         if (!this.initialized || !packs?.length) return;
         try {
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `INSERT OR REPLACE INTO sticker_packs
                  (cat_id, name, thumb_url, sticker_count, data_json, updated_at)
                  VALUES (?,?,?,?,?,?)`
@@ -4860,7 +7228,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy tất cả sticker packs đã cache */
+    /** Get all cached sticker packs */
     public getStickerPacks(): any[] {
         if (!this.initialized) return [];
         const rows = this.query<any>(
@@ -4875,7 +7243,7 @@ class DatabaseService {
         }).filter(Boolean);
     }
 
-    /** Lấy tất cả sticker thuộc một pack (catId) */
+    /** Get all stickers in a pack (catId) */
     public getStickersByPackId(catId: number): any[] {
         if (!this.initialized) return [];
         const rows = this.query<any>(
@@ -4887,7 +7255,7 @@ class DatabaseService {
         }).filter(Boolean);
     }
 
-    /** Lấy danh sách sticker gần dùng (kèm đầy đủ thông tin) */
+    /** Get the list of recently used stickers (with full details) */
     public getRecentStickers(limit: number = 30): any[] {
         if (!this.initialized) return [];
         const rows = this.query<any>(
@@ -4901,14 +7269,14 @@ class DatabaseService {
         return rows.map((r) => { try { return JSON.parse(r.data_json); } catch { return null; } }).filter(Boolean);
     }
 
-    /** Thêm/cập nhật sticker vào danh sách gần dùng */
+    /** Add / update a sticker in the recently used list */
     public addRecentSticker(stickerId: number): void {
         if (!this.initialized) return;
         this.runNoSave(
             `INSERT OR REPLACE INTO recent_stickers (sticker_id, used_at) VALUES (?,?)`,
             [stickerId, Date.now()]
         );
-        // Giữ tối đa 50 sticker gần dùng
+        // Keep at most 50 recently used stickers
         this.runNoSave(
             `DELETE FROM recent_stickers WHERE sticker_id NOT IN (
                SELECT sticker_id FROM recent_stickers ORDER BY used_at DESC LIMIT 50
@@ -4919,7 +7287,7 @@ class DatabaseService {
 
     // ─── Keyword → Sticker IDs Cache ──────────────────────────────────────
 
-    /** Lưu keyword → stickerIds mapping */
+    /** Save the keyword → stickerIds mapping */
     public saveKeywordStickers(keyword: string, stickerIds: number[]): void {
         if (!this.initialized || !keyword) return;
         try {
@@ -4932,7 +7300,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy stickerIds theo keyword (null nếu chưa cache) */
+    /** Get stickerIds by keyword (null if not cached yet) */
     public getKeywordStickers(keyword: string): number[] | null {
         if (!this.initialized || !keyword) return null;
         const row = this.queryOne<any>(
@@ -4945,7 +7313,7 @@ class DatabaseService {
         } catch { return null; }
     }
 
-    /** Lấy sticker details theo danh sách IDs từ bảng stickers */
+    /** Get sticker details by a list of IDs from the stickers table */
     public getStickersByIds(stickerIds: number[]): any[] {
         if (!this.initialized || !stickerIds?.length) return [];
         // SQLite placeholders
@@ -4959,7 +7327,7 @@ class DatabaseService {
         }).filter(Boolean);
     }
 
-    /** Lấy tất cả cat_id có sticker trong cache (để build store từ DB) */
+    /** Get all cat_ids that have stickers in the cache (to build the store from the DB) */
     public getAllCachedPackSummaries(): { catId: number; count: number; thumbUrl: string }[] {
         if (!this.initialized) return [];
         const rows = this.query<any>(
@@ -4980,20 +7348,24 @@ class DatabaseService {
 
     // ─── Pinned Messages ──────────────────────────────────────────────────────
 
-    /** Lấy danh sách tin ghim (mới nhất trước) */
+    /** Get the list of pinned messages (newest first) */
     public getPinnedMessages(ownerZaloId: string, threadId: string): any[] {
         if (!this.initialized) return [];
+        // Bounded: a Telegram discussion group once had its whole auto-pinned channel history stored as pins
         return this.query<any>(
-            `SELECT * FROM pinned_messages WHERE owner_zalo_id=? AND thread_id=? ORDER BY pinned_at DESC`,
-            [ownerZaloId, threadId]
+            `SELECT * FROM pinned_messages WHERE owner_zalo_id=? AND thread_id=? ORDER BY pinned_at DESC LIMIT ?`,
+            [ownerZaloId, threadId, PINNED_READ_LIMIT]
         );
     }
 
-    /** Ghim một tin nhắn */
+    /** Pin a message */
     public pinMessage(ownerZaloId: string, threadId: string, pin: {
         msgId: string; msgType: string; content: string;
         previewText: string; previewImage: string;
         senderId: string; senderName: string; timestamp: number;
+        /** Remote channels can provide the message time, which is the only
+         * stable ordering field when their API does not expose pin time. */
+        pinnedAt?: number;
     }): void {
         if (!this.initialized) return;
         this.run(
@@ -5002,7 +7374,7 @@ class DatabaseService {
              VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
             [ownerZaloId, threadId, pin.msgId, pin.msgType, pin.content,
              pin.previewText, pin.previewImage, pin.senderId, pin.senderName,
-             pin.timestamp, Date.now()]
+             pin.timestamp, pin.pinnedAt || Date.now()]
         );
     }
 
@@ -5010,7 +7382,7 @@ class DatabaseService {
     public replaceRemotePinnedMessages(ownerZaloId: string, threadId: string, pins: Array<{
         msgId: string; msgType: string; content: string;
         previewText: string; previewImage: string;
-        senderId: string; senderName: string; timestamp: number;
+        senderId: string; senderName: string; timestamp: number; pinnedAt?: number;
     }>): void {
         if (!this.initialized) return;
         this.transaction(() => {
@@ -5023,7 +7395,7 @@ class DatabaseService {
         });
     }
 
-    /** Bỏ ghim một tin nhắn */
+    /** Unpin a message */
     public unpinMessage(ownerZaloId: string, threadId: string, msgId: string): void {
         if (!this.initialized) return;
         this.run(
@@ -5032,7 +7404,73 @@ class DatabaseService {
         );
     }
 
-    /** Đưa tin ghim lên đầu (cập nhật pinned_at về now) */
+    /** Keep only the newest `keep` remote pins of one conversation (notes are never trimmed). Returns the rows removed. */
+    public trimRemotePinnedMessages(ownerZaloId: string, threadId: string, keep: number): number {
+        if (!this.initialized) return 0;
+        this.run(
+            `DELETE FROM pinned_messages
+             WHERE owner_zalo_id=? AND thread_id=? AND msg_type <> 'note' AND id NOT IN (
+                 SELECT id FROM pinned_messages
+                 WHERE owner_zalo_id=? AND thread_id=? AND msg_type <> 'note'
+                 ORDER BY pinned_at DESC, id DESC LIMIT ?)`,
+            [ownerZaloId, threadId, ownerZaloId, threadId, Math.max(0, Math.floor(keep))]
+        );
+        return Number(this.queryOne<{ n: number }>('SELECT changes() AS n')?.n || 0);
+    }
+
+    /** One-time cleanup a while after the DB opens: see trimRemotePinsOnce. */
+    private scheduleRemotePinTrim(): void {
+        if (this.pinTrimTimer) clearTimeout(this.pinTrimTimer);
+        this.pinTrimTimer = setTimeout(() => {
+            this.pinTrimTimer = null;
+            this.trimRemotePinsOnce().catch(err => Logger.warn(`[DatabaseService] trimRemotePinsOnce: ${err?.message}`));
+        }, 30000);
+        this.pinTrimTimer.unref?.();
+    }
+
+    /**
+     * Every conversation keeps its newest TELEGRAM_PINNED_LIMIT remote pins (notes stay), once per DB. SQLite runs on the main
+     * process, so the work is cut small with the event loop free in between: conversations are read 50 at a time in index
+     * order with a row-value seek (one GROUP BY over 1.09M rows took 1.4 s; an OR condition rescanned the index per page) and trimmed one by one (a single DELETE of ~860k rows froze the app).
+     */
+    private async trimRemotePinsOnce(): Promise<void> {
+        const target = currentDb();
+        if (!target || !this.initialized || this.getSetting(DatabaseService.PIN_TRIM_SETTING) === '1') return;
+        const started = Date.now();
+        const nextTick = () => new Promise(resolve => setImmediate(resolve));
+        let afterOwner = '';
+        let afterThread = '';
+        let removed = 0;
+        let trimmed = 0;
+        for (;;) {
+            if (currentDb() !== target) return; // the workspace changed midway: the next DB open runs it again
+            const page = this.query<{ owner_zalo_id: string; thread_id: string; n: number }>(
+                `SELECT owner_zalo_id, thread_id, COUNT(*) AS n FROM pinned_messages
+                 WHERE (owner_zalo_id, thread_id) > (?, ?)
+                 GROUP BY owner_zalo_id, thread_id ORDER BY owner_zalo_id, thread_id LIMIT 50`,
+                [afterOwner, afterThread]
+            );
+            if (page.length === 0) break;
+            for (const row of page) {
+                if (Number(row.n) <= TELEGRAM_PINNED_LIMIT) continue;
+                if (currentDb() !== target) return;
+                removed += this.trimRemotePinnedMessages(row.owner_zalo_id, row.thread_id, TELEGRAM_PINNED_LIMIT);
+                trimmed++;
+                await nextTick();
+            }
+            const last = page[page.length - 1];
+            afterOwner = last.owner_zalo_id;
+            afterThread = last.thread_id;
+            await nextTick();
+        }
+        if (currentDb() !== target) return;
+        this.setSetting(DatabaseService.PIN_TRIM_SETTING, '1');
+        if (removed > 0) {
+            Logger.log(`[DatabaseService] Remote pins trimmed: ${removed} rows in ${trimmed} conversation(s), ${Date.now() - started} ms`);
+        }
+    }
+
+    /** Move a pinned message to the top (updates pinned_at to now) */
     public bringPinnedToTop(ownerZaloId: string, threadId: string, msgId: string): void {
         if (!this.initialized) return;
         this.run(
@@ -5041,7 +7479,7 @@ class DatabaseService {
         );
     }
 
-    /** Lấy tin nhắn theo msg_type trong một thread (mới nhất trước) */
+    /** Get messages by msg_type in a thread (newest first) */
     public getMessagesByType(ownerZaloId: string, threadId: string, msgType: string, limit: number = 100): any[] {
         if (!this.initialized) return [];
         return this.query<any>(
@@ -5053,7 +7491,7 @@ class DatabaseService {
 
     // ─── Local Quick Messages ──────────────────────────────────────────────
 
-    /** Lấy toàn bộ tin nhắn nhanh local theo zaloId */
+    /** Get all local quick messages (fast) of a zaloId */
     public getLocalQuickMessages(ownerZaloId: string): any[] {
         if (!this.initialized) return [];
         const rows = this.query<any>(
@@ -5070,7 +7508,7 @@ class DatabaseService {
         }));
     }
 
-    /** Upsert một tin nhắn nhanh local */
+    /** Upsert one local quick message */
     public upsertLocalQuickMessage(ownerZaloId: string, item: { keyword: string; title: string; media?: any }): number {
         if (!this.initialized) return 0;
         const now = Date.now();
@@ -5097,18 +7535,18 @@ class DatabaseService {
         }
     }
 
-    /** Xóa tin nhắn nhanh local theo id */
+    /** Delete a local quick message by id */
     public deleteLocalQuickMessage(ownerZaloId: string, id: number): void {
         if (!this.initialized) return;
         this.run(`DELETE FROM local_quick_messages WHERE owner_zalo_id=? AND id=?`, [ownerZaloId, id]);
     }
 
-    /** Xóa tất cả và upsert lại toàn bộ (dùng khi sync từ Zalo) */
+    /** Delete everything and upsert all again (used when syncing from Zalo) */
     public bulkReplaceLocalQuickMessages(ownerZaloId: string, items: Array<{ keyword: string; title: string; media?: any }>): void {
         if (!this.initialized) return;
         this.runNoSave(`DELETE FROM local_quick_messages WHERE owner_zalo_id=?`, [ownerZaloId]);
         const now = Date.now();
-        const stmt = db!.prepare(
+        const stmt = conn().prepare(
             `INSERT OR REPLACE INTO local_quick_messages (owner_zalo_id, keyword, title, media_json, created_at, updated_at) VALUES (?,?,?,?,?,?)`
         );
         for (const item of items) {
@@ -5117,7 +7555,7 @@ class DatabaseService {
         this.save();
     }
 
-    /** Clone toàn bộ local quick messages từ một account sang account khác */
+    /** Clone all local quick messages from one account to another account */
     public cloneLocalQuickMessages(sourceZaloId: string, targetZaloId: string): number {
         if (!this.initialized) return 0;
         try {
@@ -5127,7 +7565,7 @@ class DatabaseService {
             );
             if (rows.length === 0) return 0;
             const now = Date.now();
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `INSERT OR REPLACE INTO local_quick_messages (owner_zalo_id, keyword, title, media_json, created_at, updated_at)
                  VALUES (?,?,?,?,?,?)`
             );
@@ -5163,10 +7601,10 @@ class DatabaseService {
             for (const label of labels) {
                 const pids = (label.page_ids || '').split(',').filter(Boolean);
 
-                // 👉 Nếu đã có target → bỏ qua
+                // 👉 If the target already exists → skip it
                 if (pids.includes(targetZaloId)) continue;
 
-                // 👉 Check target đã có label cùng name chưa
+                // 👉 Check whether the target already has a label with the same name
                 const existed = this.queryOne<any>(
                     `SELECT * FROM local_labels
                  WHERE name = ?
@@ -5177,7 +7615,7 @@ class DatabaseService {
 
                 if (existed) continue;
 
-                // 👉 thêm target vào label hiện tại
+                // 👉 add the target to the current label
                 pids.push(targetZaloId);
                 const newIds = pids.join(',');
 
@@ -5199,7 +7637,7 @@ class DatabaseService {
     }
 
 
-    /** Lấy toàn bộ quick messages của TẤT CẢ accounts - dùng cho Settings global list */
+    /** Get all quick messages of ALL accounts - used for the Settings global list */
     public getAllLocalQuickMessages(): any[] {
         if (!this.initialized) return [];
         try {
@@ -5227,13 +7665,13 @@ class DatabaseService {
         }
     }
 
-    /** Bật/tắt trạng thái hoạt động của một quick message */
+    /** Turn on / off the active state of a quick message */
     public setLocalQMActive(id: number, isActive: number): void {
         if (!this.initialized) return;
         this.run(`UPDATE local_quick_messages SET is_active=?, updated_at=? WHERE id=?`, [isActive, Date.now(), id]);
     }
 
-    /** Cập nhật sort_order của một quick message */
+    /** Update the sort_order of a quick message */
     public setLocalQMOrder(id: number, sortOrder: number): void {
         if (!this.initialized) return;
         this.run(`UPDATE local_quick_messages SET sort_order=?, updated_at=? WHERE id=?`, [sortOrder, Date.now(), id]);
@@ -5241,8 +7679,8 @@ class DatabaseService {
 
     // ─── Local Labels ──────────────────────────────────────────────────────────
 
-    /** Lấy tất cả local labels.
-     *  Nếu zaloId được cung cấp → chỉ trả về labels áp dụng cho account đó (page_ids rỗng = global). */
+    /** Get all local labels.
+     *  If zaloId is given → only returns the labels that apply to that account (empty page_ids = global). */
     public getLocalLabels(zaloId?: string): any[] {
         if (!this.initialized) return [];
         try {
@@ -5259,7 +7697,7 @@ class DatabaseService {
         }
     }
 
-    /** Tạo hoặc cập nhật một local label. Trả về id */
+    /** Create or update a local label. Returns the id */
     public upsertLocalLabel(label: {
         id?: number;
         name: string;
@@ -5278,7 +7716,7 @@ class DatabaseService {
             const tc = label.textColor || '#FFFFFF';
             const shortcut = label.shortcut || '';
 
-            // 👉 Check trùng name trong từng page_id
+            // 👉 Check for a duplicate name within each page_id
             const pageIds = (label.pageIds || '').split(',').filter(Boolean);
 
             for (const pid of pageIds) {
@@ -5292,7 +7730,7 @@ class DatabaseService {
                 );
 
                 if (existed) {
-                    // đã tồn tại label cùng tên trong page → bỏ qua
+                    // a label with the same name already exists in the page → skip it
                     return existed.id;
                 }
             }
@@ -5347,19 +7785,19 @@ class DatabaseService {
         }
     }
 
-    /** Bật/tắt trạng thái hoạt động của một label */
+    /** Turn on / off the active state of a label */
     public setLocalLabelActive(id: number, isActive: number): void {
         if (!this.initialized) return;
         this.run(`UPDATE local_labels SET is_active=?, updated_at=? WHERE id=?`, [isActive, Date.now(), id]);
     }
 
-    /** Cập nhật sort_order của một label */
+    /** Update the sort_order of a label */
     public setLocalLabelOrder(id: number, sortOrder: number): void {
         if (!this.initialized) return;
         this.run(`UPDATE local_labels SET sort_order=?, updated_at=? WHERE id=?`, [sortOrder, Date.now(), id]);
     }
 
-    /** Xóa một local label (cascade xóa assignments) */
+    /** Delete a local label (cascades to delete its assignments) */
     public deleteLocalLabel(id: number): void {
         if (!this.initialized) return;
         try {
@@ -5371,7 +7809,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy tất cả thread assignments của một account */
+    /** Get all thread assignments of an account */
     public getLocalLabelThreads(ownerZaloId: string): { label_id: number; thread_id: string }[] {
         if (!this.initialized) return [];
         try {
@@ -5385,7 +7823,7 @@ class DatabaseService {
         }
     }
 
-    /** Gán label cho một thread */
+    /** Assign a label to a thread */
     public assignLocalLabelToThread(ownerZaloId: string, labelId: number, threadId: string): void {
         if (!this.initialized) return;
         try {
@@ -5398,14 +7836,14 @@ class DatabaseService {
         }
     }
 
-    /** Gán nhiều label cho nhiều thread trong 1 transaction — tối ưu cho bulk */
+    /** Assign several labels to several threads in 1 transaction, optimised for bulk */
     public bulkAssignLocalLabelToThread(ownerZaloId: string, labelIds: number[], threadIds: string[]): number {
-        if (!this.initialized || !db || labelIds.length === 0 || threadIds.length === 0) return 0;
+        if (!this.initialized || !currentDb() || labelIds.length === 0 || threadIds.length === 0) return 0;
         let count = 0;
         const now = Date.now();
         try {
-            db.exec('BEGIN');
-            const stmt = db.prepare(
+            conn().exec('BEGIN');
+            const stmt = conn().prepare(
                 `INSERT OR IGNORE INTO local_label_threads (owner_zalo_id, label_id, thread_id, created_at) VALUES (?,?,?,?)`
             );
             for (const labelId of labelIds) {
@@ -5414,15 +7852,15 @@ class DatabaseService {
                     count++;
                 }
             }
-            db.exec('COMMIT');
+            conn().exec('COMMIT');
         } catch (err: any) {
-            try { db!.exec('ROLLBACK'); } catch {}
+            try { conn().exec('ROLLBACK'); } catch {}
             Logger.error(`[DB] bulkAssignLocalLabelToThread: ${err.message}`);
         }
         return count;
     }
 
-    /** Gỡ label khỏi một thread */
+    /** Remove a label from a thread */
     public removeLocalLabelFromThread(ownerZaloId: string, labelId: number, threadId: string): void {
         if (!this.initialized) return;
         try {
@@ -5435,7 +7873,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy tất cả local labels đang được gán cho một thread */
+    /** Get all local labels currently assigned to a thread */
     public getThreadLocalLabels(ownerZaloId: string, threadId: string): any[] {
         if (!this.initialized) return [];
         try {
@@ -5483,7 +7921,7 @@ class DatabaseService {
         } catch (err: any) { Logger.error(`[DB] saveCRMNote: ${err.message}`); return 0; }
     }
 
-    /** Cập nhật topicId cho một ghi chú nhóm sau khi API trả về */
+    /** Update topicId for a group note after the API returns it */
     public setNoteTopicId(noteId: number, ownerZaloId: string, topicId: string): void {
         if (!this.initialized) return;
         try {
@@ -5501,7 +7939,7 @@ class DatabaseService {
     public getCRMCampaigns(ownerZaloId: string): CRMCampaign[] {
         if (!this.initialized) return [];
         try {
-            // sent_at là milliseconds → so sánh với đầu ngày hôm nay (ms)
+            // sent_at is in milliseconds → compare with the start of today (ms)
             const todayStart = new Date();
             todayStart.setHours(0, 0, 0, 0);
             const todayStartMs = todayStart.getTime();
@@ -5531,7 +7969,7 @@ class DatabaseService {
         try {
             const now = Date.now();
             const type = campaign.campaign_type || 'message';
-            const channel = campaign.channel || this.queryOne<{ channel?: string }>('SELECT channel FROM accounts WHERE zalo_id=?', [campaign.owner_zalo_id])?.channel || 'zalo';
+            const channel = campaign.channel || this.getAccountChannel(campaign.owner_zalo_id) || 'zalo';
             const frMsg = campaign.friend_request_message || '';
             const status = campaign.status || 'draft';
             const mixedCfg = campaign.mixed_config || '{}';
@@ -5544,25 +7982,112 @@ class DatabaseService {
             const perContactMax = campaign.per_contact_delay_max_seconds ?? perContactMin;
             // Still write delay_seconds as the midpoint for backward compat
             const compatDelaySeconds = campaign.delay_seconds || Math.round((delayMin + delayMax) / 2);
+            // Auto-stop on consecutive errors: a saved copy without this field (an employee / old API version, changed send options) → keep as is
+            const stopAfterFailures = campaign.stop_after_failures == null ? null : normalizeStopAfterFailures(campaign.stop_after_failures);
+            const strangersOnly = campaign.stop_strangers_only == null ? null : campaignFlag(campaign.stop_strangers_only);
+            const resumeNextDay = campaign.stop_resume_next_day == null ? null : campaignFlag(campaign.stop_resume_next_day);
+            // Success labels: undefined = keep the stored value (a screen / API client that does not know the field)
+            const successLocal = campaign.success_local_labels == null ? null : (campaign.success_local_labels || '[]');
+            const successZalo = campaign.success_zalo_labels == null ? null : (campaign.success_zalo_labels || '[]');
             if (campaign.id) {
                 this.run(
-                    `UPDATE crm_campaigns SET channel=?, name=?, template_message=?, friend_request_message=?, campaign_type=?, mixed_config=?, status=?, delay_seconds=?, delay_min_seconds=?, delay_max_seconds=?, per_contact_delay_min_seconds=?, per_contact_delay_max_seconds=?, daily_send_limit=?, daily_start_time=?, updated_at=? WHERE id=? AND owner_zalo_id=?`,
-                    [channel, campaign.name, campaign.template_message || '', frMsg, type, mixedCfg, status, compatDelaySeconds, delayMin, delayMax, perContactMin, perContactMax, dailyLimit, dailyStartTime, now, campaign.id, campaign.owner_zalo_id]
+                    `UPDATE crm_campaigns SET channel=?, name=?, template_message=?, friend_request_message=?, campaign_type=?, mixed_config=?, status=?, delay_seconds=?, delay_min_seconds=?, delay_max_seconds=?, per_contact_delay_min_seconds=?, per_contact_delay_max_seconds=?, daily_send_limit=?, daily_start_time=?, stop_after_failures=COALESCE(?, stop_after_failures), stop_strangers_only=COALESCE(?, stop_strangers_only), stop_resume_next_day=COALESCE(?, stop_resume_next_day), success_local_labels=COALESCE(?, success_local_labels), success_zalo_labels=COALESCE(?, success_zalo_labels), updated_at=? WHERE id=? AND owner_zalo_id=?`,
+                    [channel, campaign.name, campaign.template_message || '', frMsg, type, mixedCfg, status, compatDelaySeconds, delayMin, delayMax, perContactMin, perContactMax, dailyLimit, dailyStartTime, stopAfterFailures, strangersOnly, resumeNextDay, successLocal, successZalo, now, campaign.id, campaign.owner_zalo_id]
                 );
                 return campaign.id;
             } else {
                 return this.runInsert(
-                    `INSERT INTO crm_campaigns (owner_zalo_id, channel, name, template_message, friend_request_message, campaign_type, mixed_config, status, delay_seconds, delay_min_seconds, delay_max_seconds, per_contact_delay_min_seconds, per_contact_delay_max_seconds, daily_send_limit, daily_start_time, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-                    [campaign.owner_zalo_id, channel, campaign.name, campaign.template_message, frMsg, type, mixedCfg, campaign.status || 'draft', compatDelaySeconds, delayMin, delayMax, perContactMin, perContactMax, dailyLimit, dailyStartTime, now, now]
+                    `INSERT INTO crm_campaigns (owner_zalo_id, channel, name, template_message, friend_request_message, campaign_type, mixed_config, status, delay_seconds, delay_min_seconds, delay_max_seconds, per_contact_delay_min_seconds, per_contact_delay_max_seconds, daily_send_limit, daily_start_time, stop_after_failures, stop_strangers_only, stop_resume_next_day, success_local_labels, success_zalo_labels, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                    [campaign.owner_zalo_id, channel, campaign.name, campaign.template_message, frMsg, type, mixedCfg, campaign.status || 'draft', compatDelaySeconds, delayMin, delayMax, perContactMin, perContactMax, dailyLimit, dailyStartTime, stopAfterFailures ?? 0, strangersOnly ?? 0, resumeNextDay ?? 0, successLocal ?? '[]', successZalo ?? '[]', now, now]
                 );
             }
         } catch (err: any) { Logger.error(`[DB] saveCRMCampaign: ${err.message}`); return 0; }
     }
 
+    /** Start / Pause / Continue / Complete: removes the auto-stop state (including the resume-tomorrow schedule), resets the consecutive error count to 0. */
     public updateCRMCampaignStatus(campaignId: number, status: CRMCampaignStatus): void {
         if (!this.initialized) return;
-        try { this.run(`UPDATE crm_campaigns SET status=?, updated_at=? WHERE id=?`, [status, Date.now(), campaignId]); }
+        try {
+            this.run(
+                `UPDATE crm_campaigns SET status=?, consecutive_failures=0, auto_stop_reason='', auto_stopped_at=0, auto_resume_at=0, updated_at=? WHERE id=?`,
+                [status, Date.now(), campaignId],
+            );
+        }
         catch (err: any) { Logger.error(`[DB] updateCRMCampaignStatus: ${err.message}`); }
+    }
+
+    /**
+     * Consecutive send-error streak of the campaign's contacts (shared/crm/campaignAutoStop): error +1, a successful send resets it to 0. Returns the number of
+     * consecutive errors after this round.
+     */
+    public recordCampaignOutcome(campaignId: number, failed: boolean): number {
+        if (!this.initialized) return 0;
+        try {
+            if (!failed) {
+                this.run(`UPDATE crm_campaigns SET consecutive_failures=0 WHERE id=? AND consecutive_failures<>0`, [campaignId]);
+                return 0;
+            }
+            const rows = this.query<{ consecutive_failures: number }>(
+                `UPDATE crm_campaigns SET consecutive_failures=consecutive_failures+1 WHERE id=? RETURNING consecutive_failures`,
+                [campaignId],
+            );
+            return Number(rows[0]?.consecutive_failures) || 0;
+        } catch (err: any) { Logger.error(`[DB] recordCampaignOutcome: ${err.message}`); return 0; }
+    }
+
+    /**
+     * Auto-stops the running campaign (enough consecutive errors): Pause + reason + stop time, shown on the campaign screen until
+     * "Tiếp tục" (Continue) is clicked. `resumeAt` > 0 = "Mai gửi tiếp" (Resume tomorrow) (the queue runs it again at that time). false = the campaign is no longer running (just
+     * paused by hand / deleted) → nothing changes.
+     */
+    public autoStopCRMCampaign(campaignId: number, reason: string, resumeAt = 0): boolean {
+        if (!this.initialized) return false;
+        try {
+            const now = Date.now();
+            return this.runChanges(
+                `UPDATE crm_campaigns SET status='paused', auto_stop_reason=?, auto_stopped_at=?, auto_resume_at=?, updated_at=? WHERE id=? AND status='active'`,
+                [reason, now, Math.max(0, Math.round(resumeAt) || 0), now, campaignId],
+            ) > 0;
+        } catch (err: any) { Logger.error(`[DB] autoStopCRMCampaign: ${err.message}`); return false; }
+    }
+
+    /** The earliest time an auto-stopped "Mai gửi tiếp" (Resume tomorrow) campaign needs to run again (0 = none). */
+    public nextCampaignAutoResumeAt(): number {
+        if (!this.initialized) return 0;
+        try {
+            const row = this.queryOne<{ at: number | null }>(
+                `SELECT MIN(auto_resume_at) AS at FROM crm_campaigns WHERE status='paused' AND auto_resume_at>0 AND stop_resume_next_day=1`,
+            );
+            return Number(row?.at) || 0;
+        } catch (err: any) { Logger.error(`[DB] nextCampaignAutoResumeAt: ${err.message}`); return 0; }
+    }
+
+    /** An auto-stopped "Mai gửi tiếp" (Resume tomorrow) campaign whose re-run time has come (if the option is unticked while it is stopped, it does not run again). */
+    public getDueAutoResumeCampaigns(now: number): Array<{ id: number; owner_zalo_id: string; name: string }> {
+        if (!this.initialized) return [];
+        try {
+            return this.query<{ id: number; owner_zalo_id: string; name: string }>(
+                `SELECT id, owner_zalo_id, name FROM crm_campaigns
+                 WHERE status='paused' AND auto_resume_at>0 AND auto_resume_at<=? AND stop_resume_next_day=1
+                 ORDER BY auto_resume_at, id`,
+                [now],
+            );
+        } catch (err: any) { Logger.error(`[DB] getDueAutoResumeCampaigns: ${err.message}`); return []; }
+    }
+
+    /**
+     * Re-runs the auto-stopped "Mai gửi tiếp" (Resume tomorrow) campaign: status Running, clears the reason + the schedule, resets the error count to 0. false = the user
+     * just changed its state (already "Tiếp tục" (Continue) / deleted) → nothing changes.
+     */
+    public resumeAutoStoppedCampaign(campaignId: number): boolean {
+        if (!this.initialized) return false;
+        try {
+            return this.runChanges(
+                `UPDATE crm_campaigns SET status='active', consecutive_failures=0, auto_stop_reason='', auto_stopped_at=0, auto_resume_at=0, updated_at=?
+                 WHERE id=? AND status='paused' AND auto_resume_at>0`,
+                [Date.now(), campaignId],
+            ) > 0;
+        } catch (err: any) { Logger.error(`[DB] resumeAutoStoppedCampaign: ${err.message}`); return false; }
     }
 
     public deleteCRMCampaign(campaignId: number, ownerZaloId: string): void {
@@ -5574,55 +8099,81 @@ class DatabaseService {
         } catch (err: any) { Logger.error(`[DB] deleteCRMCampaign: ${err.message}`); }
     }
 
-    public cloneCRMCampaign(campaignId: number, ownerZaloId: string, includeContacts: boolean, newName?: string): number {
-        if (!this.initialized) return 0;
+    /** `contactIds`: only copy these contacts (filtered by effectiveness, for resending); empty = all. */
+    public cloneCRMCampaign(campaignId: number, ownerZaloId: string, includeContacts: boolean, newName?: string, contactIds?: readonly string[]): number {
+        return this.cloneCRMCampaignIntoAccounts(campaignId, [ownerZaloId], { includeContacts, newName, contactIds })[0]?.id ?? 0;
+    }
+
+    /**
+     * Copies a campaign as a draft into each account of `ownerZaloIds`, in order. The campaign's own account keeps every recipient
+     * (or only `contactIds`). Another account of the same channel gets the content and send settings, only the recipients it can
+     * reach by itself (a phone number, when `canLookUpPhone`) and no invite groups: IDs belong to the account that collected them
+     * (shared/crm/campaignCopy). The source recipients are read once for every account; one transaction per copy. Returns one
+     * entry per account, null = that copy failed.
+     */
+    public cloneCRMCampaignIntoAccounts(campaignId: number, ownerZaloIds: readonly string[], opts: {
+        includeContacts: boolean;
+        newName?: string;
+        contactIds?: readonly string[];
+        /** The channel looks phone numbers up when sending (Zalo): phone recipients can go to another account. */
+        canLookUpPhone?: boolean;
+    }): Array<{ id: number; contacts: number; inviteGroupsCleared: boolean } | null> {
+        const none = () => ownerZaloIds.map(() => null);
+        if (!this.initialized) return none();
+        let orig: CRMCampaign | null = null;
+        let ownRecipients: CopiedRecipient[] = [];
+        let otherRecipients: CopiedRecipient[] = [];
         try {
-            const orig = this.getCRMCampaign(campaignId);
-            if (!orig) { Logger.warn(`[DB] cloneCRMCampaign: campaign ${campaignId} not found`); return 0; }
-
-            const newId = this.saveCRMCampaign({
-                ...orig,
-                id: 0,
-                name: (newName?.trim()) || ((orig.name || '') + ' (bản sao)'),
-                status: 'draft',
-                owner_zalo_id: ownerZaloId,
-            });
-            if (!newId) { Logger.warn(`[DB] cloneCRMCampaign: saveCRMCampaign returned 0`); return 0; }
-
-            if (includeContacts) {
-                const contacts = this.getCampaignContacts(campaignId);
-                if (contacts.length > 0) {
-                    // Batch insert via a prepared statement to avoid per-row save() calls
-                    const stmt = db!.prepare(
-                        `INSERT OR IGNORE INTO crm_campaign_contacts
-                         (campaign_id, owner_zalo_id, contact_id, display_name, avatar, status, sent_at, retry_count, error)
-                         VALUES (?,?,?,?,?,?,?,?,?)`
-                    );
-                    for (const c of contacts) {
-                        stmt.run(
-                            newId,
-                            ownerZaloId,
-                            c.contact_id ?? '',
-                            c.display_name ?? '',
-                            c.avatar ?? '',
-                            'pending',  // luôn reset về pending khi clone
-                            0,          // sent_at
-                            0,          // retry_count
-                            '',         // error
-                        );
-                    }
-                    Logger.log(`[DB] cloneCRMCampaign: copied ${contacts.length} contacts to campaign ${newId}`);
-                }
+            orig = this.getCRMCampaign(campaignId);
+            if (!orig) { Logger.warn(`[DB] cloneCRMCampaign: campaign ${campaignId} not found`); return none(); }
+            if (opts.includeContacts) {
+                const wanted = opts.contactIds && opts.contactIds.length > 0 ? new Set(opts.contactIds.map(String)) : null;
+                const rows = this.getCampaignContacts(campaignId).filter((c) => !wanted || wanted.has(String(c.contact_id)));
+                ownRecipients = rows.map((c) => ({ contactId: c.contact_id ?? '', displayName: c.display_name ?? '', avatar: c.avatar ?? '', phone: c.phone ?? '' }));
+                otherRecipients = rows.flatMap((c) => recipientForOtherAccount(c, !!opts.canLookUpPhone) ?? []);
             }
+        } catch (err: any) { Logger.error(`[DB] cloneCRMCampaign: ${err.message}`); return none(); }
+        const source = orig;
+        const hadInviteGroups = campaignInviteGroupIds(source).length > 0;
 
-            return newId;
-        } catch (err: any) { Logger.error(`[DB] cloneCRMCampaign: ${err.message}`); return 0; }
+        return ownerZaloIds.map((ownerZaloId) => {
+            if (!ownerZaloId) return null;
+            const otherAccount = source.owner_zalo_id !== ownerZaloId;
+            const recipients = otherAccount ? otherRecipients : ownRecipients;
+            try {
+                return this.transaction(() => {
+                    const newId = this.saveCRMCampaign({
+                        ...source,
+                        id: 0,
+                        name: (opts.newName?.trim()) || (tr('{{v1}} (bản sao)', { v1: ((source.name || '')) })),
+                        status: 'draft',
+                        owner_zalo_id: ownerZaloId,
+                        mixed_config: otherAccount ? withoutInviteGroups(source.mixed_config) : source.mixed_config,
+                    });
+                    if (!newId) throw new Error('saveCRMCampaign returned 0');
+                    let contacts = 0;
+                    if (recipients.length > 0) {
+                        // Every copied recipient starts again as pending; the phone travels too (send log, re-copy to another account)
+                        const stmt = conn().prepare(
+                            `INSERT OR IGNORE INTO crm_campaign_contacts
+                             (campaign_id, owner_zalo_id, contact_id, display_name, avatar, phone, status, sent_at, retry_count, error)
+                             VALUES (?,?,?,?,?,?,'pending',0,0,'')`
+                        );
+                        for (const r of recipients) {
+                            contacts += Number(stmt.run(newId, ownerZaloId, r.contactId, r.displayName, r.avatar, r.phone).changes) || 0;
+                        }
+                        Logger.log(`[DB] cloneCRMCampaign: copied ${contacts} contacts to campaign ${newId}${otherAccount ? ' (other account)' : ''}`);
+                    }
+                    return { id: newId, contacts, inviteGroupsCleared: otherAccount && hadInviteGroups };
+                });
+            } catch (err: any) { Logger.error(`[DB] cloneCRMCampaign → ${ownerZaloId}: ${err.message}`); return null; }
+        });
     }
 
     public addCampaignContacts(campaignId: number, ownerZaloId: string, contacts: Array<{ contactId: string; displayName?: string; avatar?: string; phone?: string }>): void {
         if (!this.initialized || !contacts.length) return;
         try {
-            const stmt = db!.prepare(
+            const stmt = conn().prepare(
                 `INSERT OR IGNORE INTO crm_campaign_contacts (campaign_id, owner_zalo_id, contact_id, display_name, avatar, phone, status, sent_at, retry_count, error) VALUES (?,?,?,?,?,?,'pending',0,0,'')`
             );
             for (const c of contacts) {
@@ -5679,7 +8230,7 @@ class DatabaseService {
         } catch (err: any) { Logger.error(`[DB] updateCampaignContactId: ${err.message}`); }
     }
 
-    /** Lấy item tiếp theo cần gửi cho account này */
+    /** Get the next item to send for this account */
     public getNextPendingCampaignContact(ownerZaloId: string): CRMCampaignContact | null {
         if (!this.initialized) return null;
         try {
@@ -5688,7 +8239,8 @@ class DatabaseService {
                     c.per_contact_delay_min_seconds, c.per_contact_delay_max_seconds,
                     c.campaign_type, c.friend_request_message, c.mixed_config,
                     COALESCE(cont.phone, fr.phone, '') as phone,
-                    COALESCE(cont.contact_type, 'user') as contact_type
+                    COALESCE(cont.contact_type, 'user') as contact_type,
+                    CASE WHEN fr.user_id IS NOT NULL OR COALESCE(cont.is_friend, 0) = 1 THEN 1 ELSE 0 END as is_friend
                  FROM crm_campaign_contacts cc
                  JOIN crm_campaigns c ON c.id=cc.campaign_id
                  LEFT JOIN contacts cont ON cont.owner_zalo_id=cc.owner_zalo_id AND cont.contact_id=cc.contact_id
@@ -5701,7 +8253,7 @@ class DatabaseService {
         } catch (err: any) { Logger.error(`[DB] getNextPendingCampaignContact: ${err.message}`); return null; }
     }
 
-    /** Kiểm tra có campaign nào đang active không */
+    /** Check whether any campaign is active */
     public hasActiveCampaigns(ownerZaloId: string): boolean {
         if (!this.initialized) return false;
         try {
@@ -5716,7 +8268,7 @@ class DatabaseService {
         } catch { return false; }
     }
 
-    /** Lấy danh sách distinct owner_zalo_id có campaign đang active (dùng khi resume sau restart) */
+    /** Get the list of distinct owner_zalo_id that have an active campaign (used when resuming after a restart) */
     public getActiveCampaignOwners(): string[] {
         if (!this.initialized) return [];
         try {
@@ -5726,7 +8278,7 @@ class DatabaseService {
         } catch (err: any) { Logger.error(`[DB] getActiveCampaignOwners: ${err.message}`); return []; }
     }
 
-    /** Đếm số liên hệ đã gửi trong ngày hôm nay cho 1 campaign (dùng cho daily limit check) */
+    /** Count the contacts sent today for 1 campaign (used for the daily limit check) */
     public getDailySentCountForCampaign(campaignId: number): number {
         if (!this.initialized) return 0;
         try {
@@ -5764,28 +8316,20 @@ class DatabaseService {
         } catch (err: any) { Logger.error(`[DB] getSendLog: ${err.message}`); return []; }
     }
 
-    /** Top N campaigns with detailed stats including replied count */
+    /**
+     * Top N campaigns (CRM → Overview) + effectiveness: received / viewed / replied, by the shared rules
+     * (shared/analytics/messageEngagement; replied_count used to count every message arriving after sent_at, including system messages).
+     */
     public getTopCampaignStats(ownerZaloId: string, limit = 10): any[] {
         if (!this.initialized) return [];
         try {
-            return this.query<any>(`
+            const rows = this.query<any>(`
                 SELECT
-                    c.id, c.name, c.campaign_type, c.created_at, c.status,
+                    c.id, c.name, c.campaign_type, c.created_at, c.status, c.channel, c.mixed_config, c.owner_zalo_id,
                     COUNT(DISTINCT cc.id) as total_contacts,
                     COALESCE(SUM(CASE WHEN cc.status='sent' THEN 1 ELSE 0 END), 0) as sent_count,
                     COALESCE(SUM(CASE WHEN cc.status='failed' THEN 1 ELSE 0 END), 0) as failed_count,
-                    COALESCE(SUM(CASE WHEN cc.status='pending' THEN 1 ELSE 0 END), 0) as pending_count,
-                    COUNT(DISTINCT CASE
-                        WHEN EXISTS(
-                            SELECT 1 FROM messages m
-                            WHERE m.owner_zalo_id = cc.owner_zalo_id
-                              AND m.thread_id = cc.contact_id
-                              AND m.is_sent = 0
-                              AND m.timestamp > cc.sent_at
-                              AND cc.status = 'sent'
-                              AND cc.sent_at > 0
-                        ) THEN cc.contact_id END
-                    ) as replied_count
+                    COALESCE(SUM(CASE WHEN cc.status='pending' THEN 1 ELSE 0 END), 0) as pending_count
                 FROM crm_campaigns c
                 LEFT JOIN crm_campaign_contacts cc ON cc.campaign_id = c.id
                 WHERE c.owner_zalo_id = ?
@@ -5793,7 +8337,79 @@ class DatabaseService {
                 ORDER BY c.created_at DESC
                 LIMIT ?
             `, [ownerZaloId, limit]);
+            const engagement = this.campaignEngagementCounts(rows);
+            return rows.map(({ mixed_config: _mixed, owner_zalo_id: _owner, ...row }: any) => {
+                const counts = engagement.get(Number(row.id)) || emptyEngagement();
+                return {
+                    ...row,
+                    replied_count: counts.replied,
+                    seen_count: counts.seen,
+                    delivered_count: counts.delivered,
+                    delivered_base: counts.deliveredBase,
+                    sends_message: campaignSendsMessage(row.campaign_type, _mixed),
+                };
+            });
         } catch (err: any) { Logger.error(`[DB] getTopCampaignStats: ${err.message}`); return []; }
+    }
+
+    /** What the channel can report for a campaign: friend requests / group invites alone have no messages to receive / view. */
+    private campaignEngagementSupport(campaign: { owner_zalo_id?: string; channel?: string | null; campaign_type?: string | null; mixed_config?: string | null }): EngagementSupport {
+        if (!campaignSendsMessage(campaign.campaign_type, campaign.mixed_config)) return { delivered: false, seen: false };
+        const channel = campaign.channel
+            || this.queryOne<{ channel?: string }>('SELECT channel FROM accounts WHERE zalo_id = ?', [campaign.owner_zalo_id || ''])?.channel
+            || 'zalo';
+        return engagementSupport(channel);
+    }
+
+    /** Effectiveness counters of several campaigns, one SQL statement (campaignEngagementRows) for all of them. */
+    private campaignEngagementCounts(campaigns: ReadonlyArray<{ id: number; owner_zalo_id?: string; channel?: string | null; campaign_type?: string | null; mixed_config?: string | null }>): Map<number, EngagementCounts> {
+        const result = new Map<number, EngagementCounts>();
+        if (campaigns.length === 0) return result;
+        const supportById = new Map<number, EngagementSupport>();
+        for (const campaign of campaigns) {
+            supportById.set(Number(campaign.id), this.campaignEngagementSupport(campaign));
+            result.set(Number(campaign.id), emptyEngagement());
+        }
+        for (const row of campaignEngagementRows(this, [...supportById.keys()])) {
+            const id = Number(row.campaign_id);
+            const support = supportById.get(id);
+            const counts = result.get(id);
+            if (!support || !counts) continue;
+            addEngagement(counts, engagementState({
+                anchorTs: Number(row.anchor_ts), deliveredTs: Number(row.delivered_ts),
+                readTs: Number(row.read_ts), replyTs: Number(row.reply_ts),
+            }, support), support);
+        }
+        return result;
+    }
+
+    /**
+     * Effectiveness of one campaign: each contact that was SENT → received / viewed / replied (list filters, the figures on the campaign
+     * screen). Contacts not sent yet / failed are not in `items`.
+     */
+    public getCampaignEngagement(campaignId: number): CampaignEngagementReport | null {
+        if (!this.initialized) return null;
+        try {
+            const campaign = this.getCRMCampaign(campaignId);
+            if (!campaign) return null;
+            const channel = campaign.channel
+                || this.queryOne<{ channel?: string }>('SELECT channel FROM accounts WHERE zalo_id = ?', [campaign.owner_zalo_id])?.channel
+                || 'zalo';
+            const support = this.campaignEngagementSupport({ ...campaign, channel });
+            const counts = emptyEngagement();
+            const items = campaignEngagementRows(this, [campaignId]).map((row) => {
+                const state = engagementState({
+                    anchorTs: Number(row.anchor_ts), deliveredTs: Number(row.delivered_ts),
+                    readTs: Number(row.read_ts), replyTs: Number(row.reply_ts),
+                }, support);
+                addEngagement(counts, state, support);
+                return { contactId: String(row.contact_id), ...state, replyTs: Number(row.reply_ts) || 0 };
+            });
+            return {
+                campaignId, channel, sendsMessage: campaignSendsMessage(campaign.campaign_type, campaign.mixed_config),
+                support, counts, items,
+            };
+        } catch (err: any) { Logger.error(`[DB] getCampaignEngagement: ${err.message}`); return null; }
     }
 
     /** CRM Contacts - aggregate friends + contacts, dedup */
@@ -5803,10 +8419,12 @@ class DatabaseService {
         contactTypes?: ('friend' | 'group' | 'non_friend')[];
         sortBy?: 'name' | 'last_message'; sortDir?: 'asc' | 'desc';
         limit?: number; offset?: number;
+        /** Label / Has phone / Has note / Gender / Birthday, filtered before paging (shared/crm/crmContactFilters) */
+        filters?: CRMContactFilters;
     } = {}): { contacts: any[]; total: number } {
         if (!this.initialized) return { contacts: [], total: 0 };
         try {
-            const { search, isFriendOnly, contactType = 'all', contactTypes, sortBy = 'name', sortDir = 'asc', limit = 50, offset = 0 } = opts;
+            const { search, isFriendOnly, contactType = 'all', contactTypes, sortBy = 'name', sortDir = 'asc', limit = 50, offset = 0, filters } = opts;
 
             let all: any[] = [];
 
@@ -5822,7 +8440,7 @@ class DatabaseService {
                     `SELECT contact_id, COALESCE(alias,'') as alias, COALESCE(display_name,'') as display_name,
                         COALESCE(avatar_url,'') as avatar, '' as phone,
                         0 as is_friend, COALESCE(last_message_time,0) as last_message_time, 'group' as contact_type,
-                        gender, birthday
+                        gender, birthday, COALESCE(info_refreshed_at,0) as info_refreshed_at
                      FROM contacts WHERE owner_zalo_id=? AND contact_type='group'
                      AND contact_id IS NOT NULL AND contact_id != ''`,
                     [ownerZaloId]
@@ -5836,7 +8454,7 @@ class DatabaseService {
                         COALESCE(c.phone, f.phone,'') as phone,
                         1 as is_friend,
                         COALESCE(c.last_message_time, 0) as last_message_time, 'user' as contact_type,
-                        c.gender, c.birthday
+                        c.gender, c.birthday, COALESCE(c.info_refreshed_at,0) as info_refreshed_at
                      FROM friends f
                      LEFT JOIN contacts c ON c.owner_zalo_id=f.owner_zalo_id AND c.contact_id=f.user_id
                      WHERE f.owner_zalo_id=?`,
@@ -5851,7 +8469,7 @@ class DatabaseService {
                         COALESCE(c.phone, f.phone,'') as phone,
                         1 as is_friend,
                         COALESCE(c.last_message_time, 0) as last_message_time, 'user' as contact_type,
-                        c.gender, c.birthday
+                        c.gender, c.birthday, COALESCE(c.info_refreshed_at,0) as info_refreshed_at
                      FROM friends f
                      LEFT JOIN contacts c ON c.owner_zalo_id=f.owner_zalo_id AND c.contact_id=f.user_id
                      WHERE f.owner_zalo_id=?`,
@@ -5863,7 +8481,7 @@ class DatabaseService {
                         COALESCE(avatar_url,'') as avatar, COALESCE(phone,'') as phone,
                         is_friend, COALESCE(last_message_time,0) as last_message_time,
                         COALESCE(contact_type,'user') as contact_type,
-                        gender, birthday
+                        gender, birthday, COALESCE(info_refreshed_at,0) as info_refreshed_at
                      FROM contacts WHERE owner_zalo_id=?
                      AND contact_id IS NOT NULL AND contact_id != ''`,
                     [ownerZaloId]
@@ -5899,6 +8517,29 @@ class DatabaseService {
                 );
             }
 
+            // Filters of the Contacts page, over the WHOLE list (before, CRMPage only filtered the page being loaded)
+            let allNoteCounts: Map<string, number> | null = null;
+            if (hasCRMContactFilters(filters)) {
+                const localIds = (filters!.localLabelIds || []).map(Number).filter(Number.isFinite);
+                const localByThread = new Map<string, Set<number>>();
+                if (localIds.length > 0) {
+                    this.query<any>(
+                        `SELECT thread_id, label_id FROM local_label_threads WHERE owner_zalo_id=? AND label_id IN (${localIds.map(() => '?').join(',')})`,
+                        [ownerZaloId, ...localIds]
+                    ).forEach((r: any) => {
+                        const key = String(r.thread_id);
+                        if (!localByThread.has(key)) localByThread.set(key, new Set());
+                        localByThread.get(key)!.add(Number(r.label_id));
+                    });
+                }
+                if (filters!.hasNotes) allNoteCounts = this.getCRMNoteCounts(ownerZaloId);
+                const matches = createCRMContactFilter(filters, {
+                    localLabelsOf: (id) => localByThread.get(id),
+                    noteCountOf: (id) => allNoteCounts?.get(id) ?? 0,
+                });
+                if (matches) all = all.filter(matches);
+            }
+
             // Sort
             all.sort((a, b) => {
                 let va: any, vb: any;
@@ -5917,23 +8558,32 @@ class DatabaseService {
 
             // Paginate + note counts
             const page = all.slice(offset, offset + limit);
-            const pageIds = page.map((c: any) => c.contact_id);
-            const noteCountMap: Record<string, number> = {};
-            if (pageIds.length > 0) {
-                const placeholders = pageIds.map(() => '?').join(',');
-                this.query<any>(
-                    `SELECT contact_id, COUNT(*) as n FROM crm_notes WHERE owner_zalo_id=? AND contact_id IN (${placeholders}) GROUP BY contact_id`,
-                    [ownerZaloId, ...pageIds]
-                ).forEach((r: any) => { noteCountMap[r.contact_id] = r.n; });
-            }
+            const noteCounts = allNoteCounts ?? this.getCRMNoteCounts(ownerZaloId, page.map((c: any) => String(c.contact_id)));
 
             const contacts = page.map((c: any) => ({
                 ...c,
-                note_count: noteCountMap[c.contact_id] || 0,
+                note_count: noteCounts.get(String(c.contact_id)) || 0,
             }));
 
             return { contacts, total };
         } catch (err: any) { Logger.error(`[DB] getCRMContacts: ${err.message}`); return { contacts: [], total: 0 }; }
+    }
+
+    /**
+     * CRM note counts per contact. A large page (CSV export takes up to 100.000 rows) counts the whole account with one GROUP BY.
+     * A long `IN (?, …)` list exceeds SQLite's parameter limit and makes the whole query fail (the exported list comes out empty).
+     */
+    private getCRMNoteCounts(ownerZaloId: string, contactIds?: string[]): Map<string, number> {
+        const counts = new Map<string, number>();
+        if (contactIds && contactIds.length === 0) return counts;
+        const byIds = !!contactIds && contactIds.length <= 500;
+        this.query<any>(
+            byIds
+                ? `SELECT contact_id, COUNT(*) as n FROM crm_notes WHERE owner_zalo_id=? AND contact_id IN (${contactIds!.map(() => '?').join(',')}) GROUP BY contact_id`
+                : `SELECT contact_id, COUNT(*) as n FROM crm_notes WHERE owner_zalo_id=? GROUP BY contact_id`,
+            byIds ? [ownerZaloId, ...contactIds!] : [ownerZaloId]
+        ).forEach((r: any) => { counts.set(String(r.contact_id), Number(r.n) || 0); });
+        return counts;
     }
 
     /** Activity stats for a given time window - used by CRM Dashboard */
@@ -5992,9 +8642,10 @@ class DatabaseService {
     // ─── Analytics / Reporting ────────────────────────────────────────────────
 
     /**
-     * Per-account overview: tổng tin nhắn, contacts, groups cho 1 account
+     * Per-account overview scoped to the date and conversation filters selected
+     * in Reports. It must never silently count the whole message archive.
      */
-    public getDashboardOverview(zaloId: string): {
+    public getDashboardOverview(zaloId: string, sinceTs?: number, untilTs?: number, threadType?: number): {
         totalMessages: number; totalSent: number; totalReceived: number;
         totalContacts: number; totalFriends: number; totalGroups: number;
         todayMessages: number; todaySent: number; todayReceived: number;
@@ -6010,18 +8661,24 @@ class DatabaseService {
             const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
             const yesterdayStart = todayStart - 86400000;
             const yesterdayEnd = todayStart - 1;
-
-            const msgRow = this.queryOne<any>(
-                `SELECT COUNT(*) as total, COALESCE(SUM(CASE WHEN is_sent=1 THEN 1 ELSE 0 END),0) as sent FROM messages WHERE owner_zalo_id = ?`,
-                [zaloId]
+            const rangeStart = Number.isFinite(sinceTs) ? Number(sinceTs) : todayStart;
+            const rangeEnd = Number.isFinite(untilTs) ? Number(untilTs) : todayEnd;
+            const threadFilter = threadType !== undefined && threadType !== -1 ? ' AND thread_type = ?' : '';
+            const threadParams = threadFilter ? [threadType] : [];
+            const periodRow = this.queryOne<any>(
+                `SELECT COUNT(*) AS total,
+                        COALESCE(SUM(CASE WHEN is_sent = 1 THEN 1 ELSE 0 END), 0) AS sent
+                 FROM messages
+                 WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?${threadFilter}`,
+                [zaloId, rangeStart, rangeEnd, ...threadParams],
             );
             const todayRow = this.queryOne<any>(
-                `SELECT COUNT(*) as total, COALESCE(SUM(CASE WHEN is_sent=1 THEN 1 ELSE 0 END),0) as sent FROM messages WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?`,
-                [zaloId, todayStart, todayEnd]
+                `SELECT COUNT(*) as total, COALESCE(SUM(CASE WHEN is_sent=1 THEN 1 ELSE 0 END),0) as sent FROM messages WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?${threadFilter}`,
+                [zaloId, todayStart, todayEnd, ...threadParams]
             );
             const yestRow = this.queryOne<any>(
-                `SELECT COUNT(*) as total FROM messages WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?`,
-                [zaloId, yesterdayStart, yesterdayEnd]
+                `SELECT COUNT(*) as total FROM messages WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?${threadFilter}`,
+                [zaloId, yesterdayStart, yesterdayEnd, ...threadParams]
             );
             const contactRow = this.queryOne<any>(
                 `SELECT COUNT(*) as cnt FROM contacts WHERE owner_zalo_id = ? AND contact_type != 'group'`,
@@ -6041,9 +8698,9 @@ class DatabaseService {
             );
 
             return {
-                totalMessages: msgRow?.total || 0,
-                totalSent: msgRow?.sent || 0,
-                totalReceived: (msgRow?.total || 0) - (msgRow?.sent || 0),
+                totalMessages: periodRow?.total || 0,
+                totalSent: periodRow?.sent || 0,
+                totalReceived: (periodRow?.total || 0) - (periodRow?.sent || 0),
                 totalContacts: contactRow?.cnt || 0,
                 totalFriends: friendRow?.cnt || 0,
                 totalGroups: groupRow?.cnt || 0,
@@ -6061,8 +8718,10 @@ class DatabaseService {
     }
 
     /**
-     * Message volume timeline: messages per hour or per day
-     * granularity: 'hour' (24 data points for a day) or 'day' (N data points for a range)
+     * Message volume timeline: messages per local clock hour ('hour') or local calendar day ('day').
+     * Buckets follow the calendar whatever sinceTs is (see shared/analytics/localTimeBuckets): bucketing by
+     * (timestamp - sinceTs) / 86400000 shifted every day by the time of day of sinceTs and left
+     * the last bucket ("today") always empty.
      */
     public getMessageVolume(zaloId: string, sinceTs: number, untilTs: number, granularity: 'hour' | 'day', threadType?: number): Array<{
         bucket: string; sent: number; received: number; total: number;
@@ -6071,52 +8730,24 @@ class DatabaseService {
         try {
             const threadFilter = threadType !== undefined && threadType !== -1 ? ' AND thread_type = ?' : '';
             const threadParams = threadType !== undefined && threadType !== -1 ? [threadType] : [];
-            let sql: string;
-            if (granularity === 'hour') {
-                sql = `SELECT
-                    CAST((timestamp - ?) / 3600000 AS INTEGER) as hour_idx,
+            const bucketExpr = granularity === 'hour' ? sqlLocalHour('timestamp') : sqlLocalDay('timestamp');
+            const rows = this.query<any>(
+                `SELECT ${bucketExpr} as bucket_key,
                     COUNT(*) as total,
                     COALESCE(SUM(CASE WHEN is_sent=1 THEN 1 ELSE 0 END),0) as sent
                 FROM messages
                 WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?${threadFilter}
-                GROUP BY hour_idx
-                ORDER BY hour_idx`;
-                const rows = this.query<any>(sql, [sinceTs, zaloId, sinceTs, untilTs, ...threadParams]);
-                const totalHours = Math.ceil((untilTs - sinceTs) / 3600000);
-                const result: Array<{ bucket: string; sent: number; received: number; total: number }> = [];
-                const rowMap = new Map(rows.map((r: any) => [r.hour_idx, r]));
-                for (let i = 0; i < totalHours; i++) {
-                    const d = new Date(sinceTs + i * 3600000);
-                    const label = `${d.getHours().toString().padStart(2, '0')}:00`;
-                    const r = rowMap.get(i);
-                    const total = r?.total || 0;
-                    const sent = r?.sent || 0;
-                    result.push({ bucket: label, sent, received: total - sent, total });
-                }
-                return result;
-            } else {
-                sql = `SELECT
-                    CAST((timestamp - ?) / 86400000 AS INTEGER) as day_idx,
-                    COUNT(*) as total,
-                    COALESCE(SUM(CASE WHEN is_sent=1 THEN 1 ELSE 0 END),0) as sent
-                FROM messages
-                WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?${threadFilter}
-                GROUP BY day_idx
-                ORDER BY day_idx`;
-                const rows = this.query<any>(sql, [sinceTs, zaloId, sinceTs, untilTs, ...threadParams]);
-                const totalDays = Math.ceil((untilTs - sinceTs) / 86400000) + 1;
-                const result: Array<{ bucket: string; sent: number; received: number; total: number }> = [];
-                const rowMap = new Map(rows.map((r: any) => [r.day_idx, r]));
-                for (let i = 0; i < totalDays; i++) {
-                    const d = new Date(sinceTs + i * 86400000);
-                    const label = `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}`;
-                    const r = rowMap.get(i);
-                    const total = r?.total || 0;
-                    const sent = r?.sent || 0;
-                    result.push({ bucket: label, sent, received: total - sent, total });
-                }
-                return result;
-            }
+                GROUP BY bucket_key`,
+                [zaloId, sinceTs, untilTs, ...threadParams]
+            );
+            const rowMap = new Map(rows.map((r: any) => [r.bucket_key, r]));
+            const buckets = granularity === 'hour' ? localHourBuckets(sinceTs, untilTs) : localDayBuckets(sinceTs, untilTs);
+            return buckets.map(b => {
+                const r = rowMap.get(b.key);
+                const total = Number(r?.total || 0);
+                const sent = Number(r?.sent || 0);
+                return { bucket: b.label, sent, received: total - sent, total };
+            });
         } catch (err: any) {
             Logger.error(`[DB] getMessageVolume: ${err.message}`);
             return [];
@@ -6134,8 +8765,12 @@ class DatabaseService {
      *          totalConversations (threads with at least 1 reply pair),
      *          totalReplies, distribution (bucketed histogram),
      *          byHour (avg response time by hour of day)
+     *
+     * Several accounts (Reports multi-select) are measured in one query, so the median / min / max
+     * cover all their replies; a thread is keyed by (owner, thread) there — the same customer chatting
+     * with two accounts stays two conversations. One account keeps the original single-owner SQL.
      */
-    public getResponseTimeStats(zaloId: string, sinceTs: number, untilTs: number, threadType?: number): {
+    public getResponseTimeStats(zaloIds: string | string[], sinceTs: number, untilTs: number, threadType?: number): {
         avgSeconds: number;
         medianSeconds: number;
         minSeconds: number;
@@ -6146,108 +8781,82 @@ class DatabaseService {
         byHour: Array<{ hour: number; avgSeconds: number; count: number }>;
     } {
         const empty = { avgSeconds: 0, medianSeconds: 0, minSeconds: 0, maxSeconds: 0, totalConversations: 0, totalReplies: 0, distribution: [], byHour: [] };
-        if (!this.initialized || !zaloId) return empty;
+        const accountIds = analyticsAccountIds(zaloIds);
+        if (!this.initialized || accountIds.length === 0) return empty;
         try {
-            // Determine thread_type filter: default to 0 (1-to-1) unless explicitly set
             const ttFilter = threadType !== undefined && threadType !== -1 ? threadType : 0;
-            // Get messages in the date range, ordered by thread + time
-            const msgs = this.query<any>(
-                `SELECT thread_id, is_sent, timestamp
-                 FROM messages
-                 WHERE owner_zalo_id = ? AND thread_type = ? AND timestamp >= ? AND timestamp <= ?
-                 ORDER BY thread_id, timestamp ASC`,
-                [zaloId, ttFilter, sinceTs, untilTs]
-            );
+            const multi = accountIds.length > 1;
+            const owner = multi ? 'owner_zalo_id, ' : '';
+            const threadKey = multi ? 'owner_zalo_id || char(31) || thread_id' : 'thread_id';
+            // Keep aggregation inside SQLite.  The former implementation copied
+            // every message in the selected period into V8 and built large JS
+            // arrays before returning a small summary.  At millions of messages
+            // that can exhaust Electron's main-process heap.
+            const repliesCte = `
+                WITH ordered AS (
+                    SELECT ${owner}thread_id, is_sent, timestamp, id,
+                        COALESCE(SUM(CASE WHEN is_sent = 1 THEN 1 ELSE 0 END) OVER (
+                            PARTITION BY ${owner}thread_id ORDER BY timestamp ASC, id ASC
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                        ), 0) AS sent_before
+                    FROM messages
+                    WHERE ${sqlAccountFilter('owner_zalo_id', accountIds)} AND thread_type = ?
+                      AND timestamp >= ? AND timestamp <= ?
+                ), matched AS (
+                    SELECT ${owner}thread_id, is_sent, timestamp AS reply_ts,
+                        MAX(CASE WHEN is_sent = 0 THEN timestamp END) OVER (
+                            PARTITION BY ${owner}thread_id, sent_before
+                        ) AS incoming_ts
+                    FROM ordered
+                ), replies AS (
+                    SELECT ${owner}thread_id, reply_ts, incoming_ts, reply_ts - incoming_ts AS gap_ms
+                    FROM matched
+                    WHERE is_sent = 1 AND incoming_ts IS NOT NULL
+                      AND reply_ts >= incoming_ts
+                      AND reply_ts - incoming_ts < 604800000
+                )`;
+            const queryParams = [...accountIds, ttFilter, sinceTs, untilTs];
+            const stats = this.queryOne<any>(`${repliesCte}
+                SELECT COUNT(*) AS total_replies,
+                    COUNT(DISTINCT ${threadKey}) AS total_threads,
+                    COALESCE(AVG(gap_ms), 0) AS avg_ms,
+                    COALESCE(MIN(gap_ms), 0) AS min_ms,
+                    COALESCE(MAX(gap_ms), 0) AS max_ms,
+                    COALESCE(SUM(CASE WHEN gap_ms < 60000 THEN 1 ELSE 0 END), 0) AS b0,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 60000 AND gap_ms < 300000 THEN 1 ELSE 0 END), 0) AS b1,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 300000 AND gap_ms < 900000 THEN 1 ELSE 0 END), 0) AS b2,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 900000 AND gap_ms < 1800000 THEN 1 ELSE 0 END), 0) AS b3,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 1800000 AND gap_ms < 3600000 THEN 1 ELSE 0 END), 0) AS b4,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 3600000 AND gap_ms < 7200000 THEN 1 ELSE 0 END), 0) AS b5,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 7200000 AND gap_ms < 14400000 THEN 1 ELSE 0 END), 0) AS b6,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 14400000 AND gap_ms < 43200000 THEN 1 ELSE 0 END), 0) AS b7,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 43200000 AND gap_ms < 86400000 THEN 1 ELSE 0 END), 0) AS b8,
+                    COALESCE(SUM(CASE WHEN gap_ms >= 86400000 THEN 1 ELSE 0 END), 0) AS b9
+                FROM replies`, queryParams);
+            const totalReplies = Number(stats?.total_replies || 0);
+            if (!totalReplies) return empty;
 
-            if (msgs.length === 0) return empty;
-
-            // Group by thread and find response gaps
-            const gaps: number[] = [];
-            const hourGaps: Map<number, number[]> = new Map();
-            const threadsSeen = new Set<string>();
-
-            let prevThreadId: string | null = null;
-            let lastIncomingTs: number | null = null;
-
-            for (const m of msgs) {
-                if (m.thread_id !== prevThreadId) {
-                    // New thread
-                    prevThreadId = m.thread_id;
-                    lastIncomingTs = null;
-                }
-
-                if (m.is_sent === 0) {
-                    // Incoming message - record timestamp (always take the latest unanswered incoming)
-                    lastIncomingTs = m.timestamp;
-                } else if (m.is_sent === 1 && lastIncomingTs !== null) {
-                    // Outgoing message after an incoming one - this is a reply
-                    const gapMs = m.timestamp - lastIncomingTs;
-                    if (gapMs >= 0 && gapMs < 7 * 86400000) {
-                        // Only count replies within 7 days (ignore stale threads)
-                        const gapSec = Math.round(gapMs / 1000);
-                        gaps.push(gapSec);
-                        threadsSeen.add(m.thread_id);
-
-                        // Group by hour of the incoming message
-                        const hour = new Date(lastIncomingTs).getHours();
-                        if (!hourGaps.has(hour)) hourGaps.set(hour, []);
-                        hourGaps.get(hour)!.push(gapSec);
-                    }
-                    lastIncomingTs = null; // Reset - this reply consumed the incoming
-                }
-            }
-
-            if (gaps.length === 0) return empty;
-
-            // Sort for median/min/max
-            gaps.sort((a, b) => a - b);
-            const sum = gaps.reduce((s, v) => s + v, 0);
-            const avgSeconds = Math.round(sum / gaps.length);
-            const medianSeconds = gaps[Math.floor(gaps.length / 2)];
-            const minSeconds = gaps[0];
-            const maxSeconds = gaps[gaps.length - 1];
-
-            // Distribution buckets
-            const bucketDefs: Array<{ label: string; maxSec: number }> = [
-                { label: '< 1 phút', maxSec: 60 },
-                { label: '1–5 phút', maxSec: 300 },
-                { label: '5–15 phút', maxSec: 900 },
-                { label: '15–30 phút', maxSec: 1800 },
-                { label: '30–60 phút', maxSec: 3600 },
-                { label: '1–2 giờ', maxSec: 7200 },
-                { label: '2–4 giờ', maxSec: 14400 },
-                { label: '4–12 giờ', maxSec: 43200 },
-                { label: '12–24 giờ', maxSec: 86400 },
-                { label: '> 24 giờ', maxSec: Infinity },
-            ];
-            const distribution = bucketDefs.map(b => ({ bucket: b.label, count: 0 }));
-            for (const g of gaps) {
-                for (let i = 0; i < bucketDefs.length; i++) {
-                    if (g < bucketDefs[i].maxSec || i === bucketDefs.length - 1) {
-                        distribution[i].count++;
-                        break;
-                    }
-                }
-            }
-
-            // By hour of day
-            const byHour: Array<{ hour: number; avgSeconds: number; count: number }> = [];
-            for (let h = 0; h < 24; h++) {
-                const hGaps = hourGaps.get(h) || [];
-                byHour.push({
-                    hour: h,
-                    avgSeconds: hGaps.length > 0 ? Math.round(hGaps.reduce((s, v) => s + v, 0) / hGaps.length) : 0,
-                    count: hGaps.length,
-                });
-            }
+            const median = this.queryOne<any>(`${repliesCte}
+                SELECT gap_ms FROM replies ORDER BY gap_ms ASC LIMIT 1 OFFSET ?`, [...queryParams, Math.floor(totalReplies / 2)]);
+            const hourRows = this.query<any>(`${repliesCte}
+                SELECT CAST(strftime('%H', incoming_ts / 1000, 'unixepoch', 'localtime') AS INTEGER) AS hour,
+                    COUNT(*) AS count, AVG(gap_ms) AS avg_ms
+                FROM replies GROUP BY hour`, queryParams);
+            const hourMap = new Map(hourRows.map((row: any) => [Number(row.hour), row]));
+            const byHour = Array.from({ length: 24 }, (_value, hour) => {
+                const row = hourMap.get(hour);
+                return { hour, avgSeconds: row ? Math.round(Number(row.avg_ms) / 1000) : 0, count: Number(row?.count || 0) };
+            });
+            const labels = [tr('< 1 phút'), tr('1–5 phút'), tr('5–15 phút'), tr('15–30 phút'), tr('30–60 phút'), tr('1–2 giờ'), tr('2–4 giờ'), tr('4–12 giờ'), tr('12–24 giờ'), tr('> 24 giờ')];
+            const distribution = labels.map((bucket, index) => ({ bucket, count: Number(stats?.[`b${index}`] || 0) }));
 
             return {
-                avgSeconds,
-                medianSeconds,
-                minSeconds,
-                maxSeconds,
-                totalConversations: threadsSeen.size,
-                totalReplies: gaps.length,
+                avgSeconds: Math.round(Number(stats.avg_ms || 0) / 1000),
+                medianSeconds: Math.round(Number(median?.gap_ms || 0) / 1000),
+                minSeconds: Math.round(Number(stats.min_ms || 0) / 1000),
+                maxSeconds: Math.round(Number(stats.max_ms || 0) / 1000),
+                totalConversations: Number(stats.total_threads || 0),
+                totalReplies,
                 distribution,
                 byHour,
             };
@@ -6292,26 +8901,19 @@ class DatabaseService {
             );
             const totalLabelsUsed = labelsUsedRow?.cnt || 0;
 
-            // Avg per day
-            const days = Math.max(1, Math.ceil((untilTs - sinceTs) / 86400000));
+            // Timeline: assignments per local calendar day; avg over the calendar days of the range
+            const dayBuckets = localDayBuckets(sinceTs, untilTs);
+            const days = Math.max(1, dayBuckets.length);
             const avgPerDay = Math.round((totalAssignments / days) * 10) / 10;
-
-            // Timeline: assignments per day
             const timelineRows = this.query<any>(
-                `SELECT CAST((created_at - ?) / 86400000 AS INTEGER) as day_idx, COUNT(*) as cnt
+                `SELECT ${sqlLocalDay('created_at')} as day_key, COUNT(*) as cnt
                  FROM local_label_threads
                  WHERE owner_zalo_id = ? AND created_at >= ? AND created_at <= ?
-                 GROUP BY day_idx
-                 ORDER BY day_idx`,
-                [sinceTs, zaloId, sinceTs, untilTs]
+                 GROUP BY day_key`,
+                [zaloId, sinceTs, untilTs]
             );
-            const timelineMap = new Map(timelineRows.map((r: any) => [r.day_idx, r.cnt]));
-            const timeline: Array<{ bucket: string; count: number }> = [];
-            for (let i = 0; i < days; i++) {
-                const d = new Date(sinceTs + i * 86400000);
-                const label = `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}`;
-                timeline.push({ bucket: label, count: (timelineMap.get(i) as number) || 0 });
-            }
+            const timelineMap = new Map<string, number>(timelineRows.map((r: any) => [r.day_key, Number(r.cnt) || 0]));
+            const timeline: Array<{ bucket: string; count: number }> = dayBuckets.map(b => ({ bucket: b.label, count: timelineMap.get(b.key) || 0 }));
 
             // By label breakdown
             const byLabel = this.query<any>(
@@ -6324,7 +8926,7 @@ class DatabaseService {
                 [zaloId, sinceTs, untilTs]
             ).map((r: any) => ({
                 labelId: r.label_id,
-                name: r.name || 'Không tên',
+                name: r.name || tr('Không tên'),
                 emoji: r.emoji || '🏷️',
                 color: r.color || '#3B82F6',
                 count: r.cnt,
@@ -6340,7 +8942,7 @@ class DatabaseService {
                  LIMIT 50`,
                 [zaloId, sinceTs, untilTs]
             ).map((r: any) => ({
-                labelName: r.label_name || 'Không tên',
+                labelName: r.label_name || tr('Không tên'),
                 emoji: r.emoji || '🏷️',
                 color: r.color || '#3B82F6',
                 threadId: r.thread_id,
@@ -6365,21 +8967,18 @@ class DatabaseService {
         try {
             const threadFilter = threadType !== undefined && threadType !== -1 ? ' AND thread_type = ?' : '';
             const threadParams = threadType !== undefined && threadType !== -1 ? [threadType] : [];
+            // Return the fixed 7×24 aggregate, never one IPC object per message.
             const rows = this.query<any>(
-                `SELECT timestamp FROM messages WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?${threadFilter}`,
+                `SELECT
+                    (CAST(strftime('%w', timestamp / 1000, 'unixepoch', 'localtime') AS INTEGER) + 6) % 7 AS day_of_week,
+                    CAST(strftime('%H', timestamp / 1000, 'unixepoch', 'localtime') AS INTEGER) AS hour,
+                    COUNT(*) AS count
+                 FROM messages
+                 WHERE owner_zalo_id = ? AND timestamp >= ? AND timestamp <= ?${threadFilter}
+                 GROUP BY day_of_week, hour`,
                 [zaloId, sinceTs, untilTs, ...threadParams]
             );
-            // Build 7×24 grid
-            const grid = new Map<string, number>();
-            for (const r of rows) {
-                const d = new Date(r.timestamp);
-                const dow = d.getDay(); // 0=Sun, 1=Mon, ...6=Sat
-                // Convert to Mon=0 ... Sun=6
-                const dowMon = dow === 0 ? 6 : dow - 1;
-                const hour = d.getHours();
-                const key = `${dowMon}_${hour}`;
-                grid.set(key, (grid.get(key) || 0) + 1);
-            }
+            const grid = new Map(rows.map((row: any) => [`${row.day_of_week}_${row.hour}`, Number(row.count)]));
             const result: Array<{ dayOfWeek: number; hour: number; count: number }> = [];
             for (let d = 0; d < 7; d++) {
                 for (let h = 0; h < 24; h++) {
@@ -6417,25 +9016,19 @@ class DatabaseService {
             );
             for (const f of friendRows) friendSet.add(`${f.owner_zalo_id}_${f.user_id}`);
 
-            const totalDays = Math.ceil((untilTs - sinceTs) / 86400000) + 1;
-            const buckets: Array<{ bucket: string; newContacts: number; newFriends: number }> = [];
-            const dayMap = new Map<number, { contacts: number; friends: number }>();
-
+            // Bucket by the local calendar day of the first message.
+            const dayMap = new Map<string, { contacts: number; friends: number }>();
             for (const r of rows) {
-                const dayIdx = Math.floor((r.first_ts - sinceTs) / 86400000);
-                const entry = dayMap.get(dayIdx) || { contacts: 0, friends: 0 };
+                const dayKey = localDayKey(Number(r.first_ts));
+                const entry = dayMap.get(dayKey) || { contacts: 0, friends: 0 };
                 entry.contacts++;
                 if (friendSet.has(`${r.owner_zalo_id}_${r.thread_id}`)) entry.friends++;
-                dayMap.set(dayIdx, entry);
+                dayMap.set(dayKey, entry);
             }
-
-            for (let i = 0; i < totalDays; i++) {
-                const d = new Date(sinceTs + i * 86400000);
-                const label = `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}`;
-                const entry = dayMap.get(i) || { contacts: 0, friends: 0 };
-                buckets.push({ bucket: label, newContacts: entry.contacts, newFriends: entry.friends });
-            }
-            return buckets;
+            return localDayBuckets(sinceTs, untilTs).map(b => {
+                const entry = dayMap.get(b.key);
+                return { bucket: b.label, newContacts: entry?.contacts || 0, newFriends: entry?.friends || 0 };
+            });
         } catch (err: any) {
             Logger.error(`[DB] getContactGrowth: ${err.message}`);
             return [];
@@ -6443,7 +9036,7 @@ class DatabaseService {
     }
 
     /**
-     * Contact segmentation: phân bổ contacts theo type, friend status, tag, note
+     * Contact segmentation: breaks contacts down by type, friend status, tag, note
      */
     public getContactSegmentation(zaloId: string): {
         byType: Array<{ type: string; count: number }>;
@@ -6507,39 +9100,36 @@ class DatabaseService {
     public getCampaignComparison(zaloId: string): Array<{
         id: number; name: string; type: string; status: string; created_at: number;
         total: number; sent: number; failed: number; pending: number; replied: number;
+        /** Sent successfully: sent / total, % */
         deliveryRate: number; replyRate: number;
+        /** Message effectiveness (shared/analytics/messageEngagement): received / viewed; deliveredBase = the received denominator */
+        delivered: number; deliveredBase: number; seen: number;
+        /** received / deliveredBase, %; null: the channel does not report received (Telegram) / the campaign sent no message */
+        receivedRate: number | null; seenRate: number;
+        sendsMessage: boolean; channel: string;
     }> {
         if (!this.initialized || !zaloId) return [];
         try {
             const rows = this.query<any>(`
                 SELECT
-                    c.id, c.name, c.campaign_type, c.status, c.created_at,
+                    c.id, c.name, c.campaign_type, c.status, c.created_at, c.channel, c.mixed_config, c.owner_zalo_id,
                     COUNT(DISTINCT cc.id) as total_contacts,
                     COALESCE(SUM(CASE WHEN cc.status='sent' THEN 1 ELSE 0 END), 0) as sent_count,
                     COALESCE(SUM(CASE WHEN cc.status='failed' THEN 1 ELSE 0 END), 0) as failed_count,
-                    COALESCE(SUM(CASE WHEN cc.status='pending' THEN 1 ELSE 0 END), 0) as pending_count,
-                    COUNT(DISTINCT CASE
-                        WHEN EXISTS(
-                            SELECT 1 FROM messages m
-                            WHERE m.owner_zalo_id = cc.owner_zalo_id
-                              AND m.thread_id = cc.contact_id
-                              AND m.is_sent = 0
-                              AND m.timestamp > cc.sent_at
-                              AND cc.status = 'sent'
-                              AND cc.sent_at > 0
-                        ) THEN cc.contact_id END
-                    ) as replied_count
+                    COALESCE(SUM(CASE WHEN cc.status='pending' THEN 1 ELSE 0 END), 0) as pending_count
                 FROM crm_campaigns c
                 LEFT JOIN crm_campaign_contacts cc ON cc.campaign_id = c.id
                 WHERE c.owner_zalo_id = ?
                 GROUP BY c.id
                 ORDER BY c.created_at DESC
             `, [zaloId]);
+            const engagement = this.campaignEngagementCounts(rows);
 
             return rows.map((r: any) => {
                 const total = r.total_contacts || 0;
                 const sent = r.sent_count || 0;
-                const replied = r.replied_count || 0;
+                const counts = engagement.get(Number(r.id)) || emptyEngagement();
+                const rates = engagementRates(counts);
                 return {
                     id: r.id,
                     name: r.name,
@@ -6550,14 +9140,59 @@ class DatabaseService {
                     sent,
                     failed: r.failed_count || 0,
                     pending: r.pending_count || 0,
-                    replied,
+                    replied: counts.replied,
                     deliveryRate: total > 0 ? Math.round(sent / total * 100) : 0,
-                    replyRate: sent > 0 ? Math.round(replied / sent * 100) : 0,
+                    replyRate: sent > 0 ? Math.round(counts.replied / sent * 100) : 0,
+                    delivered: counts.delivered,
+                    deliveredBase: counts.deliveredBase,
+                    seen: counts.seen,
+                    receivedRate: rates.deliveredRate,
+                    seenRate: sent > 0 ? Math.round(counts.seen / sent * 100) : 0,
+                    sendsMessage: campaignSendsMessage(r.campaign_type, r.mixed_config),
+                    channel: String(r.channel || 'zalo'),
                 };
             });
         } catch (err: any) {
             Logger.error(`[DB] getCampaignComparison: ${err.message}`);
             return [];
+        }
+    }
+
+    /**
+     * Sent messages (Reports → Messages): 1:1 recipients who got a message from me in the range → received / viewed / replied
+     * (shared/analytics/messageEngagement). Each person is counted once, by the first message I sent in the range; timeline by
+     * the day of that message (the hour when granularity = 'hour').
+     */
+    public getOutreachStats(zaloId: string, sinceTs: number, untilTs: number, granularity: 'hour' | 'day' = 'day'): OutreachStats {
+        const account = zaloId
+            ? this.queryOne<{ channel?: string; send2me_id?: string }>('SELECT channel, send2me_id FROM accounts WHERE zalo_id = ?', [zaloId])
+            : undefined;
+        const channel = account?.channel || 'zalo';
+        const support = engagementSupport(channel);
+        const empty = { ...emptyEngagement(), channel, support, timeline: [] as Array<EngagementCounts & { bucket: string }> };
+        if (!this.initialized || !zaloId) return empty;
+        try {
+            const hourly = granularity === 'hour';
+            const buckets = hourly ? localHourBuckets(sinceTs, untilTs) : localDayBuckets(sinceTs, untilTs);
+            const counts = emptyEngagement();
+            const byBucket = new Map<string, EngagementCounts>();
+            // Conversations with yourself: Telegram Saved Messages (= the account id), Zalo My Documents (send2me_id)
+            for (const row of outreachRows(this, zaloId, sinceTs, untilTs, [zaloId, account?.send2me_id || ''])) {
+                const state = engagementState({
+                    anchorTs: Number(row.anchor_ts), deliveredTs: Number(row.delivered_ts),
+                    readTs: Number(row.read_ts), replyTs: Number(row.reply_ts),
+                }, support);
+                addEngagement(counts, state, support);
+                const key = hourly ? localHourKey(Number(row.anchor_ts)) : localDayKey(Number(row.anchor_ts));
+                let bucket = byBucket.get(key);
+                if (!bucket) { bucket = emptyEngagement(); byBucket.set(key, bucket); }
+                addEngagement(bucket, state, support);
+            }
+            const timeline = buckets.map((b) => ({ bucket: b.label, ...(byBucket.get(b.key) || emptyEngagement()) }));
+            return { ...counts, channel, support, timeline };
+        } catch (err: any) {
+            Logger.error(`[DB] getOutreachStats: ${err.message}`);
+            return empty;
         }
     }
 
@@ -6580,28 +9215,23 @@ class DatabaseService {
                 [zaloId, sinceTs, untilTs]
             )?.cnt || 0;
 
-            const totalDays = Math.ceil((untilTs - sinceTs) / 86400000) + 1;
             const sentRows = this.query<any>(
-                `SELECT CAST((created_at - ?) / 86400000 AS INTEGER) as day_idx, COUNT(*) as cnt
+                `SELECT ${sqlLocalDay('created_at')} as day_key, COUNT(*) as cnt
                  FROM friend_requests WHERE owner_zalo_id = ? AND direction='sent' AND created_at >= ? AND created_at <= ?
-                 GROUP BY day_idx`,
-                [sinceTs, zaloId, sinceTs, untilTs]
+                 GROUP BY day_key`,
+                [zaloId, sinceTs, untilTs]
             );
             const recvRows = this.query<any>(
-                `SELECT CAST((created_at - ?) / 86400000 AS INTEGER) as day_idx, COUNT(*) as cnt
+                `SELECT ${sqlLocalDay('created_at')} as day_key, COUNT(*) as cnt
                  FROM friend_requests WHERE owner_zalo_id = ? AND direction='received' AND created_at >= ? AND created_at <= ?
-                 GROUP BY day_idx`,
-                [sinceTs, zaloId, sinceTs, untilTs]
+                 GROUP BY day_key`,
+                [zaloId, sinceTs, untilTs]
             );
-            const sentMap = new Map(sentRows.map((r: any) => [r.day_idx, r.cnt]));
-            const recvMap = new Map(recvRows.map((r: any) => [r.day_idx, r.cnt]));
+            const sentMap = new Map<string, number>(sentRows.map((r: any) => [r.day_key, Number(r.cnt) || 0]));
+            const recvMap = new Map<string, number>(recvRows.map((r: any) => [r.day_key, Number(r.cnt) || 0]));
 
-            const timeline: Array<{ bucket: string; sent: number; received: number }> = [];
-            for (let i = 0; i < totalDays; i++) {
-                const d = new Date(sinceTs + i * 86400000);
-                const label = `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}`;
-                timeline.push({ bucket: label, sent: sentMap.get(i) || 0, received: recvMap.get(i) || 0 });
-            }
+            const timeline: Array<{ bucket: string; sent: number; received: number }> = localDayBuckets(sinceTs, untilTs)
+                .map(b => ({ bucket: b.label, sent: sentMap.get(b.key) || 0, received: recvMap.get(b.key) || 0 }));
 
             return { totalSent: sentCount, totalReceived: receivedCount, timeline };
         } catch (err: any) {
@@ -6613,21 +9243,26 @@ class DatabaseService {
     // ─── Workflow Analytics ─────────────────────────────────────────────────
 
     /**
-     * Workflow analytics for a specific account: run counts, success/error rate, top workflows
+     * Workflow analytics for an account: run counts, success/error rate, top workflows.
+     * Several accounts (Reports multi-select): workflows attached to ANY of them, each run counted
+     * once — runs carry no account, so summing per-account reports would count a workflow shared by
+     * two selected accounts (page_ids) twice.
      */
-    public getWorkflowAnalytics(zaloId: string, sinceTs: number, untilTs: number): {
+    public getWorkflowAnalytics(zaloIds: string | string[], sinceTs: number, untilTs: number): {
         totalRuns: number; successRuns: number; errorRuns: number; successRate: number;
         avgDuration: number;
         topWorkflows: Array<{ workflowName: string; runs: number; successRate: number }>;
         timeline: Array<{ bucket: string; success: number; error: number }>;
     } {
         const empty = { totalRuns: 0, successRuns: 0, errorRuns: 0, successRate: 0, avgDuration: 0, topWorkflows: [], timeline: [] };
-        if (!this.initialized || !zaloId) return empty;
+        const accountIds = analyticsAccountIds(zaloIds);
+        if (!this.initialized || accountIds.length === 0) return empty;
         try {
-            // Get workflows that belong to this account
+            // Get workflows that belong to these accounts
+            const wanted = new Set(accountIds);
             const allWfs = this.query<any>(`SELECT id, name, page_ids FROM workflows`);
             const accountWfIds = allWfs
-                .filter((w: any) => (w.page_ids || '').split(',').filter(Boolean).includes(zaloId))
+                .filter((w: any) => (w.page_ids || '').split(',').filter(Boolean).some((id: string) => wanted.has(id)))
                 .map((w: any) => w.id);
             if (accountWfIds.length === 0) return empty;
 
@@ -6664,25 +9299,21 @@ class DatabaseService {
                 successRate: r.runs > 0 ? Math.round(r.success_cnt / r.runs * 100) : 0,
             }));
 
-            // Timeline by day
-            const totalDays = Math.ceil((untilTs - sinceTs) / 86400000) + 1;
+            // Timeline by local calendar day
             const tlRows = this.query<any>(
-                `SELECT CAST((started_at - ?) / 86400000 AS INTEGER) as day_idx,
+                `SELECT ${sqlLocalDay('started_at')} as day_key,
                     COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0) as s,
                     COALESCE(SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),0) as e
                  FROM workflow_run_logs
                  WHERE workflow_id IN (${ph}) AND started_at >= ? AND started_at <= ?
-                 GROUP BY day_idx ORDER BY day_idx`,
-                [sinceTs, ...accountWfIds, sinceTs, untilTs]
+                 GROUP BY day_key`,
+                [...accountWfIds, sinceTs, untilTs]
             );
-            const tlMap = new Map(tlRows.map((r: any) => [r.day_idx, r]));
-            const timeline: Array<{ bucket: string; success: number; error: number }> = [];
-            for (let i = 0; i < totalDays; i++) {
-                const d = new Date(sinceTs + i * 86400000);
-                const label = `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}`;
-                const r = tlMap.get(i);
-                timeline.push({ bucket: label, success: r?.s || 0, error: r?.e || 0 });
-            }
+            const tlMap = new Map(tlRows.map((r: any) => [r.day_key, r]));
+            const timeline: Array<{ bucket: string; success: number; error: number }> = localDayBuckets(sinceTs, untilTs).map(b => {
+                const r = tlMap.get(b.key);
+                return { bucket: b.label, success: Number(r?.s || 0), error: Number(r?.e || 0) };
+            });
 
             return {
                 totalRuns, successRuns, errorRuns,
@@ -6737,23 +9368,19 @@ class DatabaseService {
                 [sinceTs, untilTs]
             );
 
-            // Timeline by day
-            const totalDays = Math.ceil((untilTs - sinceTs) / 86400000) + 1;
+            // Timeline by local calendar day
             const tlRows = this.query<any>(
-                `SELECT CAST((created_at - ?) / 86400000 AS INTEGER) as day_idx,
+                `SELECT ${sqlLocalDay('created_at')} as day_key,
                     COUNT(*) as requests, COALESCE(SUM(total_tokens),0) as tokens
                  FROM ai_usage_logs WHERE created_at >= ? AND created_at <= ?
-                 GROUP BY day_idx ORDER BY day_idx`,
-                [sinceTs, sinceTs, untilTs]
+                 GROUP BY day_key`,
+                [sinceTs, untilTs]
             );
-            const tlMap = new Map(tlRows.map((r: any) => [r.day_idx, r]));
-            const timeline: Array<{ bucket: string; requests: number; tokens: number }> = [];
-            for (let i = 0; i < totalDays; i++) {
-                const d = new Date(sinceTs + i * 86400000);
-                const label = `${d.getDate().toString().padStart(2, '0')}/${(d.getMonth() + 1).toString().padStart(2, '0')}`;
-                const r = tlMap.get(i);
-                timeline.push({ bucket: label, requests: r?.requests || 0, tokens: r?.tokens || 0 });
-            }
+            const tlMap = new Map(tlRows.map((r: any) => [r.day_key, r]));
+            const timeline: Array<{ bucket: string; requests: number; tokens: number }> = localDayBuckets(sinceTs, untilTs).map(b => {
+                const r = tlMap.get(b.key);
+                return { bucket: b.label, requests: Number(r?.requests || 0), tokens: Number(r?.tokens || 0) };
+            });
 
             return {
                 totalRequests: statsRow?.total || 0,
@@ -6850,8 +9477,8 @@ class DatabaseService {
     }
 
     /**
-     * Clone một workflow sang page đích.
-     * Tạo bản sao mới (uuid mới) với pageIds = [targetZaloId], enabled = false.
+     * Clones a workflow to the target page.
+     * Creates a new copy (new uuid) with pageIds = [targetZaloId], enabled = false.
      */
     public cloneWorkflow(sourceId: string, targetZaloId: string): string | null {
         if (!this.initialized) return null;
@@ -6887,14 +9514,14 @@ class DatabaseService {
     }
 
     /**
-     * Clone toàn bộ workflows thuộc sourceZaloId sang targetZaloId.
-     * Trả về số lượng workflows đã clone.
+     * Clones all workflows of sourceZaloId to targetZaloId.
+     * Returns the number of workflows cloned.
      */
     public cloneAllWorkflows(sourceZaloId: string, targetZaloId: string): number {
         if (!this.initialized) return 0;
         try {
             const all = this.getWorkflows();
-            // Lấy workflows có sourceZaloId trong page_ids
+            // Get the workflows whose page_ids contain sourceZaloId
             const matching = all.filter(r => {
                 const ids = (r.page_ids || '').split(',').filter(Boolean);
                 return ids.includes(sourceZaloId);
@@ -7030,7 +9657,7 @@ class DatabaseService {
 
     // ─── Message Draft Operations ─────────────────────────────────────────
 
-    /** Upsert draft: lưu hoặc cập nhật nội dung draft cho 1 thread */
+    /** Upsert draft: save or update the draft content for 1 thread */
     public upsertDraft(ownerZaloId: string, threadId: string, content: string): void {
         if (!this.initialized || !threadId) return;
         try {
@@ -7047,7 +9674,7 @@ class DatabaseService {
         }
     }
 
-    /** Xoá draft cho 1 thread (khi gửi tin nhắn hoặc xoá hết text) */
+    /** Delete the draft for 1 thread (when a message is sent or all text is cleared) */
     public deleteDraft(ownerZaloId: string, threadId: string): void {
         if (!this.initialized || !threadId) return;
         try {
@@ -7060,7 +9687,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy draft cho 1 thread */
+    /** Get the draft for 1 thread */
     public getDraft(ownerZaloId: string, threadId: string): { content: string; updatedAt: number } | null {
         if (!this.initialized) return null;
         try {
@@ -7075,7 +9702,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy tất cả drafts cho 1 tài khoản - dùng khi khởi tạo app */
+    /** Get all drafts for 1 account - used when the app starts */
     public getDrafts(ownerZaloId: string): Array<{ threadId: string; content: string; updatedAt: number }> {
         if (!this.initialized) return [];
         try {
@@ -7089,7 +9716,7 @@ class DatabaseService {
         }
     }
 
-    /** Xoá tất cả draft cũ hơn N ngày - cleanup */
+    /** Delete all drafts older than N days - cleanup */
     public deleteOldDrafts(olderThanDays: number = 7): void {
         if (!this.initialized) return;
         try {
@@ -7102,7 +9729,7 @@ class DatabaseService {
 
     // ─── Bank Cards ───────────────────────────────────────────────────────
 
-    /** Lấy danh sách thẻ ngân hàng của tài khoản */
+    /** Get the list of bank cards of the account */
     public getBankCards(ownerZaloId: string): any[] {
         if (!this.initialized) return [];
         try {
@@ -7116,7 +9743,7 @@ class DatabaseService {
         }
     }
 
-    /** Thêm/sửa thẻ ngân hàng */
+    /** Add / edit a bank card */
     public upsertBankCard(ownerZaloId: string, card: {
         id?: number; bank_name: string; bin_bank: number;
         account_number: string; account_name: string; is_default?: number;
@@ -7124,7 +9751,7 @@ class DatabaseService {
         if (!this.initialized) return -1;
         try {
             const now = Date.now();
-            // Nếu đặt mặc định → bỏ default của các thẻ khác
+            // If set as default → remove the default from the other cards
             if (card.is_default) {
                 this.run(`UPDATE bank_cards SET is_default = 0 WHERE owner_zalo_id = ?`, [ownerZaloId]);
             }
@@ -7150,7 +9777,7 @@ class DatabaseService {
         }
     }
 
-    /** Xóa thẻ ngân hàng */
+    /** Delete a bank card */
     public deleteBankCard(ownerZaloId: string, id: number): void {
         if (!this.initialized) return;
         try {
@@ -7160,9 +9787,132 @@ class DatabaseService {
         }
     }
 
+    // ─── Automatically mark as read ─────────────────────────────────────────
+
+    /**
+     * Unread conversations (still with unread messages or an @ mark) of 1 account, filtered by the time of the last message
+     * (ms, both ends included), newest first. Used for "Tự động đánh dấu đã đọc" (Automatically mark as read).
+     */
+    public getUnreadConversations(ownerZaloId: string, opts: {
+        from?: number; to?: number; includeOthers?: boolean; channel?: string;
+    } = {}): Array<{
+        contact_id: string; contact_type: string; channel: string; display_name: string; alias: string;
+        unread_count: number; has_mention: number; last_message_time: number; is_in_others: number;
+        telegram_membership_state: string | null;
+    }> {
+        if (!this.initialized || !ownerZaloId) return [];
+        try {
+            const conditions = ['owner_zalo_id = ?', '(unread_count > 0 OR IFNULL(has_mention, 0) = 1)'];
+            const params: any[] = [ownerZaloId];
+            // Old group of an upgraded Telegram supergroup: deactivated, nothing to read there
+            if (this.hasColumn('contacts', 'telegram_migrated_to')) conditions.push("COALESCE(telegram_migrated_to, '') = ''");
+            if (!opts.includeOthers) conditions.push('IFNULL(is_in_others, 0) = 0');
+            if (Number.isFinite(opts.from)) { conditions.push('IFNULL(last_message_time, 0) >= ?'); params.push(Number(opts.from)); }
+            if (Number.isFinite(opts.to)) { conditions.push('IFNULL(last_message_time, 0) <= ?'); params.push(Number(opts.to)); }
+            if (opts.channel && opts.channel !== 'all') { conditions.push("IFNULL(channel, 'zalo') = ?"); params.push(opts.channel); }
+            return this.query<any>(
+                `SELECT contact_id, contact_type, channel, display_name, alias, unread_count, has_mention,
+                        last_message_time, is_in_others, telegram_membership_state
+                 FROM contacts WHERE ${conditions.join(' AND ')}
+                 ORDER BY last_message_time DESC
+                 LIMIT 20000`,
+                params,
+            );
+        } catch (err: any) {
+            Logger.error(`[DB] getUnreadConversations error: ${err.message}`);
+            return [];
+        }
+    }
+
+    // ─── Starred messages ("Tin đánh dấu") ───────────────────────────────
+
+    /** (thread_id, msg_id) of the messages marked as starred for 1 account. */
+    public getStarredMessageKeys(ownerZaloId: string): Array<{ thread_id: string; msg_id: string }> {
+        if (!this.initialized || !ownerZaloId) return [];
+        try {
+            return this.query<{ thread_id: string; msg_id: string }>(
+                `SELECT thread_id, msg_id FROM starred_messages WHERE owner_zalo_id = ?`,
+                [ownerZaloId],
+            );
+        } catch (err: any) {
+            Logger.error(`[DB] getStarredMessageKeys error: ${err.message}`);
+            return [];
+        }
+    }
+
+    /**
+     * Starred messages of the accounts, most recently starred first. Includes the current message (LEFT JOIN - null when the message was
+     * deleted from the app; the renderer then uses the snapshot), the sender's name / avatar and the conversation.
+     */
+    public getStarredMessages(ownerZaloIds: string[], limit = 50, offset = 0): any[] {
+        const owners = [...new Set((ownerZaloIds || []).map(String).filter(Boolean))].slice(0, 50);
+        if (!this.initialized || owners.length === 0) return [];
+        try {
+            const placeholders = owners.map(() => '?').join(',');
+            // CAST(m.thread_id AS TEXT) (the same value as before): `m.thread_id = s.thread_id` makes SQLite pick idx_messages_thread_cursor
+            // and scan every message of the conversation for EACH starred message (a 100k-message conversation ~12 ms / row); now it looks up the message-id index.
+            return this.query<any>(
+                `SELECT s.owner_zalo_id, s.thread_id, s.msg_id, s.starred_at, s.snapshot,
+                        m.sender_id, m.content, m.msg_type, m.timestamp, m.attachments, m.local_paths,
+                        m.thread_type, m.channel, m.is_sent, m.is_recalled,
+                        COALESCE(NULLIF(gm.display_name, ''), NULLIF(sc.alias, ''), NULLIF(sc.display_name, '')) AS sender_name,
+                        COALESCE(NULLIF(gm.avatar, ''), NULLIF(sc.avatar_url, '')) AS sender_avatar,
+                        c.display_name AS thread_name, c.alias AS thread_alias, c.avatar_url AS thread_avatar,
+                        c.contact_type AS thread_contact_type, c.channel AS thread_channel
+                 FROM starred_messages s
+                 LEFT JOIN messages m ON m.msg_id = s.msg_id AND m.owner_zalo_id = s.owner_zalo_id AND CAST(m.thread_id AS TEXT) = s.thread_id
+                 LEFT JOIN contacts c ON c.owner_zalo_id = s.owner_zalo_id AND c.contact_id = s.thread_id
+                 LEFT JOIN page_group_member gm ON gm.owner_zalo_id = s.owner_zalo_id AND gm.group_id = s.thread_id AND gm.member_id = m.sender_id
+                 LEFT JOIN contacts sc ON sc.owner_zalo_id = s.owner_zalo_id AND sc.contact_id = m.sender_id
+                 WHERE s.owner_zalo_id IN (${placeholders})
+                 ORDER BY s.starred_at DESC
+                 LIMIT ? OFFSET ?`,
+                [...owners, Math.max(1, Math.min(500, Number(limit) || 50)), Math.max(0, Number(offset) || 0)],
+            );
+        } catch (err: any) {
+            Logger.error(`[DB] getStarredMessages error: ${err.message}`);
+            return [];
+        }
+    }
+
+    /** Star / unstar 1 message. `snapshot` (JSON) keeps the content so it can still be viewed when the message is deleted from the app. */
+    public setMessageStarred(ownerZaloId: string, threadId: string, msgId: string, starred: boolean, snapshot?: unknown): void {
+        if (!this.initialized || !ownerZaloId || !threadId || !msgId) return;
+        try {
+            if (starred) {
+                let snap: string | null = null;
+                if (snapshot && typeof snapshot === 'object') {
+                    snap = JSON.stringify(snapshot);
+                    // Keep the table lean: content too large → drop the heavy part, keep the name / type / time
+                    if (snap.length > 32_000) {
+                        const { content, attachments, localPaths, ...light } = snapshot as Record<string, unknown>;
+                        void content; void attachments; void localPaths;
+                        snap = JSON.stringify(light);
+                    }
+                } else if (typeof snapshot === 'string' && snapshot.length <= 32_000) {
+                    snap = snapshot;
+                }
+                this.run(
+                    `INSERT INTO starred_messages (owner_zalo_id, thread_id, msg_id, starred_at, snapshot) VALUES (?,?,?,?,?)
+                     ON CONFLICT(owner_zalo_id, thread_id, msg_id) DO UPDATE SET
+                       starred_at = excluded.starred_at,
+                       snapshot = COALESCE(excluded.snapshot, starred_messages.snapshot)`,
+                    [ownerZaloId, threadId, msgId, Date.now(), snap],
+                );
+            } else {
+                this.run(
+                    `DELETE FROM starred_messages WHERE owner_zalo_id = ? AND thread_id = ? AND msg_id = ?`,
+                    [ownerZaloId, threadId, msgId],
+                );
+            }
+        } catch (err: any) {
+            Logger.error(`[DB] setMessageStarred error: ${err.message}`);
+        }
+    }
+
     // ─── Local Pinned Conversations ──────────────────────────────────────
 
-    /** Trả về danh sách threadId đang được ghim cục bộ, sắp xếp mới nhất trước. */
+    /** Returns the list of threadIds pinned locally, newest first. */
     public getLocalPinnedConversations(ownerZaloId: string): string[] {
         if (!this.initialized) return [];
         try {
@@ -7177,7 +9927,7 @@ class DatabaseService {
         }
     }
 
-    /** Ghim hoặc bỏ ghim một hội thoại cục bộ. */
+    /** Pins or unpins a conversation locally. */
     public setLocalPinnedConversation(ownerZaloId: string, threadId: string, isPinned: boolean): void {
         if (!this.initialized) return;
         try {
@@ -7398,25 +10148,30 @@ class DatabaseService {
         }
     }
 
-    public getEmployeeStats(employeeId: string, sinceTs?: number, untilTs?: number): any {
+    /**
+     * @param zaloIds only activity on these accounts (Reports account filter); omitted = every account.
+     *                Online hours come from login sessions, which are not per account, and ignore it.
+     */
+    public getEmployeeStats(employeeId: string, sinceTs?: number, untilTs?: number, zaloIds?: string[] | null): any {
         if (!this.initialized) return {};
         try {
             const since = sinceTs || 0;
             const until = untilTs || Date.now();
+            const acc = employeeLogAccountFilter(zaloIds);
             const sent = this.queryOne<any>(
-                `SELECT COUNT(*) as count FROM employee_message_log WHERE employee_id = ? AND action = 'sent' AND timestamp >= ? AND timestamp <= ?`,
-                [employeeId, since, until]
+                `SELECT COUNT(*) as count FROM employee_message_log WHERE employee_id = ? AND action = 'sent' AND timestamp >= ? AND timestamp <= ?${acc.sql}`,
+                [employeeId, since, until, ...acc.params]
             );
             const conversations = this.queryOne<any>(
-                `SELECT COUNT(DISTINCT thread_id) as count FROM employee_message_log WHERE employee_id = ? AND timestamp >= ? AND timestamp <= ?`,
-                [employeeId, since, until]
+                `SELECT COUNT(DISTINCT thread_id) as count FROM employee_message_log WHERE employee_id = ? AND timestamp >= ? AND timestamp <= ?${acc.sql}`,
+                [employeeId, since, until, ...acc.params]
             );
             const avgResponse = this.queryOne<any>(
                 `SELECT AVG(CAST(json_extract(metadata, '$.response_time_ms') AS REAL)) as avg_ms
                  FROM employee_message_log WHERE employee_id = ? AND action = 'replied'
                  AND json_extract(metadata, '$.response_time_ms') IS NOT NULL
-                 AND timestamp >= ? AND timestamp <= ?`,
-                [employeeId, since, until]
+                 AND timestamp >= ? AND timestamp <= ?${acc.sql}`,
+                [employeeId, since, until, ...acc.params]
             );
             // Include sessions that OVERLAP with the [since, until] window
             // (not just sessions that started within the window)
@@ -7511,22 +10266,26 @@ class DatabaseService {
 
     /**
      * Get message volume per employee per day (for timeline charts)
+     * @param zaloIds only activity on these accounts; omitted = every account.
      */
-    public getEmployeeMessageTimeline(sinceTs: number, untilTs: number): any[] {
+    public getEmployeeMessageTimeline(sinceTs: number, untilTs: number, zaloIds?: string[] | null): any[] {
         if (!this.initialized) return [];
         try {
+            const acc = employeeLogAccountFilter(zaloIds);
+            // day_index = local calendar days since the day of sinceTs
+            // (EmployeeAnalyticsTab labels it with addLocalDays(sinceTs, day_index)).
             return this.query<any>(
                 `SELECT
                     employee_id,
-                    CAST((timestamp - ?) / 86400000 AS INTEGER) as day_index,
+                    CAST(julianday(${sqlLocalDay('timestamp')}) - julianday(?) AS INTEGER) as day_index,
                     COUNT(*) as count,
                     SUM(CASE WHEN action = 'sent' THEN 1 ELSE 0 END) as sent,
                     SUM(CASE WHEN action = 'received' THEN 1 ELSE 0 END) as received
                  FROM employee_message_log
-                 WHERE timestamp >= ? AND timestamp <= ?
+                 WHERE timestamp >= ? AND timestamp <= ?${acc.sql}
                  GROUP BY employee_id, day_index
                  ORDER BY day_index ASC`,
-                [sinceTs, sinceTs, untilTs]
+                [localDayKey(sinceTs), sinceTs, untilTs, ...acc.params]
             );
         } catch (err: any) {
             Logger.error(`[DB] getEmployeeMessageTimeline error: ${err.message}`);
@@ -7548,8 +10307,7 @@ class DatabaseService {
                 [untilTs, sinceTs]
             );
 
-            // Build per-employee per-day hours
-            const dayMs = 86400000;
+            // Build per-employee per-day hours (day 0 = the local calendar day of sinceTs)
             const result: any[] = [];
             const map = new Map<string, Map<number, number>>(); // employeeId -> dayIndex -> ms
 
@@ -7561,14 +10319,12 @@ class DatabaseService {
                 if (!map.has(s.employee_id)) map.set(s.employee_id, new Map());
                 const empMap = map.get(s.employee_id)!;
 
-                // Split across days
+                // Split at local midnights
                 let cursor = start;
                 while (cursor < end) {
-                    const dayIdx = Math.floor((cursor - sinceTs) / dayMs);
-                    const dayEnd = sinceTs + (dayIdx + 1) * dayMs;
-                    const segmentEnd = Math.min(end, dayEnd);
-                    const ms = segmentEnd - cursor;
-                    empMap.set(dayIdx, (empMap.get(dayIdx) || 0) + ms);
+                    const dayIdx = localDayDiff(sinceTs, cursor);
+                    const segmentEnd = Math.min(end, addLocalDays(cursor, 1));
+                    empMap.set(dayIdx, (empMap.get(dayIdx) || 0) + (segmentEnd - cursor));
                     cursor = segmentEnd;
                 }
             }
@@ -7591,18 +10347,20 @@ class DatabaseService {
 
     /**
      * Get response time distribution for all employees (buckets: <1m, 1-5m, 5-15m, 15-30m, 30-60m, 1-4h, 4-24h, >24h)
+     * @param zaloIds only replies on these accounts; omitted = every account.
      */
-    public getEmployeeResponseDistribution(sinceTs: number, untilTs: number): any[] {
+    public getEmployeeResponseDistribution(sinceTs: number, untilTs: number, zaloIds?: string[] | null): any[] {
         if (!this.initialized) return [];
         try {
+            const acc = employeeLogAccountFilter(zaloIds);
             const rows = this.query<any>(
                 `SELECT employee_id,
                     CAST(json_extract(metadata, '$.response_time_ms') AS REAL) as rt_ms
                  FROM employee_message_log
                  WHERE action = 'replied'
                    AND json_extract(metadata, '$.response_time_ms') IS NOT NULL
-                   AND timestamp >= ? AND timestamp <= ?`,
-                [sinceTs, untilTs]
+                   AND timestamp >= ? AND timestamp <= ?${acc.sql}`,
+                [sinceTs, untilTs, ...acc.params]
             );
 
             const buckets = ['<1m', '1-5m', '5-15m', '15-30m', '30-60m', '1-4h', '4-24h', '>24h'];
@@ -7639,20 +10397,22 @@ class DatabaseService {
 
     /**
      * Get hourly activity pattern for employees (which hours they are most active)
+     * @param zaloIds only activity on these accounts; omitted = every account.
      */
-    public getEmployeeHourlyActivity(sinceTs: number, untilTs: number): any[] {
+    public getEmployeeHourlyActivity(sinceTs: number, untilTs: number, zaloIds?: string[] | null): any[] {
         if (!this.initialized) return [];
         try {
+            const acc = employeeLogAccountFilter(zaloIds);
             return this.query<any>(
                 `SELECT
                     employee_id,
                     CAST(strftime('%H', timestamp / 1000, 'unixepoch', 'localtime') AS INTEGER) as hour,
                     COUNT(*) as count
                  FROM employee_message_log
-                 WHERE timestamp >= ? AND timestamp <= ?
+                 WHERE timestamp >= ? AND timestamp <= ?${acc.sql}
                  GROUP BY employee_id, hour
                  ORDER BY hour ASC`,
-                [sinceTs, untilTs]
+                [sinceTs, untilTs, ...acc.params]
             );
         } catch (err: any) {
             Logger.error(`[DB] getEmployeeHourlyActivity error: ${err.message}`);
@@ -7662,8 +10422,9 @@ class DatabaseService {
 
     /**
      * Comprehensive all-employees comparison for a date range
+     * @param zaloIds only activity on these accounts (online hours stay per session); omitted = every account.
      */
-    public getEmployeeComparison(sinceTs: number, untilTs: number): any[] {
+    public getEmployeeComparison(sinceTs: number, untilTs: number, zaloIds?: string[] | null): any[] {
         if (!this.initialized) return [];
         try {
             const employees = this.query<any>(
@@ -7671,7 +10432,7 @@ class DatabaseService {
             );
 
             return employees.map((emp: any) => {
-                const stats = this.getEmployeeStats(emp.employee_id, sinceTs, untilTs);
+                const stats = this.getEmployeeStats(emp.employee_id, sinceTs, untilTs, zaloIds);
                 return {
                     employee_id: emp.employee_id,
                     display_name: emp.display_name,
@@ -7737,11 +10498,16 @@ class DatabaseService {
             [name, avatarUrl, facebookId, Date.now(), id]);
     }
 
-    public deleteFBAccount(id: string): void {
-        this.run(`DELETE FROM fb_messages WHERE account_id = ?`, [id]);
-        this.run(`DELETE FROM fb_threads WHERE account_id = ?`, [id]);
-        this.run(`DELETE FROM fb_crm_contacts WHERE fb_account_id = ?`, [id]);
-        this.run(`DELETE FROM fb_accounts WHERE id = ?`, [id]);
+    /**
+     * Removes a Facebook account but KEEPS its data (as Zalo / Telegram do): only deletes the login session of the fb_accounts row:
+     * the raw cookie (cookie_encrypted) and session_data. Reconnecting (reconnectAllFBAccounts, getFBServiceOrReconnect) uses the
+     * raw cookie as a fallback, so if a cookie is still there, the removed account reconnects by itself. The fb_accounts row stays: conversations /
+     * messages / CRM contacts are linked by the internal ID, and logging in again to the same account, _addFBAccountCommon (finds by
+     * facebook_id) reuses that ID. To delete everything: deleteAccountData (Settings → Accounts → "Xoá tất cả dữ liệu" (Delete all data)).
+     */
+    public clearFBAccountSession(id: string): void {
+        this.run(`UPDATE fb_accounts SET cookie_encrypted = '', session_data = '', status = 'disconnected', updated_at = ? WHERE id = ?`,
+            [Date.now(), id]);
     }
 
     // ── FB Threads ──
@@ -7751,31 +10517,240 @@ class DatabaseService {
         emoji?: string; participant_count: number; last_message_preview?: string;
         last_message_at?: number; unread_count: number; is_muted: number;
         is_e2ee?: number;
-    }): void {
+        metadata?: Record<string, any>;
+    }, options?: { preserveUnread?: boolean }): void {
         const now = Date.now();
+        const metadata = thread.metadata && Object.keys(thread.metadata).length > 0
+            ? JSON.stringify(thread.metadata)
+            : null;
         this.run(`
             INSERT INTO fb_threads (id, account_id, name, type, emoji, participant_count,
-                last_message_preview, last_message_at, unread_count, is_muted, is_e2ee, synced_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_message_preview, last_message_at, unread_count, is_muted, is_e2ee, metadata, synced_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
-              name = excluded.name, type = excluded.type, emoji = excluded.emoji,
+              name = CASE WHEN excluded.name != '' THEN excluded.name ELSE fb_threads.name END,
+              type = excluded.type, emoji = excluded.emoji,
               participant_count = excluded.participant_count,
               last_message_preview = excluded.last_message_preview,
               last_message_at = excluded.last_message_at,
+              unread_count = ${options?.preserveUnread ? 'fb_threads.unread_count' : 'excluded.unread_count'},
+              is_muted = ${options?.preserveUnread ? 'fb_threads.is_muted' : 'excluded.is_muted'},
               is_e2ee = CASE WHEN excluded.is_e2ee = 1 THEN 1 ELSE fb_threads.is_e2ee END,
+              metadata = CASE WHEN excluded.metadata IS NOT NULL AND excluded.metadata != '' THEN excluded.metadata ELSE fb_threads.metadata END,
               synced_at = excluded.synced_at
         `, [thread.id, thread.account_id, thread.name, thread.type, thread.emoji || null,
             thread.participant_count, thread.last_message_preview || null,
             thread.last_message_at || null, thread.unread_count, thread.is_muted,
-            thread.is_e2ee ?? 0, now]);
+            thread.is_e2ee ?? 0, metadata, now]);
     }
 
-    /** Đánh dấu thread là E2EE-encrypted */
-    public markFBThreadE2EE(threadId: string, accountId: string): void {
+    /**
+     * Mark the thread as E2EE-encrypted. With `kind` (the caller knows the thread type) a missing thread row is created:
+     * an encrypted 1:1 often has no row, and the flag would be lost after a restart.
+     */
+    public markFBThreadE2EE(threadId: string, accountId: string, kind?: 'user' | 'group'): void {
+        if (kind && /^\d+$/.test(String(threadId || ''))) {
+            this.run(`INSERT OR IGNORE INTO fb_threads (id, account_id, name, type, unread_count, is_e2ee) VALUES (?, ?, '', ?, 0, 1)`,
+                [threadId, accountId, kind]);
+        }
         this.run(`UPDATE fb_threads SET is_e2ee = 1 WHERE id = ? AND account_id = ?`, [threadId, accountId]);
     }
 
-    /** Lấy danh sách thread IDs đã mã hoá E2EE của account */
+    /** Facebook thread keys of encrypted chats (bridge hybridThreads): saved on the chat's thread row, which is an encrypted chat. */
+    public saveFBHybridThreads(accountId: string, links: Array<{ threadKey: string; threadId: string; isGroup?: boolean }>): number {
+        if (!this.initialized) return 0;
+        let saved = 0;
+        for (const link of links || []) {
+            const threadId = String(link?.threadId || '');
+            const threadKey = String(link?.threadKey || '');
+            if (!/^\d+$/.test(threadId) || !/^\d+$/.test(threadKey) || threadId === threadKey) continue;
+            this.markFBThreadE2EE(threadId, accountId, link.isGroup ? 'group' : 'user');
+            this.run(`UPDATE fb_threads SET fb_thread_key = ? WHERE id = ? AND account_id = ?`, [threadKey, threadId, accountId]);
+            saved++;
+        }
+        return saved;
+    }
+
+    /** Saved Facebook thread keys of encrypted chats, given back to the bridge after it starts. */
+    public getFBHybridThreads(accountId: string): Array<{ threadKey: string; threadId: string; isGroup: boolean }> {
+        if (!this.initialized) return [];
+        try {
+            return this.query<{ id: string; fb_thread_key: string; type: string }>(
+                `SELECT id, fb_thread_key, type FROM fb_threads WHERE account_id = ? AND fb_thread_key IS NOT NULL AND fb_thread_key != ''`,
+                [accountId],
+            ).map(r => ({ threadKey: String(r.fb_thread_key), threadId: String(r.id), isGroup: r.type === 'group' }));
+        } catch {
+            return [];
+        }
+    }
+
+    /**
+     * Messenger conversation read on another device (phone, Messenger web) up to `readUpToMs`: the unread count becomes the
+     * received messages newer than that (among the newest 200), never more than before; 0 also clears the @ flag and marks
+     * the newest received messages read. Returns the new count only when it changed (like Zalo's applyZaloClearUnread).
+     */
+    public applyFBReadElsewhere(ownerId: string, threadId: string, readUpToMs: number): { unread?: number; mentionCleared: boolean } {
+        const result: { unread?: number; mentionCleared: boolean } = { mentionCleared: false };
+        if (!this.initialized || !/^\d+$/.test(String(threadId || ''))) return result;
+        const contact = this.queryOne<{ unread_count: number | null; has_mention: number | null }>(
+            `SELECT unread_count, has_mention FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`,
+            [ownerId, threadId]);
+        if (!contact) return result;
+        const current = Math.max(0, Number(contact.unread_count || 0));
+        let remaining = 0;
+        if (readUpToMs > 0) {
+            const row = this.queryOne<{ n: number }>(
+                `SELECT COUNT(*) AS n FROM (
+                   SELECT is_sent, timestamp, msg_type FROM messages
+                   WHERE owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook' ORDER BY timestamp DESC LIMIT 200
+                 ) WHERE is_sent = 0 AND timestamp > ? AND COALESCE(msg_type, '') NOT IN ('system', 'recalled')`,
+                [ownerId, threadId, readUpToMs]);
+            remaining = Math.max(0, Number(row?.n || 0));
+        }
+        const unread = Math.min(current, remaining);
+        const clearMention = unread === 0 && Number(contact.has_mention || 0) !== 0;
+        if (unread === current && !clearMention) return result;
+        this.run(`UPDATE contacts SET unread_count = ?${clearMention ? ', has_mention = 0' : ''}
+                  WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [unread, ownerId, threadId]);
+        this.run(`UPDATE fb_threads SET unread_count = ? WHERE id = ? AND account_id IN (SELECT id FROM fb_accounts WHERE facebook_id = ?)`,
+            [unread, threadId, ownerId]);
+        if (unread === 0) {
+            this.run(`UPDATE messages SET status = 'read'
+                      WHERE id IN (SELECT id FROM messages WHERE owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
+                                   ORDER BY timestamp DESC LIMIT 200)
+                        AND is_sent = 0 AND COALESCE(status, '') != 'read'`, [ownerId, threadId]);
+        }
+        if (unread !== current) result.unread = unread;
+        result.mentionCleared = clearMention;
+        return result;
+    }
+
+    /**
+     * Block state Messenger sent with its contact rows. Blocked people get "blocked"; people sent as not blocked lose a
+     * stored "blocked" (other reasons stay). Returns the conversations whose state changed.
+     */
+    public applyFBContactBlocks(ownerId: string, blocked: string[], unblocked: string[]): Array<{ threadId: string; reason: string }> {
+        const changed: Array<{ threadId: string; reason: string }> = [];
+        if (!this.initialized) return changed;
+        for (const id of blocked || []) {
+            if (this.setFBCannotReply(ownerId, String(id), 'blocked')) changed.push({ threadId: String(id), reason: 'blocked' });
+        }
+        const clear = (unblocked || []).map(String).filter(id => /^\d+$/.test(id));
+        for (let i = 0; i < clear.length; i += 200) {
+            const chunk = clear.slice(i, i + 200);
+            const marks = chunk.map(() => '?').join(',');
+            const rows = this.query<{ contact_id: string }>(
+                `SELECT contact_id FROM contacts WHERE owner_zalo_id = ? AND channel = 'facebook' AND fb_cannot_reply = 'blocked'
+                 AND contact_id IN (${marks})`, [ownerId, ...chunk]);
+            for (const row of rows) {
+                if (this.setFBCannotReply(ownerId, String(row.contact_id), '')) changed.push({ threadId: String(row.contact_id), reason: '' });
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * A Messenger group moved to end-to-end encryption continues in a new (encrypted) thread: its local history, members,
+     * name and picture move to the new thread, which shows it like Messenger does; the old conversation row goes away
+     * (its messages are not deleted, they now belong to the new one). Returns how many messages moved.
+     */
+    public mergeFBGroupIntoEncrypted(accountId: string, ownerId: string, openThreadId: string, encryptedThreadId: string): number {
+        if (!this.initialized || !/^\d+$/.test(openThreadId) || !/^\d+$/.test(encryptedThreadId) || openThreadId === encryptedThreadId) return 0;
+        const old = this.queryOne<{ display_name?: string; avatar_url?: string; last_message?: string; last_message_time?: number }>(
+            `SELECT display_name, avatar_url, last_message, last_message_time FROM contacts
+             WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [ownerId, openThreadId]);
+        const moved = this.queryOne<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM messages WHERE owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'`,
+            [ownerId, openThreadId]);
+        const count = Number(moved?.n || 0);
+        if (!old && !count) return 0;
+        this.run(`INSERT OR IGNORE INTO fb_threads (id, account_id, name, type, unread_count, is_e2ee) VALUES (?, ?, '', 'group', 0, 1)`,
+            [encryptedThreadId, accountId]);
+        this.run(`UPDATE messages SET thread_id = ? WHERE owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'`,
+            [encryptedThreadId, ownerId, openThreadId]);
+        this.run(`UPDATE fb_messages SET thread_id = ? WHERE account_id = ? AND thread_id = ?`, [encryptedThreadId, accountId, openThreadId]);
+        this.run(`INSERT OR IGNORE INTO page_group_member (owner_zalo_id, group_id, member_id, display_name, avatar, role)
+                  SELECT owner_zalo_id, ?, member_id, display_name, avatar, role FROM page_group_member
+                  WHERE owner_zalo_id = ? AND group_id = ?`, [encryptedThreadId, ownerId, openThreadId]);
+        const exists = this.queryOne<{ found: number }>(
+            `SELECT 1 AS found FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [ownerId, encryptedThreadId]);
+        if (exists) {
+            this.run(`UPDATE contacts SET
+                        display_name = CASE WHEN COALESCE(display_name, '') IN ('', contact_id) THEN ? ELSE display_name END,
+                        avatar_url = CASE WHEN COALESCE(avatar_url, '') = '' THEN ? ELSE avatar_url END
+                      WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`,
+                [old?.display_name || '', old?.avatar_url || '', ownerId, encryptedThreadId]);
+        } else if (old) {
+            this.run(`INSERT INTO contacts (owner_zalo_id, contact_id, display_name, avatar_url, is_friend, contact_type, unread_count,
+                        last_message, last_message_time, channel)
+                      VALUES (?, ?, ?, ?, 0, 'group', 0, ?, ?, 'facebook')`,
+                [ownerId, encryptedThreadId, old.display_name || '', old.avatar_url || '', old.last_message || '', Number(old.last_message_time) || 0]);
+        }
+        this.run(`DELETE FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [ownerId, openThreadId]);
+        try {
+            const row = this.queryOne<{ metadata?: string }>(`SELECT metadata FROM fb_threads WHERE id = ? AND account_id = ?`, [encryptedThreadId, accountId]);
+            let meta: Record<string, unknown> = {};
+            try { meta = JSON.parse(row?.metadata || '{}') || {}; } catch { meta = {}; }
+            meta.open_thread_id = openThreadId;
+            this.run(`UPDATE fb_threads SET metadata = ? WHERE id = ? AND account_id = ?`, [JSON.stringify(meta), encryptedThreadId, accountId]);
+        } catch { /* link kept for history paging only */ }
+        Logger.log(`[DB] Facebook group ${openThreadId} moved to encrypted thread ${encryptedThreadId}: ${count} messages`);
+        return count;
+    }
+
+    /** The ordinary thread an encrypted group continues (set by mergeFBGroupIntoEncrypted), '' when none. */
+    public getFBOpenThreadId(accountId: string, threadId: string): string {
+        try {
+            const row = this.queryOne<{ metadata?: string }>(`SELECT metadata FROM fb_threads WHERE id = ? AND account_id = ?`, [threadId, accountId]);
+            const id = String(JSON.parse(row?.metadata || '{}')?.open_thread_id || '');
+            return /^\d+$/.test(id) ? id : '';
+        } catch {
+            return '';
+        }
+    }
+
+    /** Why Messenger does not let the account reply in a conversation ('' = it can). True when it changed. */
+    public setFBCannotReply(ownerId: string, threadId: string, reason: string): boolean {
+        if (!this.initialized || !/^\d+$/.test(String(threadId || ''))) return false;
+        const next = String(reason || '').trim().slice(0, 64);
+        const row = this.queryOne<{ fb_cannot_reply?: string | null }>(
+            `SELECT fb_cannot_reply FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [ownerId, threadId]);
+        if (!row || String(row.fb_cannot_reply || '') === next) return false;
+        this.run(`UPDATE contacts SET fb_cannot_reply = ? WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [next, ownerId, threadId]);
+        return true;
+    }
+
+    /** Disappearing-message timer (ms) of an encrypted Messenger chat; 0 = off. True when it changed. */
+    public setFBDisappearingTtl(ownerId: string, threadId: string, ttlMs: number): boolean {
+        if (!this.initialized || !/^\d+$/.test(String(threadId || ''))) return false;
+        const next = Math.max(0, Math.round(Number(ttlMs) || 0));
+        const row = this.queryOne<{ fb_disappearing_ttl?: number | null }>(
+            `SELECT fb_disappearing_ttl FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [ownerId, threadId]);
+        if (!row || (Number(row.fb_disappearing_ttl) || 0) === next) return false;
+        this.run(`UPDATE contacts SET fb_disappearing_ttl = ? WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [next, ownerId, threadId]);
+        return true;
+    }
+
+    /** Encrypted Messenger chats with a disappearing timer: thread id, timer (ms) and whether it is a group. */
+    public getFBDisappearingTimers(ownerId: string): Array<{ threadId: string; ttl: number; isGroup: boolean }> {
+        if (!this.initialized) return [];
+        try {
+            return this.query<{ contact_id: string; fb_disappearing_ttl: number; contact_type: string }>(
+                `SELECT contact_id, fb_disappearing_ttl, contact_type FROM contacts
+                 WHERE owner_zalo_id = ? AND channel = 'facebook' AND fb_disappearing_ttl > 0`,
+                [ownerId],
+            ).map(r => ({ threadId: String(r.contact_id), ttl: Number(r.fb_disappearing_ttl) || 0, isGroup: r.contact_type === 'group' }));
+        } catch {
+            return [];
+        }
+    }
+
+    /** A 1:1 that went through the normal (not encrypted) way: no longer an encrypted chat. */
+    public unmarkFBThreadE2EE(threadId: string, accountId: string): void {
+        this.run(`UPDATE fb_threads SET is_e2ee = 0 WHERE id = ? AND account_id = ? AND is_e2ee = 1`, [threadId, accountId]);
+    }
+
+    /** Get the list of E2EE-encrypted thread IDs of the account */
     public getE2EEThreadIds(accountId: string): string[] {
         const rows = this.query<{ id: string }>(
             `SELECT id FROM fb_threads WHERE account_id = ? AND is_e2ee = 1`, [accountId]
@@ -7783,7 +10758,12 @@ class DatabaseService {
         return rows.map(r => r.id);
     }
 
-    public saveFBThreads(accountId: string, threads: any[]): void {
+    /**
+     * Save Facebook threads. Bridge history has no read-state field, so it may
+     * refresh names/messages but must preserve local unread state until the
+     * GraphQL inbox returns an authoritative count.
+     */
+    public saveFBThreads(accountId: string, threads: any[], options?: { preserveUnread?: boolean }): void {
         // Resolve facebook_id (numeric UID) for unified contacts table
         // accountId here is internal UUID, but contacts.owner_zalo_id uses facebook_id
         let ownerZaloId = accountId;
@@ -7799,7 +10779,9 @@ class DatabaseService {
                 last_message_preview: t.last_message_preview,
                 last_message_at: t.last_message_at, unread_count: t.unread_count || 0,
                 is_muted: t.is_muted ? 1 : 0,
-            });
+                is_e2ee: t.is_e2ee,
+                metadata: t.metadata,
+            }, options);
             const avatarUrl = t.metadata?.avatar_url || '';
             // Sync to unified contacts table - use facebook_id as owner_zalo_id
             this.run(`
@@ -7815,7 +10797,7 @@ class DatabaseService {
                   contact_type = excluded.contact_type,
                   last_message = CASE WHEN excluded.last_message_time > COALESCE(contacts.last_message_time, 0) THEN excluded.last_message ELSE contacts.last_message END,
                   last_message_time = MAX(COALESCE(contacts.last_message_time, 0), excluded.last_message_time),
-                  unread_count = excluded.unread_count,
+                  unread_count = ${options?.preserveUnread ? 'contacts.unread_count' : 'excluded.unread_count'},
                   channel = 'facebook'
             `, [ownerZaloId, t.id, t.name || '', avatarUrl, t.type === 'group' ? 'group' : 'user',
                 t.unread_count || 0, t.last_message_preview || '', t.last_message_at || 0]);
@@ -7846,8 +10828,30 @@ class DatabaseService {
         sender_name?: string; body?: string; timestamp: number; type: string;
         attachments?: string; reply_to_id?: string; is_self: number; is_unsent: number;
         reactions?: string;
-    }): void {
+        /** Historical backfill must never create a new unread notification. */
+        is_history?: boolean;
+        /** Thread kind when the source knows it for sure (MQTT thread key, bridge thread type, E2EE chat JID). */
+        thread_kind?: 'user' | 'group';
+        /** Quoted message text / sender sent with a reply (used when the original is not in the DB, e.g. older than the sync). */
+        reply_text?: string;
+        reply_sender_id?: string;
+        /** Conversation list text when `body` is not readable on its own (call card JSON, poll). */
+        preview?: string;
+    }): FbSaveOutcome {
         const now = Date.now();
+        let repaired = false;
+        // `INSERT OR IGNORE` below makes message persistence idempotent, but
+        // the preview/contact work used to run even when the row already
+        // existed. Replayed MQTT events then produced a second unread badge.
+        let isNewMessage = true;
+        try {
+            isNewMessage = !this.queryOne<{ id: string }>(
+                `SELECT id FROM fb_messages WHERE id = ? AND account_id = ? LIMIT 1`,
+                [msg.id, msg.account_id],
+            );
+        } catch (err: any) {
+            Logger.warn(`[DB:saveFBMessage] Could not check duplicate message: ${err.message}`);
+        }
         Logger.log(`[DB:saveFBMessage] id=${msg.id} account_id=${msg.account_id} thread_id=${msg.thread_id} sender=${msg.sender_id} is_self=${msg.is_self} type=${msg.type} body="${(msg.body || '').slice(0,50)}" reply_to_id=${msg.reply_to_id || '(none)'}`);
         if (msg.type === 'sticker') {
           Logger.log(`[DB:saveFBMessage] [STICKER] Saving sticker msg: id=${msg.id} thread_id=${msg.thread_id} attachments=${(msg.attachments || '').slice(0,200)}`);
@@ -7857,25 +10861,34 @@ class DatabaseService {
         let quoteData: string | undefined;
         if (msg.reply_to_id) {
           try {
-            const orig = this.queryOne<any>(`SELECT body, type FROM fb_messages WHERE id = ? AND account_id = ?`, [msg.reply_to_id, msg.account_id]);
+            const orig = this.queryOne<any>(`SELECT body, type, sender_id FROM fb_messages WHERE id = ? AND account_id = ?`, [msg.reply_to_id, msg.account_id]);
             if (orig) {
               quoteData = JSON.stringify({
                 msgId: msg.reply_to_id,
                 msg: orig.body || '',
-                senderId: '',
+                // The quoted person's name is shown from the sender id (it used to be empty)
+                senderId: String(orig.sender_id || msg.reply_sender_id || ''),
                 msgType: orig.type || 'text',
               });
               Logger.log(`[DB:saveFBMessage] Resolved reply_to_id=${msg.reply_to_id} → content="${(orig.body || '').slice(0,50)}"`);
             } else {
               Logger.log(`[DB:saveFBMessage] reply_to_id=${msg.reply_to_id} not found in fb_messages, will try unified messages table`);
               // Fallback: try unified messages table
-              const orig2 = this.queryOne<any>(`SELECT content, msg_type FROM messages WHERE msg_id = ?`, [msg.reply_to_id]);
+              const orig2 = this.queryOne<any>(`SELECT content, msg_type, sender_id FROM messages WHERE msg_id = ?`, [msg.reply_to_id]);
               if (orig2) {
                 quoteData = JSON.stringify({
                   msgId: msg.reply_to_id,
                   msg: orig2.content || '',
-                  senderId: '',
+                  senderId: String(orig2.sender_id || msg.reply_sender_id || ''),
                   msgType: orig2.msg_type || 'text',
+                });
+              } else if (msg.reply_text || msg.reply_sender_id) {
+                // The original is older than what Deplao has: keep the text / sender the reply carried (was "[Tin nhắn]" with no name)
+                quoteData = JSON.stringify({
+                  msgId: msg.reply_to_id,
+                  msg: msg.reply_text || '',
+                  senderId: msg.reply_sender_id || '',
+                  msgType: 'text',
                 });
               }
             }
@@ -7904,32 +10917,230 @@ class DatabaseService {
         }
         Logger.log(`[DB:saveFBMessage] INSERT INTO messages: msg_id=${msg.id} owner_zalo_id=${ownerZaloId} thread_id=${msg.thread_id} is_sent=${msg.is_self} channel=facebook`);
         // Generate display content for unified messages table when body is empty
-        const displayContent = msg.body || (() => {
+        const displayContent = msg.body || msg.preview || (() => {
             if (msg.type === 'image' || msg.type === 'photo') return '🖼️ Hình ảnh';
             if (msg.type === 'video') return '🎬 Video';
             if (msg.type === 'audio') return '🎵 Audio';
             if (msg.type === 'sticker') return '🎨 Sticker';
+            // The Page's sample message: the card text (title, description…), never left empty
+            if (msg.type === FB_TEMPLATE_MSG_TYPE) {
+                return fbTemplateText(fbTemplateFromAttachments(msg.attachments)) || tr('📎 Tin nhắn mẫu');
+            }
             if (msg.type !== 'text') {
                 try {
                     const atts = JSON.parse(msg.attachments || '[]');
-                    const name = atts[0]?.name;
+                    const name = atts[0]?.name || atts[0]?.fileName;
                     return name ? `📎 ${name}` : '📎 Tệp đính kèm';
                 } catch { return '📎 Tệp đính kèm'; }
             }
             return '';
         })();
-        this.run(`
+        // Thread kind: the stored thread row wins; a kind the source is sure of creates the missing row, so a brand-new
+        // conversation gets its real type (group / person) and group messages get thread_type 1 (sender names in bubbles).
+        // Before, every row was saved with thread_type 0 and a new group became a 'user' conversation.
+        let threadKind: 'user' | 'group' | undefined;
+        try {
+            const knownThread = this.queryOne<{ type?: string }>(
+                `SELECT type FROM fb_threads WHERE id = ? AND account_id = ?`, [msg.thread_id, msg.account_id]);
+            if (knownThread?.type === 'group' || knownThread?.type === 'user') {
+                threadKind = knownThread.type;
+            } else if (msg.thread_kind && !knownThread) {
+                threadKind = msg.thread_kind;
+                this.run(
+                    `INSERT OR IGNORE INTO fb_threads (id, account_id, name, type, last_message_at, unread_count) VALUES (?, ?, '', ?, ?, 0)`,
+                    [msg.thread_id, msg.account_id, threadKind, msg.timestamp]);
+            }
+        } catch (err: any) {
+            Logger.warn(`[DB:saveFBMessage] thread kind lookup error: ${err.message}`);
+        }
+        // Rows just inserted into messages (even when fb_messages already had them) also count as new messages for the caller
+        const insertedUnified = this.runChanges(`
             INSERT OR IGNORE INTO messages
               (msg_id, owner_zalo_id, thread_id, thread_type, sender_id, content, msg_type, timestamp, is_sent, attachments, status, channel, reply_to_id, quote_data)
-            VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'facebook', ?, ?)
-        `, [msg.id, ownerZaloId, msg.thread_id, msg.sender_id,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'facebook', ?, ?)
+        `, [msg.id, ownerZaloId, msg.thread_id, threadKind === 'group' ? 1 : 0, msg.sender_id,
             displayContent, msg.type || 'text', msg.timestamp,
             msg.is_self, msg.attachments || '[]', msg.is_self ? 'sent' : 'received',
             msg.reply_to_id || null, quoteData || null]);
 
-        // Update thread preview + contacts (unified conversation list)
-        if (!msg.is_unsent) {
-            const lastMsgPreview = msg.body?.slice(0, 200) || (msg.type === 'image' ? '🖼️ Hình ảnh' : msg.type === 'video' ? '🎬 Video' : msg.type === 'audio' ? '🎵 Audio' : msg.type === 'sticker' ? '🎨 Sticker' : '[Tệp đính kèm]');
+        // A row that exists but is still empty (sample message / attachment that the older copy could not read; MQTT and the bridge both receive a message, the
+        // one written first wins) → the next receive / sync that has the data fixes it. Only touches an empty row, not an unsent one; a row
+        // just inserted or already has unchanged content (the WHERE condition).
+        const newAttachments = msg.attachments || '[]';
+        const hasNewAttachments = !['', '[]', 'null'].includes(newAttachments);
+        if (!msg.is_unsent && (displayContent || hasNewAttachments)) {
+            try {
+                const filled = this.runChanges(`
+                    UPDATE messages SET content = ?, msg_type = ?, attachments = ?
+                    WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
+                      AND COALESCE(is_recalled, 0) = 0 AND COALESCE(content, '') = ''
+                      AND COALESCE(attachments, '[]') IN ('', '[]', 'null')
+                `, [displayContent, msg.type || 'text', newAttachments, msg.id, ownerZaloId, msg.thread_id]);
+                if (filled > 0 && !isNewMessage) repaired = true;
+                this.run(`
+                    UPDATE fb_messages SET body = ?, type = ?, attachments = ?
+                    WHERE id = ? AND account_id = ? AND COALESCE(is_unsent, 0) = 0 AND COALESCE(body, '') = ''
+                      AND COALESCE(attachments, '[]') IN ('', '[]', 'null')
+                `, [msg.body || null, msg.type, newAttachments, msg.id, msg.account_id]);
+                // The conversation preview comes from this very message and it is "[Tệp đính kèm]" (Attachment) / empty → the real text
+                if (displayContent) {
+                    this.run(`
+                        UPDATE contacts SET last_message = ?
+                        WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'
+                          AND last_message_time <= ? AND COALESCE(last_message, '') IN ('', '[Tệp đính kèm]')
+                    `, [displayContent.slice(0, 200), ownerZaloId, msg.thread_id, msg.timestamp]);
+                }
+            } catch (err: any) {
+                Logger.warn(`[DB:saveFBMessage] repair empty row error: ${err.message}`);
+            }
+        }
+        // The saved sample message is the replacement card "File đính kèm không hiển thị" (Attachment not shown) (MQTT arrived first) or text only, the later copy (bridge
+        // LightSpeed, synced at app open) has buttons / images / links → replace it with the full copy. Never the other way round
+        // (shouldUpgradeFbTemplate).
+        if (!isNewMessage && !msg.is_unsent && msg.type === FB_TEMPLATE_MSG_TYPE) {
+            try {
+                const stored = this.queryOne<{ content?: string; msg_type?: string; attachments?: string; is_recalled?: number }>(
+                    `SELECT content, msg_type, attachments, is_recalled FROM messages
+                     WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook' LIMIT 1`,
+                    [msg.id, ownerZaloId, msg.thread_id],
+                );
+                if (stored && !stored.is_recalled && stored.msg_type === FB_TEMPLATE_MSG_TYPE
+                    && shouldUpgradeFbTemplate(fbTemplateFromAttachments(stored.attachments), fbTemplateFromAttachments(newAttachments))) {
+                    this.run(`
+                        UPDATE messages SET content = ?, attachments = ?
+                        WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
+                    `, [displayContent, newAttachments, msg.id, ownerZaloId, msg.thread_id]);
+                    this.run(`UPDATE fb_messages SET body = ?, attachments = ? WHERE id = ? AND account_id = ?`,
+                        [msg.body || displayContent || null, newAttachments, msg.id, msg.account_id]);
+                    // The conversation preview is currently the text of the replacement card (this message is the newest) → the real text
+                    const oldPreview = String(stored.content || '').slice(0, 200);
+                    if (displayContent && oldPreview) {
+                        this.run(`
+                            UPDATE contacts SET last_message = ?
+                            WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook' AND last_message = ?
+                        `, [displayContent.slice(0, 200), ownerZaloId, msg.thread_id, oldPreview]);
+                        this.run(`UPDATE fb_threads SET last_message_preview = ? WHERE id = ? AND account_id = ? AND last_message_preview = ?`,
+                            [displayContent.slice(0, 200), msg.thread_id, msg.account_id, oldPreview]);
+                    }
+                    Logger.log(`[DB:saveFBMessage] template upgraded: id=${msg.id} thread_id=${msg.thread_id}`);
+                    repaired = true;
+                }
+            } catch (err: any) {
+                Logger.warn(`[DB:saveFBMessage] upgrade template row error: ${err.message}`);
+            }
+        }
+        // Poll: Deplao's own MQTT listener usually saves the admin line ("… đã tạo cuộc thăm dò ý kiến") first, then the bridge brings
+        // the same message with the poll → the poll card replaces the line (never the other way round)
+        if (!isNewMessage && !msg.is_unsent && msg.type === FB_POLL_MSG_TYPE && hasNewAttachments) {
+            try {
+                const stored = this.queryOne<{ msg_type?: string; is_recalled?: number }>(
+                    `SELECT msg_type, is_recalled FROM messages
+                     WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook' LIMIT 1`,
+                    [msg.id, ownerZaloId, msg.thread_id],
+                );
+                if (stored && !stored.is_recalled && stored.msg_type === 'system') {
+                    this.run(`
+                        UPDATE messages SET content = ?, msg_type = ?, attachments = ?
+                        WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
+                    `, [displayContent, msg.type, newAttachments, msg.id, ownerZaloId, msg.thread_id]);
+                    this.run(`UPDATE fb_messages SET body = ?, type = ?, attachments = ? WHERE id = ? AND account_id = ?`,
+                        [msg.body || displayContent || null, msg.type, newAttachments, msg.id, msg.account_id]);
+                    Logger.log(`[DB:saveFBMessage] poll card replaced its admin line: id=${msg.id} thread_id=${msg.thread_id}`);
+                    repaired = true;
+                }
+            } catch (err: any) {
+                Logger.warn(`[DB:saveFBMessage] upgrade poll row error: ${err.message}`);
+            }
+        }
+        // The replacement card "File đính kèm không hiển thị" (Attachment not shown) (MQTT arrived first) and the later copy is real text without the card (old bridge
+        // did not join the buttons of a "chữ + nút" (text + buttons) message) → replace with the text: readable content instead of "Tin nhắn chưa hiển thị được" (Message cannot be displayed yet).
+        if (!isNewMessage && !msg.is_unsent && msg.type !== FB_TEMPLATE_MSG_TYPE && msg.type !== 'system' && displayContent && !repaired) {
+            try {
+                const stored = this.queryOne<{ content?: string; msg_type?: string; attachments?: string; is_recalled?: number }>(
+                    `SELECT content, msg_type, attachments, is_recalled FROM messages
+                     WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook' LIMIT 1`,
+                    [msg.id, ownerZaloId, msg.thread_id],
+                );
+                if (stored && !stored.is_recalled && stored.msg_type === FB_TEMPLATE_MSG_TYPE
+                    && isFbUnavailableTemplate(fbTemplateFromAttachments(stored.attachments))) {
+                    this.run(`
+                        UPDATE messages SET content = ?, msg_type = ?, attachments = ?
+                        WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
+                    `, [displayContent, msg.type || 'text', newAttachments, msg.id, ownerZaloId, msg.thread_id]);
+                    this.run(`UPDATE fb_messages SET body = ?, type = ?, attachments = ? WHERE id = ? AND account_id = ?`,
+                        [msg.body || displayContent, msg.type || 'text', newAttachments, msg.id, msg.account_id]);
+                    const oldPreview = String(stored.content || '').slice(0, 200);
+                    if (oldPreview) {
+                        this.run(`
+                            UPDATE contacts SET last_message = ?
+                            WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook' AND last_message = ?
+                        `, [displayContent.slice(0, 200), ownerZaloId, msg.thread_id, oldPreview]);
+                        this.run(`UPDATE fb_threads SET last_message_preview = ? WHERE id = ? AND account_id = ? AND last_message_preview = ?`,
+                            [displayContent.slice(0, 200), msg.thread_id, msg.account_id, oldPreview]);
+                    }
+                    Logger.log(`[DB:saveFBMessage] template placeholder replaced by text: id=${msg.id} thread_id=${msg.thread_id}`);
+                    repaired = true;
+                }
+            } catch (err: any) {
+                Logger.warn(`[DB:saveFBMessage] replace placeholder with text error: ${err.message}`);
+            }
+        }
+        // A message the account sends in an encrypted chat with disappearing messages on carries the chat's timer (the bridge sends it
+        // with the timer too): the clock shows next to the time, Deplao keeps the message
+        if (isNewMessage && msg.is_self) {
+            try {
+                const timer = this.queryOne<{ ttl: number | null }>(
+                    `SELECT fb_disappearing_ttl AS ttl FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`,
+                    [ownerZaloId, msg.thread_id]);
+                if (Number(timer?.ttl) > 0) this.setMessageTtl(ownerZaloId, msg.id, Number(timer!.ttl));
+            } catch { /* clock only */ }
+        }
+        // An encrypted message saved as "not decrypted yet" (attachments [{ type: fb_undecryptable }]): the sender's re-send carries
+        // the same id and replaces it (mautrix-meta WANowDecryptableMessage)
+        if (!isNewMessage && !msg.is_unsent && !repaired && !newAttachments.includes(`"${FB_UNDECRYPTABLE_ATTACHMENT}"`)) {
+            try {
+                const stored = this.queryOne<{ content?: string; attachments?: string; is_recalled?: number }>(
+                    `SELECT content, attachments, is_recalled FROM messages
+                     WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook' LIMIT 1`,
+                    [msg.id, ownerZaloId, msg.thread_id],
+                );
+                if (stored && !stored.is_recalled && String(stored.attachments || '').includes(`"${FB_UNDECRYPTABLE_ATTACHMENT}"`)) {
+                    this.run(`
+                        UPDATE messages SET content = ?, msg_type = ?, attachments = ?
+                        WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
+                    `, [displayContent, msg.type || 'text', newAttachments, msg.id, ownerZaloId, msg.thread_id]);
+                    this.run(`UPDATE fb_messages SET body = ?, type = ?, attachments = ? WHERE id = ? AND account_id = ?`,
+                        [msg.body || displayContent || null, msg.type || 'text', newAttachments, msg.id, msg.account_id]);
+                    const oldPreview = String(stored.content || '').slice(0, 200);
+                    if (oldPreview && displayContent) {
+                        this.run(`
+                            UPDATE contacts SET last_message = ?
+                            WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook' AND last_message = ?
+                        `, [displayContent.slice(0, 200), ownerZaloId, msg.thread_id, oldPreview]);
+                        this.run(`UPDATE fb_threads SET last_message_preview = ? WHERE id = ? AND account_id = ? AND last_message_preview = ?`,
+                            [displayContent.slice(0, 200), msg.thread_id, msg.account_id, oldPreview]);
+                    }
+                    Logger.log(`[DB:saveFBMessage] decrypted copy replaced its placeholder: id=${msg.id} thread_id=${msg.thread_id}`);
+                    repaired = true;
+                }
+            } catch (err: any) {
+                Logger.warn(`[DB:saveFBMessage] replace undecryptable placeholder error: ${err.message}`);
+            }
+        }
+        // Message unsent in the history (bridge / GraphQL): shows "đã thu hồi" (unsent) instead of an empty bubble
+        if (msg.is_unsent) {
+            this.run(`
+                UPDATE messages SET is_recalled = 1, content = ''
+                WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook' AND COALESCE(is_recalled, 0) = 0
+            `, [msg.id, ownerZaloId, msg.thread_id]);
+        }
+
+        // Update thread preview + contacts (unified conversation list).
+        // A bridge/API history sync calls this method to persist old rows too;
+        // those rows are not new notifications and must not re-increment unread
+        // counts every time the application starts.
+        if (!msg.is_unsent && !msg.is_history && isNewMessage) {
+            const lastMsgPreview = msg.preview?.slice(0, 200) || msg.body?.slice(0, 200) || (msg.type === FB_TEMPLATE_MSG_TYPE && displayContent ? displayContent.slice(0, 200) : msg.type === 'image' ? '🖼️ Hình ảnh' : msg.type === 'video' ? '🎬 Video' : msg.type === 'audio' ? '🎵 Audio' : msg.type === 'sticker' ? '🎨 Sticker' : tr('[Tệp đính kèm]'));
             this.run(`
                 UPDATE fb_threads SET last_message_preview = ?, last_message_at = ?,
                   unread_count = unread_count + ?
@@ -7951,8 +11162,9 @@ class DatabaseService {
                 // try to resolve from existing contacts table
                 if (!threadName && contactType === 'user') {
                     const existing = this.queryOne<any>(
-                        `SELECT display_name FROM contacts WHERE contact_id = ? AND channel = 'facebook' AND display_name != '' LIMIT 1`,
-                        [msg.thread_id]
+                        `SELECT display_name FROM contacts
+                         WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook' AND display_name != '' LIMIT 1`,
+                        [ownerZaloId, msg.thread_id]
                     );
                     if (existing?.display_name) threadName = existing.display_name;
                 }
@@ -7964,7 +11176,11 @@ class DatabaseService {
                     VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'facebook')
                     ON CONFLICT(owner_zalo_id, contact_id) DO UPDATE SET
                       display_name = CASE WHEN excluded.display_name != '' AND contacts.display_name = '' THEN excluded.display_name ELSE contacts.display_name END,
-                      avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE contacts.avatar_url END,
+                      avatar_url = CASE
+                        WHEN excluded.avatar_url != '' AND (contacts.avatar_url IS NULL OR contacts.avatar_url = '' OR contacts.avatar_url NOT LIKE 'media/%')
+                        THEN excluded.avatar_url
+                        ELSE contacts.avatar_url
+                      END,
                       last_message = excluded.last_message,
                       last_message_time = excluded.last_message_time,
                       unread_count = CASE WHEN ? = 0 THEN contacts.unread_count + 1 ELSE contacts.unread_count END,
@@ -7982,7 +11198,7 @@ class DatabaseService {
                 const urlRegex = /(https?:\/\/[^\s"'<>]+)/g;
                 const matches = msg.body.match(urlRegex);
                 if (matches) {
-                    for (const url of matches) {
+                    for (const url of matches.map(trimUrlEnd).filter(isLinkableUrl)) {
                         try {
                             const domain = new URL(url).hostname;
                             this.saveLink(ownerZaloId, msg.thread_id, msg.id + '_' + url.slice(0, 20), url, url, domain, '', msg.timestamp);
@@ -7991,17 +11207,225 @@ class DatabaseService {
                 }
             } catch {}
         }
+        return isNewMessage || insertedUnified > 0 ? 'new' : repaired ? 'repaired' : 'duplicate';
+    }
+
+    /**
+     * Links a Messenger poll's vote line to the poll card (attachments = a poll_update entry). 'attached' = linked now,
+     * 'present' = the line already has its data (linked before, or not a system line), 'missing' = the line is not saved yet.
+     */
+    public attachFBPollUpdate(ownerZaloId: string, threadId: string, msgId: string, attachments: string): 'attached' | 'present' | 'missing' {
+        const row = this.queryOne<{ attachments?: string | null; msg_type?: string }>(
+            `SELECT attachments, msg_type FROM messages WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook' LIMIT 1`,
+            [msgId, ownerZaloId, threadId],
+        );
+        if (!row) return 'missing';
+        if (row.msg_type !== 'system' || !['', '[]', 'null'].includes(String(row.attachments ?? '[]'))) return 'present';
+        this.run(`
+            UPDATE messages SET attachments = ?
+            WHERE msg_id = ? AND owner_zalo_id = ? AND thread_id = ? AND channel = 'facebook'
+        `, [attachments, msgId, ownerZaloId, threadId]);
+        this.run(`
+            UPDATE fb_messages SET attachments = ?
+            WHERE id = ? AND COALESCE(attachments, '[]') IN ('', '[]', 'null')
+        `, [attachments, msgId]);
+        return 'attached';
+    }
+
+    /** contacts.owner_zalo_id of a Facebook account (its facebook_id; the internal id when unknown). */
+    public fbOwnerId(accountId: string): string {
+        try {
+            const fbAcc = this.queryOne<any>(`SELECT facebook_id FROM fb_accounts WHERE id = ?`, [accountId]);
+            if (fbAcc?.facebook_id) return String(fbAcc.facebook_id);
+        } catch {}
+        return accountId;
+    }
+
+    /**
+     * Messenger thread rows from the bridge (folder, picture, mute). A thread moving into the message request folder
+     * ("pending") goes to "Khác" (is_in_others) and is flagged fb_request; accepting it (folder "inbox") brings it back.
+     * is_in_others only changes on a folder change, so a conversation the user moved to "Khác" by hand stays there.
+     * Missing rows are created only for message requests (the inbox rows come with their messages). Returns the ids changed.
+     */
+    public applyFBThreadUpdates(accountId: string, updates: Array<{
+        threadId: string; type?: number; kind?: 'user' | 'group' | 'unknown'; name?: string; snippet?: string;
+        lastActivityMs?: number; folderName?: string; pictureUrl?: string; muteExpireTimeMs?: number;
+    }>): string[] {
+        const ownerId = this.fbOwnerId(accountId);
+        const changed: string[] = [];
+        for (const u of updates) {
+            const threadId = String(u?.threadId || '').replace(/@.*$/, '');
+            if (!/^\d+$/.test(threadId)) continue;
+            const folder = String(u.folderName || '');
+            if (folder === 'spam') continue;
+            try {
+                const row = this.queryOne<{ fb_request?: number; is_in_others?: number; display_name?: string }>(
+                    `SELECT fb_request, is_in_others, display_name FROM contacts WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`,
+                    [ownerId, threadId]);
+                const isRequest = folder === 'pending';
+                const kind = u.kind === 'group' || u.kind === 'user' ? u.kind : null;
+                if (!row) {
+                    if (!isRequest) continue;
+                    this.run(
+                        `INSERT OR IGNORE INTO fb_threads (id, account_id, name, type, last_message_preview, last_message_at, unread_count) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+                        [threadId, accountId, u.name || '', kind || 'user', u.snippet || '', Number(u.lastActivityMs) || 0]);
+                    this.run(`
+                        INSERT OR IGNORE INTO contacts (owner_zalo_id, contact_id, display_name, avatar_url, is_friend, contact_type, unread_count,
+                          last_message, last_message_time, channel, is_in_others, fb_request)
+                        VALUES (?, ?, ?, '', 0, ?, 0, ?, ?, 'facebook', 1, 1)
+                    `, [ownerId, threadId, u.name || '', kind || 'user', (u.snippet || '').slice(0, 200), Number(u.lastActivityMs) || 0]);
+                    changed.push(threadId);
+                    continue;
+                }
+                const wasRequest = Number(row.fb_request) === 1;
+                if (folder && isRequest !== wasRequest) {
+                    this.run(
+                        `UPDATE contacts SET fb_request = ?, is_in_others = ? WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`,
+                        [isRequest ? 1 : 0, isRequest ? 1 : 0, ownerId, threadId]);
+                    changed.push(threadId);
+                }
+                if (u.name && kind === 'group') {
+                    this.run(`UPDATE fb_threads SET name = ? WHERE id = ? AND account_id = ? AND COALESCE(name, '') != ?`, [u.name, threadId, accountId, u.name]);
+                    if (row.display_name !== u.name) {
+                        this.run(`UPDATE contacts SET display_name = ? WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`, [u.name, ownerId, threadId]);
+                        if (!changed.includes(threadId)) changed.push(threadId);
+                    }
+                }
+                if (u.muteExpireTimeMs !== undefined && u.muteExpireTimeMs !== null) {
+                    if (this.applyFBThreadMute(accountId, threadId, Number(u.muteExpireTimeMs)) && !changed.includes(threadId)) changed.push(threadId);
+                }
+            } catch (err: any) {
+                Logger.warn(`[DB:applyFBThreadUpdates] ${threadId}: ${err.message}`);
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * Mute state from Messenger: -1 = muted until turned back on, > now = muted until then, otherwise not muted.
+     * contacts keeps Deplao's own format (mute_until 0 = forever). Returns true when the row changed.
+     */
+    public applyFBThreadMute(accountId: string, threadId: string, muteExpireTimeMs: number): boolean {
+        const ownerId = this.fbOwnerId(accountId);
+        const now = Date.now();
+        const muted = muteExpireTimeMs === -1 || muteExpireTimeMs > now;
+        const until = muteExpireTimeMs > now ? muteExpireTimeMs : 0;
+        const changes = this.runChanges(
+            `UPDATE contacts SET is_muted = ?, mute_until = ? WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'
+               AND (COALESCE(is_muted, 0) != ? OR COALESCE(mute_until, 0) != ?)`,
+            [muted ? 1 : 0, until, ownerId, threadId, muted ? 1 : 0, until]);
+        this.run(`UPDATE fb_threads SET is_muted = ? WHERE id = ? AND account_id = ?`, [muted ? 1 : 0, threadId, accountId]);
+        return changes > 0;
+    }
+
+    /**
+     * Members of a Messenger group from the bridge (LSAddParticipantIdToGroupThread): page_group_member rows with the
+     * Zalo role convention (2 = owner / super admin, 1 = admin). Names / pictures already known are kept; the nickname is
+     * used when the member has no name yet. Only for threads stored as groups.
+     */
+    public saveFBGroupParticipants(
+        accountId: string,
+        threadId: string,
+        members: Array<{ id: string; isAdmin?: boolean; isSuperAdmin?: boolean; nickname?: string }>,
+        /** The bridge knows the thread is a group: a missing thread row is created (members can arrive before its first message). */
+        kindHint?: 'user' | 'group' | 'unknown',
+    ): number {
+        if (!this.initialized || !/^\d+$/.test(threadId)) return 0;
+        let thread = this.queryOne<{ type?: string }>(`SELECT type FROM fb_threads WHERE id = ? AND account_id = ?`, [threadId, accountId]);
+        if (!thread && kindHint === 'group') {
+            this.run(`INSERT OR IGNORE INTO fb_threads (id, account_id, name, type, unread_count) VALUES (?, ?, '', 'group', 0)`, [threadId, accountId]);
+            thread = { type: 'group' };
+        }
+        if (thread?.type !== 'group') return 0;
+        const ownerId = this.fbOwnerId(accountId);
+        const valid = members.filter(m => /^\d+$/.test(String(m?.id || '')));
+        if (!valid.length) return 0;
+        const known = new Map<string, { display_name: string; avatar: string }>();
+        try {
+            const placeholders = valid.map(() => '?').join(',');
+            for (const row of this.query<{ member_id: string; display_name: string; avatar: string }>(
+                `SELECT member_id, display_name, avatar FROM page_group_member WHERE owner_zalo_id = ? AND group_id = ? AND member_id IN (${placeholders})`,
+                [ownerId, threadId, ...valid.map(m => String(m.id))])) {
+                known.set(String(row.member_id), { display_name: row.display_name || '', avatar: row.avatar || '' });
+            }
+        } catch {}
+        this.saveGroupMembers(ownerId, threadId, valid.map(m => {
+            const prev = known.get(String(m.id));
+            return {
+                memberId: String(m.id),
+                displayName: prev?.display_name || String(m.nickname || ''),
+                avatar: prev?.avatar || '',
+                role: m.isSuperAdmin ? 2 : m.isAdmin ? 1 : 0,
+            };
+        }));
+        try {
+            const total = this.queryOne<{ n: number }>(`SELECT COUNT(*) AS n FROM page_group_member WHERE owner_zalo_id = ? AND group_id = ?`, [ownerId, threadId]);
+            if (total?.n) this.run(`UPDATE fb_threads SET participant_count = ? WHERE id = ? AND account_id = ?`, [total.n, threadId, accountId]);
+        } catch {}
+        return valid.length;
+    }
+
+    /**
+     * People Messenger sent with a table (name, picture): fills group member rows that have no name / picture and
+     * 1-1 conversations whose name is missing or is the id. Returns the conversation ids whose name changed.
+     */
+    public applyFBPeople(accountId: string, people: Array<{ id: string; name?: string; avatarUrl?: string }>): string[] {
+        if (!this.initialized) return [];
+        const ownerId = this.fbOwnerId(accountId);
+        const renamed: string[] = [];
+        const updateMember = conn().prepare(`
+            UPDATE page_group_member SET
+              display_name = CASE WHEN COALESCE(display_name, '') IN ('', member_id) AND ? != '' THEN ? ELSE display_name END,
+              avatar = CASE WHEN COALESCE(avatar, '') = '' AND ? != '' THEN ? ELSE avatar END
+            WHERE owner_zalo_id = ? AND member_id = ?`);
+        conn().transaction(() => {
+            for (const person of people) {
+                const id = String(person?.id || '');
+                if (!/^\d+$/.test(id)) continue;
+                const name = String(person.name || '').trim();
+                const avatar = String(person.avatarUrl || '');
+                updateMember.run(name, name, avatar, avatar, ownerId, id);
+                if (name && this.runChanges(
+                    `UPDATE contacts SET display_name = ? WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'
+                       AND contact_type != 'group' AND COALESCE(display_name, '') IN ('', contact_id)`,
+                    [name, ownerId, id]) > 0) {
+                    renamed.push(id);
+                }
+            }
+        })();
+        return renamed;
+    }
+
+    /** The stored Facebook poll message (fb.poll) of a poll id, if Deplao has it. */
+    public findFBPollMessage(ownerId: string, threadId: string, pollId: string): { msg_id: string; attachments: string } | undefined {
+        if (!/^\d+$/.test(pollId)) return undefined;
+        return this.queryOne<{ msg_id: string; attachments: string }>(
+            `SELECT msg_id, attachments FROM messages
+             WHERE owner_zalo_id = ? AND CAST(thread_id AS TEXT) = ? AND channel = 'facebook' AND msg_type = 'fb.poll'
+               AND attachments LIKE ? LIMIT 1`,
+            [ownerId, threadId, `%"poll_id":"${pollId}"%`]);
+    }
+
+    /** Replaces the attachments of a Facebook message in both tables (poll votes, refreshed media links). */
+    public updateFBMessageAttachments(accountId: string, messageId: string, attachments: string): void {
+        const ownerId = this.fbOwnerId(accountId);
+        this.run(`UPDATE messages SET attachments = ? WHERE msg_id = ? AND owner_zalo_id = ? AND channel = 'facebook'`, [attachments, messageId, ownerId]);
+        this.run(`UPDATE fb_messages SET attachments = ? WHERE id = ? AND account_id = ?`, [attachments, messageId, accountId]);
     }
 
     public getFBMessages(accountId: string, threadId: string, limit: number = 50, offset: number = 0): any[] {
-        return this.query<any>(
-            `SELECT * FROM fb_messages
+        return this.query<any>(DatabaseService.FB_MESSAGES_SQL, [accountId, threadId, limit, offset]);
+    }
+
+    /** getFBMessages in the read worker (opens a Facebook conversation). */
+    public getFBMessagesAsync(accountId: string, threadId: string, limit: number = 50, offset: number = 0): Promise<any[]> {
+        return this.queryAsync<any>(DatabaseService.FB_MESSAGES_SQL, [accountId, threadId, limit, offset]);
+    }
+
+    private static readonly FB_MESSAGES_SQL = `SELECT * FROM fb_messages
              WHERE account_id = ? AND thread_id = ?
              ORDER BY timestamp DESC
-             LIMIT ? OFFSET ?`,
-            [accountId, threadId, limit, offset]
-        );
-    }
+             LIMIT ? OFFSET ?`;
 
     public updateFBMessageUnsent(id: string): void {
         // Read current body from fb_messages to preserve as recalled_content
@@ -8010,8 +11434,9 @@ class DatabaseService {
         );
         this.run(`UPDATE fb_messages SET is_unsent = 1, body = null WHERE id = ?`, [id]);
         const originalContent = existing?.body || null;
+        // Unsend reported a second time (MQTT and the bridge both report it): the body was erased on the first report → keep the saved original content, do not overwrite it with empty
         this.run(
-            `UPDATE messages SET is_recalled = 1, content = '', recalled_content = ? WHERE msg_id = ? AND channel = 'facebook'`,
+            `UPDATE messages SET is_recalled = 1, content = '', recalled_content = COALESCE(recalled_content, ?) WHERE msg_id = ? AND channel = 'facebook'`,
             [originalContent, id]
         );
     }
@@ -8066,7 +11491,7 @@ class DatabaseService {
                 this.run(
                     `UPDATE contacts SET last_message = ?, last_message_time = ?
                      WHERE owner_zalo_id = ? AND contact_id = ? AND channel = 'facebook'`,
-                    [newBody?.slice(0, 100) || '[Đã chỉnh sửa]', timestampMs, existing.owner_zalo_id, existing.thread_id]
+                    [newBody?.slice(0, 100) || tr('[Đã chỉnh sửa]'), timestampMs, existing.owner_zalo_id, existing.thread_id]
                 );
             }
         }
@@ -8124,81 +11549,104 @@ class DatabaseService {
     // ═════════════════════════════════════════════════════════════════════
 
     /**
-     * Create FTS5 virtual table for messages + triggers for auto-sync.
-     * Nếu SQLite build không hỗ trợ FTS5, bỏ qua một cách an toàn.
+     * The message search index (messages_fts v2, services/database/search/messageSearchIndex.ts) when a DB opens: schema only,
+     * milliseconds. A missing / old index or missing triggers are repaired here; the existing messages are indexed later in the
+     * background (scheduleMessageSearchIndex), never here: indexing 1.9 million messages on the main thread froze the app.
      */
     public migrateFTS5(): void {
         try {
-            // Check if FTS5 is available
-            const ftsCheck = this.query<any>(`SELECT * FROM pragma_compile_options WHERE compile_options LIKE '%ENABLE_FTS5%'`);
-            const ftsSupported = ftsCheck.length > 0;
-
-            if (!ftsSupported) {
-                // Try creating anyway - better-sqlite3 usually bundles FTS5
-                try {
-                    this.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                        content,
-                        msg_id UNINDEXED,
-                        owner_zalo_id UNINDEXED,
-                        thread_id UNINDEXED,
-                        tokenize='unicode61'
-                    )`);
-                } catch {
-                    Logger.warn('[DatabaseService] FTS5 not supported by this SQLite build - search will use LIKE');
-                    return;
-                }
+            const result = ensureMessageSearchIndex(conn());
+            if (result === 'created') {
+                Logger.log('[DatabaseService] Search index v2 created (accent-insensitive, captions, file names): messages are indexed in the background');
+            } else if (result === 'triggers') {
+                Logger.warn('[DatabaseService] Search index triggers were missing: restored, the gaps are filled in the background');
+            } else if (result === 'unsupported') {
+                Logger.warn('[DatabaseService] FTS5 not supported by this SQLite build - search will use LIKE');
             }
-
-            // Check if already exists
-            const existing = this.query<any>(`SELECT name FROM sqlite_master WHERE type='table' AND name='messages_fts'`);
-            if (existing.length > 0) {
-                Logger.log('[DatabaseService] FTS5 table already exists, skipping creation');
-                return;
-            }
-
-            // Create FTS5 table
-            this.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                content,
-                msg_id UNINDEXED,
-                owner_zalo_id UNINDEXED,
-                thread_id UNINDEXED,
-                tokenize='unicode61'
-            )`);
-
-            // Create triggers for auto-sync
-            this.exec(`
-                CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
-                    INSERT INTO messages_fts(rowid, content, msg_id, owner_zalo_id, thread_id)
-                    VALUES (new.rowid, new.content, new.msg_id, new.owner_zalo_id, new.thread_id);
-                END
-            `);
-
-            this.exec(`
-                CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
-                    DELETE FROM messages_fts WHERE rowid = old.rowid;
-                END
-            `);
-
-            this.exec(`
-                CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
-                    DELETE FROM messages_fts WHERE rowid = old.rowid;
-                    INSERT INTO messages_fts(rowid, content, msg_id, owner_zalo_id, thread_id)
-                    VALUES (new.rowid, new.content, new.msg_id, new.owner_zalo_id, new.thread_id);
-                END
-            `);
-
-            // Backfill existing data
-            Logger.log('[DatabaseService] FTS5: backfilling existing messages...');
-            const count = this.queryOne<any>(`SELECT COUNT(*) as n FROM messages`);
-            this.exec(`
-                INSERT INTO messages_fts(rowid, content, msg_id, owner_zalo_id, thread_id)
-                SELECT rowid, content, msg_id, owner_zalo_id, thread_id FROM messages
-                WHERE rowid NOT IN (SELECT rowid FROM messages_fts)
-            `);
-            this.forceFlush();
-            Logger.log(`[DatabaseService] ✅ FTS5 migration complete (${count?.n || 0} messages indexed)`);
         } catch (err: any) {
-            Logger.warn(`[DatabaseService] FTS5 migration skipped: ${err.message}. Search will use LIKE fallback.`);
+            Logger.warn(`[DatabaseService] Search index check skipped: ${err.message}. Search will use LIKE fallback.`);
+        }
+        this.messagesFtsReady = false;
+    }
+
+    private searchIndexTimer: ReturnType<typeof setTimeout> | null = null;
+    private searchIndexRunning = false;
+    private retiredIndexTimer: ReturnType<typeof setTimeout> | null = null;
+    private systemAsleep = false;
+    private powerWatchInstalled = false;
+
+    /**
+     * Fills the search index of the main DB in the background: once the app has settled AND a few quiet minutes after it
+     * opened / the machine woke up (MESSAGE_SEARCH_INDEX_QUIET_MS), in small batches with pauses (runMessageSearchBackfill).
+     */
+    private scheduleMessageSearchIndex(): void {
+        if (!this.powerWatchInstalled) {
+            this.powerWatchInstalled = true;
+            onSystemPower((ev) => { this.systemAsleep = ev === 'suspend'; });
+        }
+        whenStartupSettled(() => {
+            if (this.searchIndexTimer) clearTimeout(this.searchIndexTimer);
+            const wait = Math.max(0, lastWakeOrStartAt() + MESSAGE_SEARCH_INDEX_QUIET_MS - Date.now());
+            this.searchIndexTimer = setTimeout(() => {
+                this.searchIndexTimer = null;
+                void this.runMessageSearchIndex();
+            }, wait);
+            (this.searchIndexTimer as any).unref?.();
+        });
+    }
+
+    private async runMessageSearchIndex(): Promise<void> {
+        const target = db;
+        if (!target || this.searchIndexRunning) return;
+        this.searchIndexRunning = true;
+        try {
+            const result = await runMessageSearchBackfill({
+                conn: () => (db === target ? target : null),
+                sleep: (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); (t as any).unref?.(); }),
+                now: () => Date.now(),
+                // Asleep, or just woke up (Windows reloads memory from disk, channels catch up): wait for a quiet machine again
+                holdMs: () => {
+                    if (this.systemAsleep) return 30_000;
+                    const sinceWake = Date.now() - lastWakeOrStartAt();
+                    return sinceWake < MESSAGE_SEARCH_INDEX_QUIET_MS ? MESSAGE_SEARCH_INDEX_QUIET_MS - sinceWake : 0;
+                },
+                log: (message) => Logger.log(message),
+            });
+            if (result !== 'stopped') this.scheduleRetiredIndexDrop(target, Date.now());
+        } catch (err: any) {
+            Logger.warn(`[DatabaseService] Search index fill stopped: ${err?.message || err}`);
+        } finally {
+            this.searchIndexRunning = false;
+        }
+    }
+
+    /**
+     * Drops the old index (renamed by ensureMessageSearchIndex). DROP frees every page of it on the main thread (up to a few hundred
+     * MB on a large DB), so it waits for an idle machine like the other heavy work (systemIdle), at most RETIRED_INDEX_MAX_WAIT_MS.
+     */
+    private scheduleRetiredIndexDrop(target: BetterSqlite3.Database, dueSince: number): void {
+        if (this.retiredIndexTimer) clearTimeout(this.retiredIndexTimer);
+        this.retiredIndexTimer = null;
+        if (db !== target) return;
+        let names: string[] = [];
+        try { names = listRetiredIndexTables(target); } catch { return; }
+        if (!names.length) return;
+        const reason = idleWaitReason({
+            now: Date.now(), wakeAt: lastWakeOrStartAt(), dueSince, maxWaitMs: RETIRED_INDEX_MAX_WAIT_MS, info: systemIdleInfo(),
+        });
+        if (reason) {
+            this.retiredIndexTimer = setTimeout(() => this.scheduleRetiredIndexDrop(target, dueSince), 5 * 60_000);
+            (this.retiredIndexTimer as any).unref?.();
+            return;
+        }
+        for (const name of names) {
+            const started = Date.now();
+            try {
+                dropRetiredIndexTable(target, name);
+                Logger.log(`[Tìm kiếm] Đã xoá chỉ mục tìm kiếm cũ ${name} (${Date.now() - started} ms)`);
+            } catch (err: any) {
+                Logger.warn(`[Tìm kiếm] Không xoá được chỉ mục cũ ${name}: ${err?.message || err}`);
+            }
         }
     }
 
@@ -8206,18 +11654,18 @@ class DatabaseService {
     // AI CONVERSATIONS — Chat history persistence per thread + assistant
     // ═══════════════════════════════════════════════════════════════════════
 
-    /** Tạo hoặc lấy conversation gần nhất cho (zaloId, threadId, assistantId) */
+    /** Create or get the latest conversation for (zaloId, threadId, assistantId) */
     public getOrCreateAIConversation(zaloId: string, threadId: string, assistantId: string): any {
         if (!this.initialized) return null;
         try {
-            // Tìm conversation gần nhất
+            // Find the latest conversation
             const existing = this.queryOne<any>(
                 `SELECT * FROM ai_conversations WHERE zalo_id = ? AND thread_id = ? AND assistant_id = ? ORDER BY last_message_at DESC LIMIT 1`,
                 [zaloId, threadId, assistantId]
             );
             if (existing) return existing;
 
-            // Tạo mới
+            // Create a new one
             const id = `aiconv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
             const now = Date.now();
             this.run(
@@ -8281,7 +11729,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy tất cả messages của 1 conversation */
+    /** Get all messages of 1 conversation */
     public getAIConversationMessages(conversationId: string): any[] {
         if (!this.initialized) return [];
         try {
@@ -8295,7 +11743,7 @@ class DatabaseService {
         }
     }
 
-    /** Thêm message vào conversation */
+    /** Add a message to the conversation */
     public addAIConversationMessage(conversationId: string, role: string, content: string, segmentsJson?: string): void {
         if (!this.initialized) return;
         try {
@@ -8304,12 +11752,12 @@ class DatabaseService {
                 `INSERT INTO ai_conversation_messages (conversation_id, role, content, segments_json, created_at) VALUES (?, ?, ?, ?, ?)`,
                 [conversationId, role, content, segmentsJson || null, now]
             );
-            // Cập nhật last_message_at và title nếu là tin nhắn đầu
+            // Update last_message_at and title if this is the first message
             this.run(
                 `UPDATE ai_conversations SET last_message_at = ?, updated_at = ? WHERE id = ?`,
                 [now, now, conversationId]
             );
-            // Auto-set title từ tin nhắn user đầu tiên
+            // Auto-set the title from the first user message
             if (role === 'user') {
                 const msgCount = this.queryOne<any>(`SELECT COUNT(*) as cnt FROM ai_conversation_messages WHERE conversation_id = ?`, [conversationId]);
                 if (msgCount?.cnt === 1) {
@@ -8322,7 +11770,7 @@ class DatabaseService {
         }
     }
 
-    /** Lấy danh sách conversations của 1 thread */
+    /** Get the list of conversations of 1 thread */
     public getAIConversations(zaloId: string, threadId: string): any[] {
         if (!this.initialized) return [];
         try {
@@ -8336,7 +11784,7 @@ class DatabaseService {
         }
     }
 
-    /** Xóa conversation + messages */
+    /** Delete a conversation + its messages */
     public deleteAIConversation(conversationId: string): void {
         if (!this.initialized) return;
         try {
@@ -8347,7 +11795,7 @@ class DatabaseService {
         }
     }
 
-    /** Xóa tất cả conversations của 1 thread */
+    /** Delete all conversations of 1 thread */
     public deleteAIConversationsForThread(zaloId: string, threadId: string): void {
         if (!this.initialized) return;
         try {

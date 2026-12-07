@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import ipc from '@/lib/ipc';
-import { useAppStore } from '@/store/appStore';
+import { useAppStore } from '@/store/app/appStore';
 import { showConfirm } from '../common/ConfirmDialog';
 import { CheckIcon, MessageSquareIcon, PlusIcon, RefreshIcon, TrashIcon } from '../common/icons';
 

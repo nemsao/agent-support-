@@ -1,18 +1,20 @@
 /**
- * IntegrationQuickPanel - Side panel thao tác tích hợp nhanh
- * Hiển thị bên phải khung chat (giống ConversationInfo panel).
- * Cho phép tra cứu đơn, sản phẩm, vận chuyển, tạo đơn hàng... trực tiếp khi đang chat.
- * Nếu chưa cấu hình → hiện hướng dẫn + nút đi tới trang Tích hợp.
+ * IntegrationQuickPanel - side panel for quick integration actions
+ * Shown on the right of the chat window (like the ConversationInfo panel).
+ * Lets you look up orders, products, shipping, create orders... directly while chatting.
+ * If not configured → shows a guide + a button to go to the Integrations page.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
 import DataAccessor from '@/lib/data/DataAccessor';
 import ipc from '@/lib/ipc';
 import { Spinner } from '@/components/common/PageLoading';
-import { useAppStore } from '@/store/appStore';
-import POSOrderPanel from './POSOrderPanel';
-import { IS_DEV_BUILD } from "../../../configs/BuildConfig";
+import { useAppStore } from '@/store/app/appStore';
+import POSOrderPanel from './pos/POSOrderPanel';
+import { IS_DEV_BUILD } from "../../../configs/app/BuildConfig";
 import { AlertIcon, ChartIcon, ClipboardListIcon, CloseIcon, CreditCardIcon, DollarIcon, EditIcon, FileTextIcon, GlobeIcon, LightningIcon, LinkIcon, MapPinIcon, PackageIcon, PinIcon, PluginIcon, SearchIcon, SettingsIcon, ShoppingCartIcon, StarIcon, StoreIcon, TagIcon, TargetIcon, TruckIcon, UserIcon , CheckIcon } from '@/components/common/icons';
+import { tr, appLocale } from '../../../shared/i18n';
+import { trx } from '@/lib/i18n/trx';
 
 // ─── Pin icon definitions (SVG) ────────────────────────────────────────────────
 const PIN_ICON_DEFS = [
@@ -70,12 +72,12 @@ function PinIconPicker({ onSelect, onClose }: { onSelect: (icon: string) => void
     return () => document.removeEventListener('mousedown', h);
   }, [onClose]);
   return (
-    <div ref={ref} className="absolute right-0 top-full mt-1 bg-gray-850 bg-gray-800 border border-gray-600 rounded-xl shadow-2xl z-50 p-3 w-72" onClick={e => e.stopPropagation()}>
-      <p className="text-[11px] text-gray-400 mb-2 font-medium flex items-center gap-1"><PinIcon className="w-3 h-3" /> Chọn icon cho nut ghim:</p>
+    <div ref={ref} className="absolute right-0 top-full mt-1 bg-card border border-input rounded-xl shadow-2xl z-50 p-3 w-72" onClick={e => e.stopPropagation()}>
+      <p className="text-[11px] text-muted-foreground mb-2 font-medium flex items-center gap-1">{trx('<0/> Chọn icon cho nut ghim:', { 0: <PinIcon className="w-3 h-3" /> })}</p>
       <div className="grid grid-cols-6 gap-1">
         {PIN_ICON_DEFS.map(def => (
           <button key={def.id} onClick={() => onSelect(def.id)}
-            className="w-9 h-9 flex items-center justify-center text-sm rounded-lg hover:bg-gray-700 transition-colors">
+            className="w-9 h-9 flex items-center justify-center text-sm rounded-lg hover:bg-muted transition-colors">
             {def.icon}
           </button>
         ))}
@@ -135,6 +137,8 @@ const ACTION_ICONS: Record<string, React.ReactNode> = {
   getProvinces: <MapPinIcon className="w-4 h-4" />,
   getDistricts: <MapPinIcon className="w-4 h-4" />,
   getWards: <MapPinIcon className="w-4 h-4" />,
+  getProvincesNew: <MapPinIcon className="w-4 h-4" />,
+  getWardsNew: <MapPinIcon className="w-4 h-4" />,
   getServices: <TruckIcon className="w-4 h-4" />,
   getTracking: <PackageIcon className="w-4 h-4" />,
   calculateFee: <DollarIcon className="w-4 h-4" />,
@@ -145,134 +149,143 @@ const ACTION_ICONS: Record<string, React.ReactNode> = {
 const ACTIONS_BY_TYPE: Record<string, QuickActionDef[]> = {
   kiotviet: [
     {
-      action: 'lookupCustomer', label: 'Tra cứu khách hàng', icon: '👤',
-      desc: 'Tìm thông tin khách hàng theo SĐT',
-      fields: [{ key: 'phone', label: 'Số điện thoại', placeholder: '0901234567' }],
+      action: 'lookupCustomer', label: tr('Tra cứu khách hàng'), icon: '👤',
+      desc: tr('Tìm thông tin khách hàng theo SĐT'),
+      fields: [{ key: 'phone', label: tr('Số điện thoại'), placeholder: '0901234567' }],
     },
     {
-      action: 'lookupOrder', label: 'Tra cứu đơn hàng', icon: '📋',
-      desc: 'Tìm đơn hàng theo mã hoặc SĐT',
+      action: 'lookupOrder', label: tr('Tra cứu đơn hàng'), icon: '📋',
+      desc: tr('Tìm đơn hàng theo mã hoặc SĐT'),
       fields: [
-        { key: 'phone', label: 'SĐT khách hàng', placeholder: '0901234567', optional: true },
-        { key: 'orderId', label: 'Mã đơn hàng', placeholder: '123456', optional: true },
+        { key: 'phone', label: tr('SĐT khách hàng'), placeholder: '0901234567', optional: true },
+        { key: 'orderId', label: tr('Mã đơn hàng'), placeholder: '123456', optional: true },
       ],
     },
     {
-      action: 'lookupProduct', label: 'Tìm sản phẩm', icon: '🔍',
-      desc: 'Tìm sản phẩm theo tên hoặc mã SKU',
+      action: 'lookupProduct', label: tr('Tìm sản phẩm'), icon: '🔍',
+      desc: tr('Tìm sản phẩm theo tên hoặc mã SKU'),
       fields: [
-        { key: 'keyword', label: 'Tên hoặc mã SKU', placeholder: 'Áo thun...' },
+        { key: 'keyword', label: tr('Tên hoặc mã SKU'), placeholder: tr('Áo thun...') },
       ],
     },
     {
-      action: 'createOrder', label: 'Tạo đơn hàng', icon: '✏️',
-      desc: 'Tạo đơn hàng mới trong KiotViet',
+      action: 'createOrder', label: tr('Tạo đơn hàng'), icon: '✏️',
+      desc: tr('Tạo đơn hàng mới trong KiotViet'),
       fields: [],
     },
   ],
   haravan: [
-    { action: 'lookupCustomer', label: 'Tra cứu khách hàng', icon: '👤', desc: 'Tìm theo SĐT',
-      fields: [{ key: 'phone', label: 'Số điện thoại', placeholder: '0901234567' }] },
-    { action: 'lookupOrder', label: 'Tra cứu đơn hàng', icon: '📋', desc: 'Tìm theo SĐT hoặc mã đơn',
+    { action: 'lookupCustomer', label: tr('Tra cứu khách hàng'), icon: '👤', desc: tr('Tìm theo SĐT'),
+      fields: [{ key: 'phone', label: tr('Số điện thoại'), placeholder: '0901234567' }] },
+    { action: 'lookupOrder', label: tr('Tra cứu đơn hàng'), icon: '📋', desc: tr('Tìm theo SĐT hoặc mã đơn'),
       fields: [
-        { key: 'phone', label: 'SĐT', placeholder: '0901234567', optional: true },
-        { key: 'orderId', label: 'Mã đơn', placeholder: 'ID đơn', optional: true },
+        { key: 'phone', label: tr('SĐT'), placeholder: '0901234567', optional: true },
+        { key: 'orderId', label: tr('Mã đơn'), placeholder: tr('ID đơn'), optional: true },
       ] },
-    { action: 'lookupProduct', label: 'Tìm sản phẩm', icon: '🔍', desc: 'Tìm theo tên',
-      fields: [{ key: 'keyword', label: 'Tên sản phẩm', placeholder: 'Áo...' }] },
-    { action: 'createOrder', label: 'Tạo đơn hàng', icon: '✏️', desc: 'Tạo đơn hàng mới trong Haravan',
+    { action: 'lookupProduct', label: tr('Tìm sản phẩm'), icon: '🔍', desc: tr('Tìm theo tên'),
+      fields: [{ key: 'keyword', label: tr('Tên sản phẩm'), placeholder: tr('Áo...') }] },
+    { action: 'createOrder', label: tr('Tạo đơn hàng'), icon: '✏️', desc: tr('Tạo đơn hàng mới trong Haravan'),
       fields: [] },
   ],
   sapo: [
-    { action: 'lookupCustomer', label: 'Tra cứu khách hàng', icon: '👤', desc: 'Tìm theo SĐT',
-      fields: [{ key: 'phone', label: 'Số điện thoại', placeholder: '0901234567' }] },
-    { action: 'lookupOrder', label: 'Tra cứu đơn hàng', icon: '📋', desc: 'Tìm theo SĐT hoặc mã đơn',
+    { action: 'lookupCustomer', label: tr('Tra cứu khách hàng'), icon: '👤', desc: tr('Tìm theo SĐT'),
+      fields: [{ key: 'phone', label: tr('Số điện thoại'), placeholder: '0901234567' }] },
+    { action: 'lookupOrder', label: tr('Tra cứu đơn hàng'), icon: '📋', desc: tr('Tìm theo SĐT hoặc mã đơn'),
       fields: [
-        { key: 'phone', label: 'SĐT', placeholder: '0901234567', optional: true },
-        { key: 'orderId', label: 'Mã đơn', placeholder: 'ID đơn', optional: true },
+        { key: 'phone', label: tr('SĐT'), placeholder: '0901234567', optional: true },
+        { key: 'orderId', label: tr('Mã đơn'), placeholder: tr('ID đơn'), optional: true },
       ] },
-    { action: 'lookupProduct', label: 'Tìm sản phẩm', icon: '🔍', desc: 'Tìm theo tên',
-      fields: [{ key: 'keyword', label: 'Tên sản phẩm', placeholder: 'Áo...' }] },
-    { action: 'createOrder', label: 'Tạo đơn hàng', icon: '✏️', desc: 'Tạo đơn hàng mới trong Sapo',
+    { action: 'lookupProduct', label: tr('Tìm sản phẩm'), icon: '🔍', desc: tr('Tìm theo tên'),
+      fields: [{ key: 'keyword', label: tr('Tên sản phẩm'), placeholder: tr('Áo...') }] },
+    { action: 'createOrder', label: tr('Tạo đơn hàng'), icon: '✏️', desc: tr('Tạo đơn hàng mới trong Sapo'),
       fields: [] },
   ],
   nhanh: [
-    { action: 'lookupCustomer', label: 'Tra cứu khách hàng', icon: '👤', desc: 'Tìm theo SĐT',
-      fields: [{ key: 'phone', label: 'Số điện thoại', placeholder: '0901234567' }] },
-    { action: 'lookupOrder', label: 'Tra cứu đơn hàng', icon: '📋', desc: 'Tìm theo SĐT hoặc mã đơn',
+    { action: 'lookupCustomer', label: tr('Tra cứu khách hàng'), icon: '👤', desc: tr('Tìm theo SĐT'),
+      fields: [{ key: 'phone', label: tr('Số điện thoại'), placeholder: '0901234567' }] },
+    { action: 'lookupOrder', label: tr('Tra cứu đơn hàng'), icon: '📋', desc: tr('Tìm theo SĐT hoặc mã đơn'),
       fields: [
-        { key: 'phone', label: 'SĐT', placeholder: '0901234567', optional: true },
-        { key: 'orderId', label: 'Mã đơn', placeholder: 'ID đơn', optional: true },
+        { key: 'phone', label: tr('SĐT'), placeholder: '0901234567', optional: true },
+        { key: 'orderId', label: tr('Mã đơn'), placeholder: tr('ID đơn'), optional: true },
       ] },
-    { action: 'lookupProduct', label: 'Tìm sản phẩm', icon: '🔍', desc: 'Tìm theo tên hoặc mã',
+    { action: 'lookupProduct', label: tr('Tìm sản phẩm'), icon: '🔍', desc: tr('Tìm theo tên hoặc mã'),
       fields: [
-        { key: 'keyword', label: 'Tên sản phẩm', placeholder: 'Sản phẩm...', optional: true },
-        { key: 'code', label: 'Mã sản phẩm', placeholder: 'SP001', optional: true },
+        { key: 'keyword', label: tr('Tên sản phẩm'), placeholder: tr('Sản phẩm...'), optional: true },
+        { key: 'code', label: tr('Mã sản phẩm'), placeholder: 'SP001', optional: true },
       ] },
-    { action: 'createOrder', label: 'Tạo đơn hàng', icon: '✏️', desc: 'Tạo đơn hàng mới trong Nhanh.vn',
+    { action: 'createOrder', label: tr('Tạo đơn hàng'), icon: '✏️', desc: tr('Tạo đơn hàng mới trong Nhanh.vn'),
       fields: [] },
   ],
   pancake: [
-    { action: 'lookupCustomer', label: 'Tra cứu khách hàng', icon: '👤', desc: 'Tìm theo SĐT',
-      fields: [{ key: 'phone', label: 'Số điện thoại', placeholder: '0901234567' }] },
-    { action: 'lookupOrder', label: 'Tra cứu đơn hàng', icon: '📋', desc: 'Tìm theo SĐT hoặc mã đơn',
+    { action: 'lookupCustomer', label: tr('Tra cứu khách hàng'), icon: '👤', desc: tr('Tìm theo SĐT'),
+      fields: [{ key: 'phone', label: tr('Số điện thoại'), placeholder: '0901234567' }] },
+    { action: 'lookupOrder', label: tr('Tra cứu đơn hàng'), icon: '📋', desc: tr('Tìm theo SĐT hoặc mã đơn'),
       fields: [
-        { key: 'phone', label: 'SĐT', placeholder: '0901234567', optional: true },
-        { key: 'orderId', label: 'Mã đơn', placeholder: 'ID đơn', optional: true },
+        { key: 'phone', label: tr('SĐT'), placeholder: '0901234567', optional: true },
+        { key: 'orderId', label: tr('Mã đơn'), placeholder: tr('ID đơn'), optional: true },
       ] },
-    { action: 'lookupProduct', label: 'Tìm sản phẩm', icon: '🔍', desc: 'Tìm theo tên hoặc mã',
+    { action: 'lookupProduct', label: tr('Tìm sản phẩm'), icon: '🔍', desc: tr('Tìm theo tên hoặc mã'),
       fields: [
-        { key: 'keyword', label: 'Từ khoá sản phẩm', placeholder: 'Sản phẩm...', optional: true },
-        { key: 'code', label: 'Mã sản phẩm', placeholder: 'SP001', optional: true },
+        { key: 'keyword', label: tr('Từ khoá sản phẩm'), placeholder: tr('Sản phẩm...'), optional: true },
+        { key: 'code', label: tr('Mã sản phẩm'), placeholder: 'SP001', optional: true },
       ] },
-    { action: 'createOrder', label: 'Tạo đơn hàng', icon: '✏️', desc: 'Tạo đơn hàng mới trong Pancake',
+    { action: 'createOrder', label: tr('Tạo đơn hàng'), icon: '✏️', desc: tr('Tạo đơn hàng mới trong Pancake'),
       fields: [] },
   ],
   ghn: [
-    { action: 'getProvinces', label: 'Danh sách tỉnh/thành', icon: '🗺️', desc: 'Lấy master data tỉnh/thành GHN',
+    { action: 'getProvincesNew', label: tr('Tỉnh/thành (địa chỉ mới)'), icon: '🗺️', desc: tr('34 tỉnh/thành sau 01/07/2025, tên dùng khi tạo đơn'),
       fields: [] },
-    { action: 'getDistricts', label: 'Danh sách quận/huyện', icon: '🏙️', desc: 'Lấy quận/huyện theo ProvinceID',
-      fields: [{ key: 'provinceId', label: 'Province ID', placeholder: '201', type: 'number' }] },
-    { action: 'getWards', label: 'Danh sách phường/xã', icon: '📍', desc: 'Lấy phường/xã theo DistrictID',
-      fields: [{ key: 'districtId', label: 'District ID', placeholder: '1442', type: 'number' }] },
-    { action: 'getServices', label: 'Dịch vụ khả dụng', icon: '🚛', desc: 'Lấy service GHN theo quận gửi / quận nhận',
+    { action: 'getWardsNew', label: tr('Phường/xã (địa chỉ mới)'), icon: '📍', desc: tr('Phường/xã theo ID tỉnh kiểu mới'),
+      fields: [{ key: 'provinceId', label: tr('ID tỉnh (kiểu mới)'), placeholder: '1000001', type: 'number' }] },
+    { action: 'getProvinces', label: tr('Tỉnh/thành (địa chỉ cũ)'), icon: '🗺️', desc: tr('Mã cũ, dùng khi tính phí và xem dịch vụ'),
+      fields: [] },
+    { action: 'getDistricts', label: tr('Danh sách quận/huyện'), icon: '🏙️', desc: tr('Lấy quận/huyện theo ProvinceID'),
+      fields: [{ key: 'provinceId', label: tr('Province ID'), placeholder: '201', type: 'number' }] },
+    { action: 'getWards', label: tr('Phường/xã (địa chỉ cũ)'), icon: '📍', desc: tr('Lấy phường/xã theo DistrictID'),
+      fields: [{ key: 'districtId', label: tr('District ID'), placeholder: '1442', type: 'number' }] },
+    { action: 'getServices', label: tr('Dịch vụ khả dụng'), icon: '🚛', desc: tr('Lấy service GHN theo quận gửi / quận nhận'),
       fields: [
-        { key: 'fromDistrict', label: 'From District', placeholder: '1447', type: 'number' },
-        { key: 'toDistrict', label: 'To District', placeholder: '1442', type: 'number' },
+        { key: 'fromDistrict', label: tr('From District'), placeholder: '1447', type: 'number' },
+        { key: 'toDistrict', label: tr('To District'), placeholder: '1442', type: 'number' },
       ] },
-    { action: 'getTracking', label: 'Tra cứu vận đơn', icon: '📦', desc: 'Tra cứu theo mã GHN',
-      fields: [{ key: 'orderCode', label: 'Mã vận đơn GHN', placeholder: 'GHNXXXXX' }] },
-    { action: 'calculateFee', label: 'Tính phí vận chuyển', icon: '💵', desc: 'Ước tính phí ship',
+    { action: 'getTracking', label: tr('Tra cứu vận đơn'), icon: '📦', desc: tr('Tra cứu theo mã GHN'),
+      fields: [{ key: 'orderCode', label: tr('Mã vận đơn GHN'), placeholder: 'GHNXXXXX' }] },
+    { action: 'calculateFee', label: tr('Tính phí vận chuyển'), icon: '💵', desc: tr('Ước tính phí ship'),
       fields: [
-        { key: 'to_district_id', label: 'ID Quận nhận', placeholder: '1442', type: 'number' },
-        { key: 'weight', label: 'Trọng lượng (gram)', placeholder: '500', type: 'number' },
-        { key: 'service_type_id', label: 'Loại dịch vụ', type: 'select',
-          options: [{ value: '2', label: '2 – Hàng nhẹ' }, { value: '5', label: '5 – Hàng nặng' }] },
+        { key: 'to_district_id', label: tr('ID Quận nhận'), placeholder: '1442', type: 'number' },
+        { key: 'to_ward_code', label: tr('Mã phường nhận'), placeholder: '20308' },
+        { key: 'weight', label: tr('Trọng lượng (gram)'), placeholder: '500', type: 'number' },
+        { key: 'service_type_id', label: tr('Loại dịch vụ'), type: 'select',
+          options: [{ value: '2', label: tr('2 – Hàng nhẹ') }, { value: '5', label: tr('5 – Hàng nặng') }] },
       ] },
   ],
   ghtk: [
-    { action: 'getTracking', label: 'Tra cứu vận đơn', icon: '🚚', desc: 'Tra cứu theo mã tracking',
-      fields: [{ key: 'trackingCode', label: 'Mã tracking GHTK', placeholder: 'xxxxxxxxxxxxxx' }] },
-    { action: 'calculateFee', label: 'Tính phí vận chuyển', icon: '💵', desc: 'Ước tính phí ship GHTK',
+    { action: 'getTracking', label: tr('Tra cứu vận đơn'), icon: '🚚', desc: tr('Tra cứu theo mã tracking'),
+      fields: [{ key: 'trackingCode', label: tr('Mã tracking GHTK'), placeholder: 'xxxxxxxxxxxxxx' }] },
+    { action: 'calculateFee', label: tr('Tính phí vận chuyển'), icon: '💵', desc: tr('Ước tính phí ship GHTK'),
       fields: [
-        { key: 'province', label: 'Tỉnh/TP nhận', placeholder: 'Hà Nội' },
-        { key: 'district', label: 'Quận/Huyện nhận', placeholder: 'Hoàn Kiếm' },
-        { key: 'weight', label: 'Trọng lượng (gram)', placeholder: '500', type: 'number' },
+        { key: 'pick_province', label: tr('Tỉnh/TP lấy hàng'), placeholder: tr('Hồ Chí Minh') },
+        { key: 'pick_ward', label: tr('Phường/Xã lấy hàng'), placeholder: tr('Phường Sài Gòn') },
+        { key: 'province', label: tr('Tỉnh/TP nhận'), placeholder: tr('Hà Nội') },
+        { key: 'ward', label: tr('Phường/Xã nhận'), placeholder: tr('Phường Hoàn Kiếm') },
+        { key: 'district', label: tr('Quận/Huyện nhận (địa chỉ cũ)'), placeholder: tr('Hoàn Kiếm'), optional: true },
+        { key: 'weight', label: tr('Trọng lượng (gram)'), placeholder: '500', type: 'number' },
+        { key: 'value', label: tr('Giá trị hàng (VNĐ)'), placeholder: '150000', type: 'number', optional: true },
       ] },
   ],
   casso: [
-    { action: 'getTransactions', label: 'Lịch sử giao dịch', icon: '💳', desc: 'Lấy giao dịch gần nhất',
-      fields: [{ key: 'pageSize', label: 'Số giao dịch', placeholder: '10', type: 'number' }] },
+    { action: 'getTransactions', label: tr('Lịch sử giao dịch'), icon: '💳', desc: tr('Lấy giao dịch gần nhất'),
+      fields: [{ key: 'pageSize', label: tr('Số giao dịch'), placeholder: '10', type: 'number' }] },
   ],
   sepay: [
-    { action: 'getTransactions', label: 'Lịch sử giao dịch', icon: '💰', desc: 'Lấy giao dịch gần nhất',
-      fields: [{ key: 'limit', label: 'Số giao dịch', placeholder: '10', type: 'number' }] },
+    { action: 'getTransactions', label: tr('Lịch sử giao dịch'), icon: '💰', desc: tr('Lấy giao dịch gần nhất'),
+      fields: [{ key: 'limit', label: tr('Số giao dịch'), placeholder: '10', type: 'number' }] },
   ],
 };
 
 // ─── DEV MODE - Fake data for UI testing ──────────────────────────────────────
 
-const DEV_MODE = IS_DEV_BUILD && false; // ← Đổi thành false khi deploy
+const DEV_MODE = IS_DEV_BUILD && false; // ← Change to false when deploying
 const DEV_DEBUG = IS_DEV_BUILD;
 const DEFAULT_PAGE_SIZE = 10;
 const PAGED_ACTIONS = new Set(['lookupCustomer', 'lookupOrder', 'lookupProduct', 'getProducts']);
@@ -366,7 +379,7 @@ const FAKE_RESULTS: Record<string, Record<string, any>> = {
 function fakeExecute(_integrationId: string, action: string, _params: Record<string, any>): Promise<any> {
   return new Promise(resolve => {
     setTimeout(() => {
-      const data = FAKE_RESULTS[action] || { message: 'Fake: Không có dữ liệu mẫu cho action này' };
+      const data = FAKE_RESULTS[action] || { message: tr('Fake: Không có dữ liệu mẫu cho action này') };
       resolve({ success: true, data });
     }, 600 + Math.random() * 800);
   });
@@ -533,47 +546,47 @@ function normalizeOrderItem(item: any) {
 
 // ── Nhanh.vn numeric status codes ──────────────────────────────────────────
 const NHANH_STATUS_MAP: Record<number, { text: string; color: string }> = {
-  1:  { text: 'Mới',             color: 'bg-blue-900/50 text-blue-400' },
-  3:  { text: 'Xác nhận',        color: 'bg-cyan-900/50 text-cyan-400' },
-  5:  { text: 'Đang đóng gói',   color: 'bg-yellow-900/50 text-yellow-400' },
-  7:  { text: 'Đóng gói xong',   color: 'bg-yellow-900/50 text-yellow-400' },
-  9:  { text: 'Đang giao hàng',  color: 'bg-yellow-900/50 text-yellow-400' },
-  11: { text: 'Giao thành công', color: 'bg-green-900/50 text-green-400' },
-  13: { text: 'Hoàn tất',        color: 'bg-green-900/50 text-green-400' },
-  15: { text: 'Đã hủy',          color: 'bg-red-900/50 text-red-400' },
-  42: { text: 'Đã đóng gói',     color: 'bg-yellow-900/50 text-yellow-400' },
-  54: { text: 'Chờ xác nhận',    color: 'bg-blue-900/50 text-blue-400' },
-  59: { text: 'Trả hàng',        color: 'bg-orange-900/50 text-orange-400' },
-  64: { text: 'Đã hủy',          color: 'bg-red-900/50 text-red-400' },
-  68: { text: 'Đã hủy',          color: 'bg-red-900/50 text-red-400' },
-  72: { text: 'Đã giao',         color: 'bg-green-900/50 text-green-400' },
+  1:  { text: tr('Mới'),             color: 'bg-blue-900/50 text-blue-400' },
+  3:  { text: tr('Xác nhận'),        color: 'bg-cyan-900/50 text-cyan-400' },
+  5:  { text: tr('Đang đóng gói'),   color: 'bg-yellow-900/50 text-yellow-400' },
+  7:  { text: tr('Đóng gói xong'),   color: 'bg-yellow-900/50 text-yellow-400' },
+  9:  { text: tr('Đang giao hàng'),  color: 'bg-yellow-900/50 text-yellow-400' },
+  11: { text: tr('Giao thành công'), color: 'bg-green-900/50 text-green-400' },
+  13: { text: tr('Hoàn tất'),        color: 'bg-green-900/50 text-green-400' },
+  15: { text: tr('Đã hủy'),          color: 'bg-red-900/50 text-red-400' },
+  42: { text: tr('Đã đóng gói'),     color: 'bg-yellow-900/50 text-yellow-400' },
+  54: { text: tr('Chờ xác nhận'),    color: 'bg-blue-900/50 text-blue-400' },
+  59: { text: tr('Trả hàng'),        color: 'bg-orange-900/50 text-orange-400' },
+  64: { text: tr('Đã hủy'),          color: 'bg-red-900/50 text-red-400' },
+  68: { text: tr('Đã hủy'),          color: 'bg-red-900/50 text-red-400' },
+  72: { text: tr('Đã giao'),         color: 'bg-green-900/50 text-green-400' },
 };
 
 function formatUnixTimestamp(ts: number | string | undefined): string {
   if (ts == null || ts === '') return '';
   const num = typeof ts === 'string' ? parseInt(ts, 10) : ts;
   if (!Number.isFinite(num) || num <= 0) return '';
-  return new Date(num * 1000).toLocaleString('vi-VN', {
+  return new Date(num * 1000).toLocaleString(appLocale(), {
     day: '2-digit', month: '2-digit', year: 'numeric',
     hour: '2-digit', minute: '2-digit',
   });
 }
 
 const ORDER_STATUS_LABELS: Record<string, string> = {
-  completed: 'Hoàn thành',
-  complete: 'Hoàn thành',
-  delivered: 'Đã giao',
-  shipping: 'Đang giao',
-  delivering: 'Đang giao',
-  pending: 'Đang xử lý',
-  processing: 'Đang xử lý',
-  unpaid: 'Chờ thanh toán',
-  waiting_for_payment: 'Chờ thanh toán',
-  cancelled: 'Đã hủy',
-  canceled: 'Đã hủy',
-  removed: 'Đã hủy',
-  failed: 'Thất bại',
-  draft: 'Nháp',
+  completed: tr('Hoàn thành'),
+  complete: tr('Hoàn thành'),
+  delivered: tr('Đã giao'),
+  shipping: tr('Đang giao'),
+  delivering: tr('Đang giao'),
+  pending: tr('Đang xử lý'),
+  processing: tr('Đang xử lý'),
+  unpaid: tr('Chờ thanh toán'),
+  waiting_for_payment: tr('Chờ thanh toán'),
+  cancelled: tr('Đã hủy'),
+  canceled: tr('Đã hủy'),
+  removed: tr('Đã hủy'),
+  failed: tr('Thất bại'),
+  draft: tr('Nháp'),
 };
 
 function normalizeOrderStatus(rawStatus: any, numericStatus: any): { text: string; color: string } {
@@ -582,11 +595,11 @@ function normalizeOrderStatus(rawStatus: any, numericStatus: any): { text: strin
   const text = rawText
     ? (ORDER_STATUS_LABELS[normalizedKey] || rawText)
     : numericStatus === 1
-    ? 'Hoàn thành'
+    ? tr('Hoàn thành')
     : numericStatus === 2
-    ? 'Đã hủy'
+    ? tr('Đã hủy')
     : numericStatus === 0
-    ? 'Đang xử lý'
+    ? tr('Đang xử lý')
     : numericStatus != null
     ? `#${numericStatus}`
     : '-';
@@ -600,7 +613,7 @@ function normalizeOrderStatus(rawStatus: any, numericStatus: any): { text: strin
   if (['pending', 'processing', 'unpaid', 'waiting_for_payment', 'shipping', 'delivering', 'draft'].includes(normalizedKey) || numericStatus === 0) {
     return { text, color: 'bg-yellow-900/50 text-yellow-400' };
   }
-  return { text, color: 'bg-gray-700 text-gray-400' };
+  return { text, color: 'bg-muted text-muted-foreground' };
 }
 
 function resolveOrderPaymentMethod(order: any): string {
@@ -625,7 +638,7 @@ function normalizeOrderForDisplay(order: any) {
     const nhanhStatus = NHANH_STATUS_MAP[info?.status as number];
     const statusResult = nhanhStatus ?? {
       text: info?.status != null ? `#${info.status}` : '-',
-      color: 'bg-gray-700 text-gray-400',
+      color: 'bg-muted text-muted-foreground',
     };
 
     const items = products.map(normalizeOrderItem);
@@ -821,8 +834,8 @@ function OrderCard({ o }: { o: any }) {
   const normalized = normalizeOrderForDisplay(o);
 
   const PAY_LABEL: Record<string, string> = {
-    cod: 'COD', cash: 'Tiền mặt', bank_transfer: 'Chuyển khoản',
-    card: 'Thẻ', momo: 'MoMo', zalopay: 'ZaloPay', vnpay: 'VNPay', qrpay: 'QRPay',
+    cod: 'COD', cash: tr('Tiền mặt'), bank_transfer: tr('Chuyển khoản'),
+    card: tr('Thẻ'), momo: 'MoMo', zalopay: 'ZaloPay', vnpay: 'VNPay', qrpay: 'QRPay',
   };
   const hasDetail =
     normalized.items.length > 0 ||
@@ -841,41 +854,41 @@ function OrderCard({ o }: { o: any }) {
     normalized.moneyToCollect > 0;
 
   return (
-    <div className="bg-gray-700/50 rounded-lg overflow-hidden border border-gray-600/30">
+    <div className="bg-muted/50 rounded-lg overflow-hidden border border-input/30">
       {/* ── Header ── */}
       <button
         onClick={() => hasDetail && setExpanded(v => !v)}
-        className={`w-full px-3 py-2 text-left ${hasDetail ? 'hover:bg-gray-700/60 transition-colors' : ''}`}
+        className={`w-full px-3 py-2 text-left ${hasDetail ? 'hover:bg-muted/60 transition-colors' : ''}`}
       >
         <div className="flex items-center justify-between mb-0.5">
-          <p className="text-xs font-semibold text-white font-mono">#{normalized.code || '-'}</p>
+          <p className="text-xs font-semibold text-foreground font-mono">#{normalized.code || '-'}</p>
           <span className={`text-[10px] px-1.5 py-0.5 rounded-md font-medium ${normalized.statusColor}`}>
             {normalized.statusText}
           </span>
         </div>
         <div className="flex items-center justify-between gap-1">
-          <p className="text-[11px] text-gray-400 truncate">{normalized.customerSummary || '-'}</p>
+          <p className="text-[11px] text-muted-foreground truncate">{normalized.customerSummary || '-'}</p>
           <div className="flex items-center gap-1 flex-shrink-0">
-            <span className="text-xs font-semibold text-blue-300">{normalized.total.toLocaleString('vi-VN')}đ</span>
+            <span className="text-xs font-semibold text-blue-300">{trx('{{v1}}đ', { v1: normalized.total.toLocaleString(appLocale()) })}</span>
             {hasDetail && (
-              <svg className={`w-3 h-3 text-gray-400 transition-transform ${expanded ? 'rotate-180' : ''}`}
+              <svg className={`w-3 h-3 text-muted-foreground transition-transform ${expanded ? 'rotate-180' : ''}`}
                 viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                 <polyline points="6 9 12 15 18 9"/>
               </svg>
             )}
           </div>
         </div>
-        {normalized.createdDate && <p className="text-[10px] text-gray-400 mt-0.5">{normalized.createdDate}</p>}
+        {normalized.createdDate && <p className="text-[10px] text-muted-foreground mt-0.5">{normalized.createdDate}</p>}
       </button>
 
       {/* ── Expandable detail ── */}
       {expanded && (
-        <div className="border-t border-gray-600/40 px-3 py-2 space-y-2 bg-gray-800/40">
+        <div className="border-t border-input/40 px-3 py-2 space-y-2 bg-card/40">
           {/* Items list */}
           {(normalized.items.length > 0 || normalized.itemCount > 0) && (
             <div>
-              <p className="text-[10px] text-gray-400 font-semibold uppercase tracking-wide mb-1">
-                Sản phẩm ({normalized.itemCount || normalized.items.length})
+              <p className="text-[10px] text-muted-foreground font-semibold uppercase tracking-wide mb-1">
+                {trx('Sản phẩm ({{v1}})', { v1: normalized.itemCount || normalized.items.length })}
               </p>
               {normalized.items.length > 0 ? (
                 <div className="space-y-1">
@@ -883,35 +896,35 @@ function OrderCard({ o }: { o: any }) {
                     return (
                       <div key={j} className="flex items-start justify-between gap-2">
                         <div className="flex items-baseline gap-1 min-w-0 flex-1">
-                          <span className="text-[11px] text-gray-400 flex-shrink-0">{item.quantity}×</span>
-                          <span className="text-[11px] text-gray-200 leading-snug truncate">{item.name}</span>
+                          <span className="text-[11px] text-muted-foreground flex-shrink-0">{item.quantity}×</span>
+                          <span className="text-[11px] text-foreground leading-snug truncate">{item.name}</span>
                         </div>
-                        <span className="text-[11px] text-gray-400 flex-shrink-0">
-                          {(Number(item.price) * Number(item.quantity)).toLocaleString('vi-VN')}đ
+                        <span className="text-[11px] text-muted-foreground flex-shrink-0">
+                          {trx('{{v1}}đ', { v1: (Number(item.price) * Number(item.quantity)).toLocaleString(appLocale()) })}
                         </span>
                       </div>
                     );
                   })}
                 </div>
               ) : (
-                <p className="text-[11px] text-gray-400">Có sản phẩm trong đơn nhưng API chưa trả chi tiết từng dòng.</p>
+                <p className="text-[11px] text-muted-foreground">{tr('Có sản phẩm trong đơn nhưng API chưa trả chi tiết từng dòng.')}</p>
               )}
             </div>
           )}
 
           {/* Fee summary */}
           {(normalized.shippingFee > 0 || normalized.discount > 0) && (
-            <div className="space-y-0.5 border-t border-gray-700/40 pt-1.5">
+            <div className="space-y-0.5 border-t border-border/40 pt-1.5">
               {normalized.shippingFee > 0 && (
                 <div className="flex justify-between">
-                  <span className="text-[11px] text-gray-400"><TruckIcon className="w-3 h-3 inline" /> Phi ship:</span>
-                  <span className="text-[11px] text-gray-300">+{normalized.shippingFee.toLocaleString('vi-VN')}đ</span>
+                  <span className="text-[11px] text-muted-foreground">{trx('<0/> Phí ship:', { 0: <TruckIcon className="w-3 h-3 inline" /> })}</span>
+                  <span className="text-[11px] text-foreground/80">{trx('+{{v1}}đ', { v1: normalized.shippingFee.toLocaleString(appLocale()) })}</span>
                 </div>
               )}
               {normalized.discount > 0 && (
                 <div className="flex justify-between">
-                  <span className="text-[11px] text-gray-400"><TagIcon className="w-3 h-3 inline" /> Giam gia:</span>
-                  <span className="text-[11px] text-orange-400">-{normalized.discount.toLocaleString('vi-VN')}đ</span>
+                  <span className="text-[11px] text-muted-foreground">{trx('<0/> Giảm giá:', { 0: <TagIcon className="w-3 h-3 inline" /> })}</span>
+                  <span className="text-[11px] text-orange-400">{trx('-{{v1}}đ', { v1: normalized.discount.toLocaleString(appLocale()) })}</span>
                 </div>
               )}
             </div>
@@ -920,52 +933,52 @@ function OrderCard({ o }: { o: any }) {
           {/* Payment */}
           {normalized.payMethod && (
             <div className="flex items-center gap-1.5">
-<CreditCardIcon className="w-3 h-3 text-gray-400" />
-              <span className="text-[11px] text-gray-300">{PAY_LABEL[normalized.payMethod] || normalized.payMethod}</span>
+<CreditCardIcon className="w-3 h-3 text-muted-foreground" />
+              <span className="text-[11px] text-foreground/80">{PAY_LABEL[normalized.payMethod] || normalized.payMethod}</span>
             </div>
           )}
 
           {normalized.moneyToCollect > 0 && (
             <div className="flex items-center gap-1.5">
-              <DollarIcon className="w-3 h-3 text-gray-400" />
-              <span className="text-[11px] text-gray-300">Thu ho: {normalized.moneyToCollect.toLocaleString('vi-VN')}d</span>
+              <DollarIcon className="w-3 h-3 text-muted-foreground" />
+              <span className="text-[11px] text-foreground/80">{trx('Thu hộ: {{v1}}đ', { v1: normalized.moneyToCollect.toLocaleString(appLocale()) })}</span>
             </div>
           )}
 
           {(normalized.sourceName || normalized.sellerName || normalized.deliveryPartner) && (
             <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-              {normalized.sourceName && <p className="text-[11px] text-gray-400"><GlobeIcon className="w-3 h-3 inline" /> Nguon: {normalized.sourceName}</p>}
-              {normalized.sellerName && <p className="text-[11px] text-gray-400"><UserIcon className="w-3 h-3 inline" /> Phu trach: {normalized.sellerName}</p>}
-              {normalized.deliveryPartner && <p className="text-[11px] text-gray-400"><TruckIcon className="w-3 h-3 inline" /> DVVC: {normalized.deliveryPartner}</p>}
+              {normalized.sourceName && <p className="text-[11px] text-muted-foreground">{trx('<0/> Nguồn: {{sourceName}}', { 0: <GlobeIcon className="w-3 h-3 inline" />, sourceName: normalized.sourceName })}</p>}
+              {normalized.sellerName && <p className="text-[11px] text-muted-foreground">{trx('<0/> Phụ trách: {{sellerName}}', { 0: <UserIcon className="w-3 h-3 inline" />, sellerName: normalized.sellerName })}</p>}
+              {normalized.deliveryPartner && <p className="text-[11px] text-muted-foreground">{trx('<0/> DVVC: {{deliveryPartner}}', { 0: <TruckIcon className="w-3 h-3 inline" />, deliveryPartner: normalized.deliveryPartner })}</p>}
             </div>
           )}
 
           {/* Address */}
           {normalized.address && (
             <div className="flex items-start gap-1.5">
-              <MapPinIcon className="w-3 h-3 text-gray-400 mt-0.5 flex-shrink-0" />
-              <p className="text-[11px] text-gray-400 leading-snug">{normalized.address}</p>
+              <MapPinIcon className="w-3 h-3 text-muted-foreground mt-0.5 flex-shrink-0" />
+              <p className="text-[11px] text-muted-foreground leading-snug">{normalized.address}</p>
             </div>
           )}
 
           {/* Tracking */}
           {normalized.trackingCode && (
             <div className="flex items-center gap-1.5">
-              <PackageIcon className="w-3 h-3 text-gray-400 flex-shrink-0" />
+              <PackageIcon className="w-3 h-3 text-muted-foreground flex-shrink-0" />
               <span className="text-[11px] text-blue-400 font-mono">{normalized.trackingCode}</span>
             </div>
           )}
 
           {normalized.trackingLink && (
             <div className="flex items-start gap-1.5">
-              <LinkIcon className="w-3 h-3 text-gray-400 flex-shrink-0 mt-0.5" />
+              <LinkIcon className="w-3 h-3 text-muted-foreground flex-shrink-0 mt-0.5" />
               <p className="text-[11px] text-blue-400 break-word">{normalized.trackingLink}</p>
             </div>
           )}
 
           {normalized.orderLink && (
             <div className="flex items-start gap-1.5">
-              <FileTextIcon className="w-3 h-3 text-gray-400 flex-shrink-0 mt-0.5" />
+              <FileTextIcon className="w-3 h-3 text-muted-foreground flex-shrink-0 mt-0.5" />
               <p className="text-[11px] text-blue-400 break-word">{normalized.orderLink}</p>
             </div>
           )}
@@ -973,8 +986,8 @@ function OrderCard({ o }: { o: any }) {
           {/* Note */}
           {normalized.note && (
             <div className="flex items-start gap-1.5">
-              <EditIcon className="w-3 h-3 text-gray-400 flex-shrink-0 mt-0.5" />
-              <p className="text-[11px] text-gray-400 italic leading-snug">{normalized.note}</p>
+              <EditIcon className="w-3 h-3 text-muted-foreground flex-shrink-0 mt-0.5" />
+              <p className="text-[11px] text-muted-foreground italic leading-snug">{normalized.note}</p>
             </div>
           )}
 
@@ -1001,24 +1014,24 @@ function ProductCard({ p }: { p: any }) {
   const code  = normalized.code;
 
   return (
-    <div className="bg-gray-700/50 rounded-lg px-2.5 py-2 flex items-center gap-2.5 border border-gray-600/30">
+    <div className="bg-muted/50 rounded-lg px-2.5 py-2 flex items-center gap-2.5 border border-input/30">
       {/* Image or fallback */}
-      <div className="w-10 h-10 rounded-lg bg-gray-600 flex items-center justify-center flex-shrink-0 overflow-hidden border border-gray-600/40">
+      <div className="w-10 h-10 rounded-lg bg-accent flex items-center justify-center flex-shrink-0 overflow-hidden border border-input/40">
         {img
           ? <img src={img} alt={name} className="w-full h-full object-cover"
               onError={e => { (e.target as HTMLImageElement).style.display = 'none'; (e.target as HTMLImageElement).parentElement!.textContent = 'SP'; }} />
           : <PackageIcon className="w-5 h-5" />}
       </div>
       <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium text-white leading-snug truncate" title={name}>{name}</p>
+        <p className="text-xs font-medium text-foreground leading-snug truncate" title={name}>{name}</p>
         <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-          {code && <span className="text-[10px] text-gray-400">{code}</span>}
+          {code && <span className="text-[10px] text-muted-foreground">{code}</span>}
           {price != null && (
-            <span className="text-[11px] text-blue-300 font-medium">{Number(price).toLocaleString('vi-VN')}đ</span>
+            <span className="text-[11px] text-blue-300 font-medium">{trx('{{v1}}đ', { v1: Number(price).toLocaleString(appLocale()) })}</span>
           )}
           {stock != null && (
             <span className={`text-[10px] ${Number(stock) > 0 ? 'text-green-500' : 'text-red-400'}`}>
-              kho: {stock}
+              {trx('kho: {{stock}}', { stock })}
             </span>
           )}
         </div>
@@ -1030,25 +1043,25 @@ function ProductCard({ p }: { p: any }) {
 // ─── Result Formatter ─────────────────────────────────────────────────────────
 
 function formatResult(_action: string, data: any): React.ReactNode {
-  if (!data) return <span className="text-gray-400 text-xs">Không có kết quả</span>;
+  if (!data) return <span className="text-muted-foreground text-xs">{tr('Không có kết quả')}</span>;
 
   // Customers
   if (data.customers !== undefined) {
     const customers: any[] = data.customers || [];
-    return <span className="text-yellow-400 text-xs"><AlertIcon className="w-3 h-3 inline" /> Khong tim thay khach hang</span>;
+    if (!customers.length) return <span className="text-yellow-400 text-xs">{trx('<0/> Không tìm thấy khách hàng', { 0: <AlertIcon className="w-3 h-3 inline" /> })}</span>;
     return (
       <div className="space-y-1.5">
         {customers.map((c: any, i: number) => {
           const customer = normalizeCustomerForDisplay(c);
           return (
-            <div key={i} className="bg-gray-700/50 rounded-lg px-3 py-2 border border-gray-600/30">
-              <p className="text-xs font-medium text-white">{customer.name}</p>
-              <p className="text-[11px] text-gray-400">{compactJoin([customer.phone, customer.email], ' · ') || '-'}</p>
-              <p className="text-[10px] text-gray-400">
-                ID: {customer.id || '-'} · Đơn: {customer.orderCount ?? '-'}
-                {customer.purchasedAmount > 0 ? ` · Mua: ${customer.purchasedAmount.toLocaleString('vi-VN')}đ` : ''}
+            <div key={i} className="bg-muted/50 rounded-lg px-3 py-2 border border-input/30">
+              <p className="text-xs font-medium text-foreground">{customer.name}</p>
+              <p className="text-[11px] text-muted-foreground">{compactJoin([customer.phone, customer.email], ' · ') || '-'}</p>
+              <p className="text-[10px] text-muted-foreground">
+                {trx('ID: {{v1}} · Đơn: {{v2}}', { v1: customer.id || '-', v2: customer.orderCount ?? '-' })}
+                {customer.purchasedAmount > 0 ? tr(' · Mua: {{v1}}đ', { v1: customer.purchasedAmount.toLocaleString(appLocale()) }) : ''}
               </p>
-              {customer.address && <p className="text-[10px] text-gray-400 mt-1 leading-snug"><MapPinIcon className="w-3 h-3 inline" /> {customer.address}</p>}
+              {customer.address && <p className="text-[10px] text-muted-foreground mt-1 leading-snug"><MapPinIcon className="w-3 h-3 inline" /> {customer.address}</p>}
             </div>
           );
         })}
@@ -1056,23 +1069,23 @@ function formatResult(_action: string, data: any): React.ReactNode {
     );
   }
 
-  // Orders - dùng OrderCard expandable
+  // Orders - uses an expandable OrderCard
   if (data.orders !== undefined || data.order !== undefined) {
     const orders: any[] = firstNonEmptyArray(data.orders, data.data?.orders, data.result?.orders, data.response?.orders);
     const normalizedOrders = orders.length > 0 ? orders : (data.order ? [data.order] : []);
-    if (!normalizedOrders.length) return <span className="text-yellow-400 text-xs"><AlertIcon className="w-3 h-3 inline" /> Khong tim thay don hang</span>;
+    if (!normalizedOrders.length) return <span className="text-yellow-400 text-xs">{trx('<0/> Không tìm thấy đơn hàng', { 0: <AlertIcon className="w-3 h-3 inline" /> })}</span>;
     return (
       <div className="space-y-1.5">
-        <p className="text-[10px] text-gray-400">Nhấn vào đơn để xem chi tiết ↓</p>
+        <p className="text-[10px] text-muted-foreground">{tr('Nhấn vào đơn để xem chi tiết ↓')}</p>
         {normalizedOrders.map((o: any, i: number) => <OrderCard key={i} o={o} />)}
       </div>
     );
   }
 
-  // Products - dùng ProductCard có ảnh
+  // Products - uses a ProductCard with an image
   if (data.products !== undefined) {
     const products: any[] = data.products || [];
-    if (!products.length) return <span className="text-yellow-400 text-xs"><AlertIcon className="w-3 h-3 inline" /> Khong tim thay san pham</span>;
+    if (!products.length) return <span className="text-yellow-400 text-xs">{trx('<0/> Không tìm thấy sản phẩm', { 0: <AlertIcon className="w-3 h-3 inline" /> })}</span>;
     return (
       <div className="space-y-1.5">
         {products.map((p: any, i: number) => <ProductCard key={i} p={p} />)}
@@ -1083,18 +1096,18 @@ function formatResult(_action: string, data: any): React.ReactNode {
   // Provinces / Districts / Wards
   if (data.provinces !== undefined || data.districts !== undefined || data.wards !== undefined) {
     const rows: any[] = data.provinces || data.districts || data.wards || [];
-    if (!rows.length) return <span className="text-yellow-400 text-xs"><AlertIcon className="w-3 h-3 inline" /> Khong co du lieu dia chi</span>;
+    if (!rows.length) return <span className="text-yellow-400 text-xs">{trx('<0/> Không có dữ liệu địa chỉ', { 0: <AlertIcon className="w-3 h-3 inline" /> })}</span>;
     return (
       <div className="space-y-1.5">
         {rows.slice(0, 12).map((row: any, i: number) => (
-          <div key={i} className="bg-gray-700/50 rounded-lg px-3 py-2 border border-gray-600/30">
-            <p className="text-xs font-medium text-white">{row.ProvinceName || row.DistrictName || row.WardName || row.name || '-'}</p>
-            <p className="text-[11px] text-gray-400 font-mono">
-              ID: {row.ProvinceID || row.DistrictID || row.WardCode || row.id || '-'}
+          <div key={i} className="bg-muted/50 rounded-lg px-3 py-2 border border-input/30">
+            <p className="text-xs font-medium text-foreground">{row.ProvinceName || row.DistrictName || row.WardName || row.name || '-'}</p>
+            <p className="text-[11px] text-muted-foreground font-mono">
+              ID: {row.ProvinceID || row.DistrictID || row.WardCode || row._id || row.id || '-'}
             </p>
           </div>
         ))}
-        {rows.length > 12 && <p className="text-xs text-gray-400 text-center">+{rows.length - 12} mục khác</p>}
+        {rows.length > 12 && <p className="text-xs text-muted-foreground text-center">{trx('+{{v1}} mục khác', { v1: rows.length - 12 })}</p>}
       </div>
     );
   }
@@ -1102,13 +1115,13 @@ function formatResult(_action: string, data: any): React.ReactNode {
   // Services
   if (data.services !== undefined) {
     const services: any[] = data.services || [];
-    if (!services.length) return <span className="text-yellow-400 text-xs"><AlertIcon className="w-3 h-3 inline" /> Khong co dich vu phu hop</span>;
+    if (!services.length) return <span className="text-yellow-400 text-xs">{trx('<0/> Không có dịch vụ phù hợp', { 0: <AlertIcon className="w-3 h-3 inline" /> })}</span>;
     return (
       <div className="space-y-1.5">
         {services.map((svc: any, i: number) => (
-          <div key={i} className="bg-gray-700/50 rounded-lg px-3 py-2 border border-gray-600/30">
-            <p className="text-xs font-medium text-white">{svc.short_name || svc.name || `Service #${svc.service_id || i + 1}`}</p>
-            <p className="text-[11px] text-gray-400 font-mono">
+          <div key={i} className="bg-muted/50 rounded-lg px-3 py-2 border border-input/30">
+            <p className="text-xs font-medium text-foreground">{svc.short_name || svc.name || tr('Service #{{v1}}', { v1: svc.service_id || i + 1 })}</p>
+            <p className="text-[11px] text-muted-foreground font-mono">
               service_id: {svc.service_id ?? '-'} · service_type_id: {svc.service_type_id ?? '-'}
             </p>
           </div>
@@ -1121,10 +1134,10 @@ function formatResult(_action: string, data: any): React.ReactNode {
   if (data.tracking !== undefined) {
     const t = data.tracking || {};
     return (
-      <div className="bg-gray-700/60 rounded-lg px-3 py-2 space-y-1">
-        <p className="text-sm font-medium text-white">Mã: {t.order_code || t.label || data.orderCode || data.trackingCode || '-'}</p>
+      <div className="bg-muted/60 rounded-lg px-3 py-2 space-y-1">
+        <p className="text-sm font-medium text-foreground">{trx('Mã: {{v1}}', { v1: t.order_code || t.label || data.orderCode || data.trackingCode || '-' })}</p>
         <p className="text-xs text-blue-300">{data.status || t.status || t.status_text || '-'}</p>
-        {(t.updated_date || data.updatedDate) && <p className="text-[11px] text-gray-400">Cập nhật: {t.updated_date || data.updatedDate}</p>}
+        {(t.updated_date || data.updatedDate) && <p className="text-[11px] text-muted-foreground">{trx('Cập nhật: {{v1}}', { v1: t.updated_date || data.updatedDate })}</p>}
       </div>
     );
   }
@@ -1132,18 +1145,18 @@ function formatResult(_action: string, data: any): React.ReactNode {
   // Transactions
   if (data.transactions !== undefined) {
     const txs: any[] = data.transactions || [];
-    if (!txs.length) return <span className="text-yellow-400 text-xs"><AlertIcon className="w-3 h-3 inline" /> Khong co giao dich</span>;
+    if (!txs.length) return <span className="text-yellow-400 text-xs">{trx('<0/> Không có giao dịch', { 0: <AlertIcon className="w-3 h-3 inline" /> })}</span>;
     return (
       <div className="space-y-1.5">
         {txs.slice(0, 5).map((tx: any, i: number) => (
-          <div key={i} className="bg-gray-700/60 rounded-lg px-3 py-2">
+          <div key={i} className="bg-muted/60 rounded-lg px-3 py-2">
             <div className="flex justify-between">
-              <span className="text-xs text-gray-400">{tx.when || tx.transactionDate || tx.created_at || '-'}</span>
+              <span className="text-xs text-muted-foreground">{tx.when || tx.transactionDate || tx.created_at || '-'}</span>
               <span className={`text-xs font-medium ${(tx.in || tx.amount || 0) > 0 ? 'text-green-400' : 'text-red-400'}`}>
-                +{(tx.in || tx.amount || 0).toLocaleString('vi-VN')}đ
+                {trx('+{{v1}}đ', { v1: (tx.in || tx.amount || 0).toLocaleString(appLocale()) })}
               </span>
             </div>
-            <p className="text-[11px] text-gray-300 truncate">{tx.description || tx.memo || tx.content || '-'}</p>
+            <p className="text-[11px] text-foreground/80 truncate">{tx.description || tx.memo || tx.content || '-'}</p>
           </div>
         ))}
       </div>
@@ -1154,9 +1167,9 @@ function formatResult(_action: string, data: any): React.ReactNode {
   if (data.fee !== undefined) {
     const f = data.fee;
     return (
-      <div className="bg-gray-700/60 rounded-lg px-3 py-2 space-y-1">
-        <p className="text-sm font-medium text-white">Phí dự kiến: {(f.total || f.fee || f.service_fee || 0).toLocaleString('vi-VN')}đ</p>
-        {f.insurance_fee !== undefined && <p className="text-xs text-gray-400">Bảo hiểm: {f.insurance_fee.toLocaleString('vi-VN')}đ</p>}
+      <div className="bg-muted/60 rounded-lg px-3 py-2 space-y-1">
+        <p className="text-sm font-medium text-foreground">{trx('Phí dự kiến: {{v1}}đ', { v1: (f.total || f.fee || f.service_fee || 0).toLocaleString(appLocale()) })}</p>
+        {f.insurance_fee !== undefined && <p className="text-xs text-muted-foreground">{trx('Bảo hiểm: {{v1}}đ', { v1: f.insurance_fee.toLocaleString(appLocale()) })}</p>}
       </div>
     );
   }
@@ -1166,8 +1179,8 @@ function formatResult(_action: string, data: any): React.ReactNode {
     const o = data.order;
     return (
       <div className="bg-green-900/30 border border-green-700/40 rounded-lg px-3 py-2">
-        <p className="text-sm font-medium text-green-300"><CheckIcon className="w-4 h-4 inline" /> Tao don thanh cong!</p>
-        <p className="text-xs text-green-400">Mã đơn: {o.code || o.id || o.orderId || '-'}</p>
+        <p className="text-sm font-medium text-green-300">{trx('<0/> Tạo đơn thành công!', { 0: <CheckIcon className="w-4 h-4 inline" /> })}</p>
+        <p className="text-xs text-green-400">{trx('Mã đơn: {{v1}}', { v1: o.code || o.id || o.orderId || '-' })}</p>
       </div>
     );
   }
@@ -1175,8 +1188,8 @@ function formatResult(_action: string, data: any): React.ReactNode {
   // Fallback
   return (
     <details className="text-xs">
-      <summary className="text-gray-400 cursor-pointer hover:text-gray-200">Xem dữ liệu thô</summary>
-      <pre className="bg-gray-900 rounded p-2 mt-1 overflow-x-auto text-green-300 text-[10px] max-h-40">{JSON.stringify(data, null, 2)}</pre>
+      <summary className="text-muted-foreground cursor-pointer hover:text-foreground">{tr('Xem dữ liệu thô')}</summary>
+      <pre className="bg-card rounded p-2 mt-1 overflow-x-auto text-green-300 text-[10px] max-h-40">{JSON.stringify(data, null, 2)}</pre>
     </details>
   );
 }
@@ -1271,7 +1284,7 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
   }, [selectedIntegration]);
 
   const executeStrict = useCallback(async (action: string, actionParams: Record<string, any>, fallbackMessage: string) => {
-    if (!selectedIntegration) throw new Error('Chua chon tich hop');
+    if (!selectedIntegration) throw new Error(tr('Chưa chọn tích hợp'));
 
     const res = DEV_MODE
       ? await fakeExecute(selectedIntegration.id, action, actionParams)
@@ -1321,7 +1334,7 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
         actionToExecute = 'getProducts';
       }
 
-      const res = await executeStrict(actionToExecute, cleanParams, 'Thao tac that bai');
+      const res = await executeStrict(actionToExecute, cleanParams, tr('Thao tác thất bại'));
       if (DEV_DEBUG) {
         console.log('[IntegrationQuickPanel] execute success data:', res?.data);
       }
@@ -1333,7 +1346,7 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
           : null,
       );
     } catch (e: any) {
-      const message = e?.message || 'Loi khong xac dinh';
+      const message = e?.message || tr('Lỗi không xác định');
       const debugBlock = DEV_DEBUG && selectedIntegration && selectedAction
         ? buildDebugBlock(selectedAction.action, params)
         : '';
@@ -1365,25 +1378,25 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
   const showSidebar = !selectedAction;
 
   return (
-    <div className="h-full flex flex-col bg-gray-800 border-l border-gray-700 overflow-hidden" style={{ width: '20.625rem' }}>
+    <div className="h-full flex flex-col bg-card border-l border-border overflow-hidden" style={{ width: '20.625rem' }}>
         {/* ── Header ──────────────────────────────────────────── */}
-        <div className="flex items-center justify-between px-4 py-2.5 border-b border-gray-700/60 flex-shrink-0 bg-gray-850">
+        <div className="flex items-center justify-between px-4 py-2.5 border-b border-border/60 flex-shrink-0 bg-card">
           <div className="flex items-center gap-3">
             <PluginIcon className="w-5 h-5" />
             <div>
-              <p className="text-sm font-semibold text-white">Tích hợp nhanh</p>
-              <p className="text-[11px] text-gray-400">
-                {contextName ? <>Hội thoại: <span className="text-blue-400">{contextName}</span></> : 'Tra cứu đơn, sản phẩm, vận chuyển...'}
+              <p className="text-sm font-semibold text-foreground">{tr('Tích hợp nhanh')}</p>
+              <p className="text-[11px] text-muted-foreground">
+                {contextName ? <>{trx('Hội thoại: <0>{{contextName}}</0>', { 0: <span className="text-blue-400" />, contextName })}</> : tr('Tra cứu đơn, sản phẩm, vận chuyển...')}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2">
             <button
               onClick={goToIntegrationPage}
-              className="text-[11px] px-3 py-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-300 hover:text-blue-400 transition-colors border border-gray-600"
-              title="Mở trang cấu hình Tích hợp"
+              className="text-[11px] px-3 py-1.5 rounded-lg bg-muted hover:bg-accent text-foreground/80 hover:text-blue-400 transition-colors border border-input"
+              title={tr('Mở trang cấu hình Tích hợp')}
             ><SettingsIcon className="w-4 h-4 inline" /></button>
-            <button onClick={onClose} className="text-gray-400 hover:text-blue-400 transition-colors p-1 rounded hover:bg-gray-700">
+            <button onClick={onClose} className="text-muted-foreground hover:text-blue-400 transition-colors p-1 rounded hover:bg-muted">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                 <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
               </svg>
@@ -1398,20 +1411,20 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
           </div>
         ) : !hasConnectedIntegrations ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <div className="w-16 h-16 rounded-2xl bg-gray-800 flex items-center justify-center mb-4"><PluginIcon className="w-8 h-8" /></div>
-            <h3 className="text-base font-semibold text-white mb-2">Chưa có tích hợp nào được kết nối</h3>
-            <p className="text-sm text-gray-400 max-w-sm mb-6 leading-relaxed">
-              Hãy kết nối ít nhất một nền tảng (KiotViet, Haravan, Nhanh, Sepay, GHN…) để sử dụng tính năng tra cứu nhanh tại đây.
+            <div className="w-16 h-16 rounded-2xl bg-card flex items-center justify-center mb-4"><PluginIcon className="w-8 h-8" /></div>
+            <h3 className="text-base font-semibold text-foreground mb-2">{tr('Chưa có tích hợp nào được kết nối')}</h3>
+            <p className="text-sm text-muted-foreground max-w-sm mb-6 leading-relaxed">
+              {tr('Hãy kết nối ít nhất một nền tảng (KiotViet, Haravan, Nhanh, Sepay, GHN…) để sử dụng tính năng tra cứu nhanh tại đây.')}
             </p>
             <button
               onClick={goToIntegrationPage}
               className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium rounded-xl transition-colors"
             >
-              <PluginIcon className="w-4 h-4 inline" /> Đi tới trang tích hợp
+              {trx('<0/> Đi tới trang tích hợp', { 0: <PluginIcon className="w-4 h-4 inline" /> })}
             </button>
             <div className="mt-6 flex flex-wrap gap-2 justify-center">
               {Object.entries(TYPE_META).map(([type, meta]) => (
-                <span key={type} className="flex items-center gap-1 px-2.5 py-1 bg-gray-800 rounded-lg text-xs text-gray-400 border border-gray-700/50">
+                <span key={type} className="flex items-center gap-1 px-2.5 py-1 bg-card rounded-lg text-xs text-muted-foreground border border-border/50">
                   <span className={`w-5 h-5 rounded ${meta.color} flex items-center justify-center text-white-important`}>{meta.icon}</span>
                   {meta.name}
                 </span>
@@ -1419,14 +1432,14 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
             </div>
           </div>
         ) : (
-          /* ── Main layout - sidebar ẩn khi đã chọn action ──── */
+          /* ── Main layout - sidebar hidden once an action is selected ──── */
           <div className="flex-1 flex min-h-0 overflow-hidden">
 
-            {/* Left sidebar - icon-only compact list (ẩn khi đã chọn action) */}
+            {/* Left sidebar - compact icon-only list (hidden once an action is selected) */}
             {showSidebar && (
-              <div className="w-12 flex-shrink-0 border-r border-gray-700/60 bg-gray-900/80 flex flex-col items-center py-2 gap-1">
+              <div className="w-12 flex-shrink-0 border-r border-border/60 bg-card/80 flex flex-col items-center py-2 gap-1">
                 {integrations.map(intg => {
-                  const meta = TYPE_META[intg.type] || { icon: <PluginIcon className="w-4 h-4" />, color: 'bg-gray-600', name: intg.type };
+                  const meta = TYPE_META[intg.type] || { icon: <PluginIcon className="w-4 h-4" />, color: 'bg-accent', name: intg.type };
                   const isActive = selectedIntegration?.id === intg.id;
                   return (
                     <div key={intg.id} className="relative">
@@ -1435,36 +1448,36 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                         title={intg.name}
                         className={`w-9 h-9 rounded-xl flex items-center justify-center transition-all
                           ${isActive
-                            ? `${meta.color} ring-2 ring-blue-400 ring-offset-1 ring-offset-gray-900`
+                            ? `${meta.color} ring-2 ring-blue-400 ring-offset-1 ring-offset-background`
                             : `${meta.color} opacity-60 hover:opacity-100`
                           }`}
                       >
                         {meta.icon}
                       </button>
                       {/* Green connected dot */}
-                      <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-green-500 border-2 border-gray-900 block" />
+                      <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-green-500 border-2 border-border block" />
                     </div>
                   );
                 })}
                 {/* Add integration */}
                 <button
                   onClick={goToIntegrationPage}
-                  title="Thêm tích hợp"
-                  className="mt-auto w-9 h-9 rounded-xl flex items-center justify-center text-gray-400 hover:text-blue-400 hover:bg-gray-800 transition-colors text-lg"
+                  title={tr('Thêm tích hợp')}
+                  className="mt-auto w-9 h-9 rounded-xl flex items-center justify-center text-muted-foreground hover:text-blue-400 hover:bg-card transition-colors text-lg"
                 >
                   +
                 </button>
               </div>
             )}
 
-            {/* Right content - full width khi đã chọn action */}
+            {/* Right content - full width once an action is selected */}
             <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
 
-              {/* ── Action grid (chưa chọn action) ─────────────── */}
+              {/* ── Action grid (no action selected yet) ─────────────── */}
               {selectedIntegration && !selectedAction && (
                 <div className="flex-1 overflow-y-auto p-4">
-                  <p className="text-xs text-gray-400 mb-3">
-                    Chọn thao tác cho <span className="text-white font-medium">{selectedIntegration.name}</span>:
+                  <p className="text-xs text-muted-foreground mb-3">
+                    {trx('Chọn thao tác cho <0>{{name}}</0>:', { 0: <span className="text-foreground font-medium" />, name: selectedIntegration.name })}
                   </p>
                   <div className="grid grid-cols-1 gap-2">
                     {actions.map(act => {
@@ -1476,12 +1489,12 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                         <div key={act.action} className="relative group/act">
                           <button
                             onClick={() => setSelectedAction(act)}
-                            className="w-full flex items-center gap-3 p-3 pr-10 rounded-xl bg-gray-800 hover:bg-gray-750 border border-gray-700/60 hover:border-blue-500/50 transition-all text-left"
+                            className="w-full flex items-center gap-3 p-3 pr-10 rounded-xl bg-card hover:bg-muted border border-border/60 hover:border-blue-500/50 transition-all text-left"
                           >
                             <span className="flex-shrink-0">{ACTION_ICONS[act.action] || <span className="text-xl">{act.icon}</span>}</span>
                             <div className="min-w-0">
-                              <p className="text-sm font-medium text-gray-200 group-hover/act:text-blue-400">{act.label}</p>
-                              <p className="text-[11px] text-gray-400 leading-snug">{act.desc}</p>
+                              <p className="text-sm font-medium text-foreground group-hover/act:text-blue-400">{act.label}</p>
+                              <p className="text-[11px] text-muted-foreground leading-snug">{act.desc}</p>
                             </div>
                           </button>
                           {/* Pin button */}
@@ -1495,11 +1508,11 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                                 setPinPickerKey(pinKey);
                               }
                             }}
-                            title={isPinned ? 'Gỡ ghim khỏi toolbar' : 'Ghim ra thanh toolbar'}
+                            title={isPinned ? tr('Gỡ ghim khỏi toolbar') : tr('Ghim ra thanh toolbar')}
                             className={`absolute top-1/2 -translate-y-1/2 right-2.5 w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-all
                               ${isPinned
                                 ? 'text-yellow-400 bg-yellow-400/10 hover:bg-red-500/15 hover:text-red-400'
-                                : 'text-gray-400 hover:text-yellow-400 hover:bg-yellow-400/10 opacity-0 group-hover/act:opacity-100'}`}
+                                : 'text-muted-foreground hover:text-yellow-400 hover:bg-yellow-400/10 opacity-0 group-hover/act:opacity-100'}`}
                           >
                             {isPinned ? <PinIcon className="w-4 h-4" /> : <MapPinIcon className="w-4 h-4" />}
                           </button>
@@ -1525,7 +1538,7 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                     })}
                   </div>
                   {!actions.length && (
-                    <p className="text-sm text-gray-400 text-center py-10">Chưa có thao tác nào cho {selectedIntegration.name}</p>
+                    <p className="text-sm text-muted-foreground text-center py-10">{trx('Chưa có thao tác nào cho {{name}}', { name: selectedIntegration.name })}</p>
                   )}
                 </div>
               )}
@@ -1538,10 +1551,10 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                   integrationName={selectedIntegration.name}
                   onBack={handleBackToActions}
                   onExecuteSearch={async (action, searchParams) => {
-                    return executeStrict(action, searchParams, 'Tra cuu san pham that bai');
+                    return executeStrict(action, searchParams, tr('Tra cứu sản phẩm thất bại'));
                   }}
                   onSubmitOrder={async (orderData) => {
-                    return executeStrict('createOrder', orderData, 'Tao don that bai');
+                    return executeStrict('createOrder', orderData, tr('Tạo đơn thất bại'));
                   }}
                   contextPhone={contextPhone}
                   contextName={contextName}
@@ -1554,14 +1567,14 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                   {/* Back + action header */}
                   <div className="flex items-center gap-2">
                     <button onClick={handleBackToActions}
-                      className="text-gray-400 hover:text-white transition-colors p-1 rounded hover:bg-gray-800">
+                      className="text-muted-foreground hover:text-foreground transition-colors p-1 rounded hover:bg-card">
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                         <polyline points="15 18 9 12 15 6"/>
                       </svg>
                     </button>
                     <div className="min-w-0 flex-1">
-                      <span className="text-base font-semibold text-white flex items-center gap-1.5">{ACTION_ICONS[selectedAction.action] || <span className="text-base">{selectedAction.icon}</span>} {selectedAction.label}</span>
-                      <span className="text-[10px] text-gray-400 ml-2">({selectedIntegration.name})</span>
+                      <span className="text-base font-semibold text-foreground flex items-center gap-1.5">{ACTION_ICONS[selectedAction.action] || <span className="text-base">{selectedAction.icon}</span>} {selectedAction.label}</span>
+                      <span className="text-[10px] text-muted-foreground ml-2">({selectedIntegration.name})</span>
                     </div>
                     {/* Pin button in detail view */}
                     <div className="relative flex-shrink-0">
@@ -1581,9 +1594,9 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                                   setPinPickerKey(detailPinKey);
                                 }
                               }}
-                              title={isPinned ? 'Gỡ ghim khỏi toolbar' : 'Ghim tính năng này ra thanh toolbar'}
+                              title={isPinned ? tr('Gỡ ghim khỏi toolbar') : tr('Ghim tính năng này ra thanh toolbar')}
                               className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-colors
-                                ${isPinned ? 'text-yellow-400 bg-yellow-400/10 hover:bg-red-500/15 hover:text-red-400' : 'text-gray-400 hover:text-yellow-400 hover:bg-yellow-400/10'}`}
+                                ${isPinned ? 'text-yellow-400 bg-yellow-400/10 hover:bg-red-500/15 hover:text-red-400' : 'text-muted-foreground hover:text-yellow-400 hover:bg-yellow-400/10'}`}
                             >
                               {isPinned ? <PinIcon className="w-4 h-4" /> : <MapPinIcon className="w-4 h-4" />}
                             </button>
@@ -1613,15 +1626,15 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                   <div className="space-y-3">
                     {selectedAction.fields.map(field => (
                       <div key={field.key}>
-                        <label className="block text-xs text-gray-400 mb-1.5 font-medium">
+                        <label className="block text-xs text-muted-foreground mb-1.5 font-medium">
                           {field.label}
-                          {field.optional && <span className="text-gray-400 font-normal ml-1">(tùy chọn)</span>}
+                          {field.optional && <span className="text-muted-foreground font-normal ml-1">{tr('(tùy chọn)')}</span>}
                         </label>
                         {field.type === 'select' ? (
                           <select
                             value={params[field.key] || ''}
                             onChange={e => setParams(p => ({ ...p, [field.key]: e.target.value }))}
-                            className="w-full bg-gray-800 border border-gray-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-blue-500 transition-colors"
+                            className="w-full bg-card border border-border rounded-xl px-3 py-2 text-sm text-foreground focus:outline-none focus:border-blue-500 transition-colors"
                           >
                             {field.options?.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
                           </select>
@@ -1632,7 +1645,7 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                             onChange={e => setParams(p => ({ ...p, [field.key]: e.target.value }))}
                             placeholder={field.placeholder}
                             onKeyDown={e => { if (e.key === 'Enter') handleExecute(); }}
-                            className="w-full bg-gray-800 border border-gray-700 rounded-xl px-3 py-2 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-blue-500 transition-colors"
+                            className="w-full bg-card border border-border rounded-xl px-3 py-2 text-sm text-foreground placeholder-subtle-foreground focus:outline-none focus:border-blue-500 transition-colors"
                             autoFocus={selectedAction.fields.indexOf(field) === 0}
                           />
                         )}
@@ -1645,10 +1658,9 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                     className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-semibold rounded-xl transition-colors">
                     {executing ? (
                       <span className="flex items-center justify-center gap-2">
-                        <Spinner size={4} />
-                        Đang thực hiện...
+                        {trx('<0/>Đang thực hiện...', { 0: <Spinner size={4} /> })}
                       </span>
-                    ) : <span className="flex items-center gap-1.5">{ACTION_ICONS[selectedAction.action] || <span className="text-base">{selectedAction.icon}</span>} Thuc hien</span>}
+                    ) : <span className="flex items-center gap-1.5">{ACTION_ICONS[selectedAction.action] || <span className="text-base">{selectedAction.icon}</span>} {tr('Thực hiện')}</span>}
                   </button>
 
                   {/* Error */}
@@ -1661,27 +1673,26 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
                   {/* Result */}
                   {result !== null && !error && (
                     <div>
-                      <p className="text-xs text-gray-400 mb-2 font-medium"><ChartIcon className="w-4 h-4 inline" /> Ket qua:</p>
+                      <p className="text-xs text-muted-foreground mb-2 font-medium">{trx('<0/> Kết quả:', { 0: <ChartIcon className="w-4 h-4 inline" /> })}</p>
                       {formatResult(selectedAction.action, result)}
                       {resultMeta && PAGED_ACTIONS.has(executedAction || selectedAction.action) && (
-                        <div className="mt-3 flex items-center justify-between gap-2 text-[11px] text-gray-400">
+                        <div className="mt-3 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                           <button
                             onClick={() => handlePageChange(resultMeta.page - 1)}
                             disabled={executing || resultMeta.page <= 1}
-                            className="px-3 py-1.5 rounded-lg bg-gray-800 border border-gray-700 disabled:opacity-40 hover:border-blue-500/40"
+                            className="px-3 py-1.5 rounded-lg bg-card border border-border disabled:opacity-40 hover:border-blue-500/40"
                           >
-                            ← Trang trước
+                            {tr('← Trang trước')}
                           </button>
                           <span>
-                            Trang {resultMeta.page}
-                            {typeof resultMeta.total === 'number' ? ` · Tổng ~ ${resultMeta.total}` : ''}
+                            {trx('Trang {{page}}{{v1}}', { page: resultMeta.page, v1: typeof resultMeta.total === 'number' ? tr(' · Tổng ~ {{total}}', { total: resultMeta.total }) : '' })}
                           </span>
                           <button
                             onClick={() => handlePageChange(resultMeta.page + 1)}
                             disabled={executing || !resultMeta.hasNext}
-                            className="px-3 py-1.5 rounded-lg bg-gray-800 border border-gray-700 disabled:opacity-40 hover:border-blue-500/40"
+                            className="px-3 py-1.5 rounded-lg bg-card border border-border disabled:opacity-40 hover:border-blue-500/40"
                           >
-                            Trang sau →
+                            {tr('Trang sau →')}
                           </button>
                         </div>
                       )}
@@ -1692,7 +1703,7 @@ export default function IntegrationQuickPanel({ onClose, contextPhone, contextNa
 
               {!selectedIntegration && (
                 <div className="flex-1 flex items-center justify-center">
-                  <p className="text-sm text-gray-400">← Chọn một tích hợp</p>
+                  <p className="text-sm text-muted-foreground">{tr('← Chọn một tích hợp')}</p>
                 </div>
               )}
             </div>

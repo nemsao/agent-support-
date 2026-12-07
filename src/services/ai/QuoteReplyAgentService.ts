@@ -1,11 +1,11 @@
 import { randomUUID } from 'crypto';
 import DatabaseService from '../database/DatabaseService';
 import EventBroadcaster from '../event/EventBroadcaster';
-import WorkspaceManager from '../../utils/WorkspaceManager';
+import WorkspaceManager from '../../utils/app/WorkspaceManager';
 import Logger from '../../utils/Logger';
 import ChatZaloTrackingService, { type TrackingDb } from './ChatZaloTrackingService';
 import ChatWorkflowAgentService from './ChatWorkflowAgentService';
-import { parseStructuredResponse } from '../../utils/aiUtils';
+import { parseStructuredResponse } from '../../shared/ai/aiUtils';
 
 /** Main-process event consumer. Receiving and processing never depend on a mounted panel. */
 export default class QuoteReplyAgentService {

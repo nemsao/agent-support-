@@ -6,35 +6,103 @@
 // Protocol
 // --------
 // Request  (Python -> bridge): one JSON object per line:
-//     {"id": <int>, "method": "<name>", "params": {...}}
+//
+//	{"id": <int>, "method": "<name>", "params": {...}}
 //
 // Response (bridge -> Python): one JSON object per line:
-//     {"id": <int>, "ok": true,  "data": {...}}
-//     {"id": <int>, "ok": false, "error": "..."}
+//
+//	{"id": <int>, "ok": true,  "data": {...}}
+//	{"id": <int>, "ok": false, "error": "..."}
 //
 // Async event (bridge -> Python): one JSON object per line, no id:
-//     {"event": {"type": "<name>", "data": {...}, "timestamp": <ms>}}
 //
-// Methods: newClient, connect, connectE2EE, isConnected, disconnect,
+//	{"event": {"type": "<name>", "data": {...}, "timestamp": <ms>}}
+//
+// Methods: hello, newClient, connect, connectE2EE, isConnected, disconnect,
 // sendMessage, sendReaction, sendE2EEMessage, sendE2EEReaction,
-// sendImage, sendFile, sendE2EESticker, sendE2EEAudio, sendE2EEVideo, sendE2EEDocument.
+// sendImage, sendFile, sendE2EESticker, sendE2EEAudio, sendE2EEVideo, sendE2EEDocument,
+// getUserInfo.
+//
+// DEPLAO_ADAPTER: the credential login wizard is not served here. It needs a
+// newer mautrix/meta than fbchat-v2 pins and runs in the separate
+// fbchat-login-bridge (./login), which only returns session cookies.
 //
 // Build:
-//     go mod tidy
-//     go build -ldflags="-s -w" -o ../build/fbchat-bridge-e2ee.exe .
+//
+//	go mod tidy
+//	go build -ldflags="-s -w" -o ../build/fbchat-bridge-e2ee.exe .
 package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"fbchat-bridge-e2ee/bridge"
 )
+
+var (
+	// bridgeVersion is set via -ldflags "-X main.bridgeVersion=..."
+	// Default fallback for local builds without build script.
+	bridgeVersion = "2.3.3-dev"
+)
+
+const (
+	protocolVersion      = 2
+	maxDecodedMediaBytes = 25 * 1024 * 1024 // 25 MiB
+	// fbchat-v2 2.3.2: hard cap for a single JSON-RPC request line.
+	maxRPCRequestBytes = 150 * 1024 * 1024
+)
+
+// DEPLAO_ADAPTER: localPath media transport — Electron-only adapter.
+// Upstream expects base64 `data` in JSON-RPC. Electron passes `localPath`
+// (filesystem path) to avoid copying large buffers across IPC.
+// This adapter reads the file, validates it, then passes bytes to bridge/.
+// See: docs/fbchat-v2.3.5-vendor-manifest.json
+func readAndValidateLocalPath(localPath string, label string) ([]byte, error) {
+	if localPath == "" {
+		return nil, fmt.Errorf("%s: localPath is empty", label)
+	}
+
+	// Reject directory, FIFO, symlink-to-directory, etc.
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot stat file: %w", label, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%s: path is a directory, not a file", label)
+	}
+	if info.Mode()&os.ModeNamedPipe != 0 || info.Mode()&os.ModeSocket != 0 {
+		return nil, fmt.Errorf("%s: path is not a regular file (pipe/socket)", label)
+	}
+
+	// Reject files exceeding media limit
+	if info.Size() > int64(maxDecodedMediaBytes) {
+		return nil, fmt.Errorf("%s: file too large (%d bytes > %d limit)", label, info.Size(), maxDecodedMediaBytes)
+	}
+
+	// Reject paths with null bytes or obviously malicious patterns
+	cleaned := filepath.Clean(localPath)
+	if strings.ContainsAny(cleaned, "\x00") {
+		return nil, fmt.Errorf("%s: invalid path (null byte)", label)
+	}
+
+	data, err := os.ReadFile(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("%s: read failed: %w", label, err)
+	}
+	return data, nil
+}
 
 type request struct {
 	ID     uint64          `json:"id"`
@@ -85,8 +153,31 @@ func pumpEvents(c *bridge.Client) {
 }
 
 func handle(req *request) {
+	// DEPLAO_ADAPTER: conversation and people actions (deplao_rpc.go).
+	if handleDeplaoRequest(req) {
+		return
+	}
 	switch req.Method {
+	case "hello":
+		ok(req.ID, map[string]interface{}{
+			"protocolVersion": protocolVersion,
+			"bridgeVersion":   bridgeVersion,
+			"capabilities": append([]string{
+				"connectE2EE", "sendMessage", "sendReaction", "sendImage", "sendFile",
+				"sendE2EEMessage", "sendE2EEReaction", "sendE2EESticker", "sendE2EEImage",
+				"sendE2EEVideo", "sendE2EEAudio", "sendE2EEDocument", "downloadE2EEAttachment",
+				"mediaLocalPath", "sendTypingIndicator", "sendE2EETyping", "markRead",
+				"editMessage", "unsendMessage", "editE2EEMessage", "unsendE2EEMessage", "syncHistory", "fetchMessages", "getUserInfo",
+				"createGroup",
+			}, deplaoCapabilities...),
+			"maxDecodedMediaBytes": maxDecodedMediaBytes,
+		})
+
 	case "newClient":
+		// DEPLAO_ADAPTER: deviceData transport — Electron passes device state
+		// as a JSON string via secureStorage instead of file I/O.
+		// Upstream uses DevicePath (file); Electron uses DeviceData (string).
+		// See: docs/fbchat-v2.3.5-vendor-manifest.json
 		if client != nil {
 			fail(req.ID, fmt.Errorf("client already created"))
 			return
@@ -103,21 +194,85 @@ func handle(req *request) {
 		}
 		client = c
 		go pumpEvents(client)
-		ok(req.ID, map[string]interface{}{"ready": true})
+		initialDeviceData := ""
+		if !cfg.E2EEMemoryOnly && cfg.DeviceData == "" && cfg.DevicePath == "" {
+			initialDeviceData, err = client.DeviceStore.GetDeviceData()
+			if err != nil {
+				client.Disconnect()
+				client = nil
+				fail(req.ID, fmt.Errorf("serialize initial device state: %w", err))
+				return
+			}
+		}
+		ok(req.ID, map[string]interface{}{"ready": true, "deviceData": initialDeviceData})
 
 	case "connect":
 		if client == nil {
 			fail(req.ID, fmt.Errorf("client not initialised"))
 			return
 		}
-		user, _, err := client.Connect()
+		user, initialData, err := client.Connect()
 		if err != nil {
 			fail(req.ID, err)
 			return
 		}
 		ok(req.ID, map[string]interface{}{
-			"user": user,
+			"user":        user,
+			"initialData": initialData,
 		})
+
+	case "syncHistory":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		initialData, err := client.SyncHistory()
+		if err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, initialData)
+
+	case "fetchMessages":
+		// DEPLAO_ADAPTER: one page of a thread's history (bridge/history.go).
+		// The answer arrives asynchronously on the LightSpeed socket, so the wait
+		// runs in a goroutine: requests are served one at a time and a blocking
+		// wait would hold up sends.
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var params struct {
+			ThreadID          string `json:"threadId"`
+			BeforeTimestampMs int64  `json:"beforeTimestampMs"`
+			BeforeMessageID   string `json:"beforeMessageId"`
+			TimeoutMs         int64  `json:"timeoutMs"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		threadID, err := strconv.ParseInt(strings.TrimSpace(strings.SplitN(params.ThreadID, "@", 2)[0]), 10, 64)
+		if err != nil || threadID == 0 {
+			fail(req.ID, fmt.Errorf("invalid threadId %q", params.ThreadID))
+			return
+		}
+		current, reqID := client, req.ID
+		timeout := time.Duration(params.TimeoutMs) * time.Millisecond
+		go func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					fmt.Fprintf(os.Stderr, "panic in fetchMessages: %v\n%s\n", recovered, debug.Stack())
+					fail(reqID, fmt.Errorf("internal bridge error in fetchMessages: %v", recovered))
+				}
+			}()
+			page, err := current.FetchThreadHistory(context.Background(), threadID, params.BeforeTimestampMs, params.BeforeMessageID, timeout)
+			if err != nil {
+				fail(reqID, err)
+				return
+			}
+			ok(reqID, page)
+		}()
 
 	case "connectE2EE":
 		if client == nil {
@@ -178,6 +333,7 @@ func handle(req *request) {
 		ok(req.ID, map[string]interface{}{})
 
 	case "sendImage":
+		// DEPLAO_ADAPTER: localPath media transport (see readAndValidateLocalPath)
 		if client == nil {
 			fail(req.ID, fmt.Errorf("client not initialised"))
 			return
@@ -191,9 +347,9 @@ func handle(req *request) {
 			fail(req.ID, err)
 			return
 		}
-		imgData, err := os.ReadFile(imgP.ImagePath)
+		imgData, err := readAndValidateLocalPath(imgP.ImagePath, "sendImage")
 		if err != nil {
-			fail(req.ID, fmt.Errorf("failed to read image file: %w", err))
+			fail(req.ID, err)
 			return
 		}
 		res, err := client.SendImage(&bridge.SendImageOptions{
@@ -209,6 +365,7 @@ func handle(req *request) {
 		ok(req.ID, res)
 
 	case "sendFile":
+		// DEPLAO_ADAPTER: localPath media transport (see readAndValidateLocalPath)
 		if client == nil {
 			fail(req.ID, fmt.Errorf("client not initialised"))
 			return
@@ -222,9 +379,9 @@ func handle(req *request) {
 			fail(req.ID, err)
 			return
 		}
-		fileData, err := os.ReadFile(fileP.FilePath)
+		fileData, err := readAndValidateLocalPath(fileP.FilePath, "sendFile")
 		if err != nil {
-			fail(req.ID, fmt.Errorf("failed to read file: %w", err))
+			fail(req.ID, err)
 			return
 		}
 		res, err := client.SendFile(&bridge.SendFileOptions{
@@ -297,6 +454,19 @@ func handle(req *request) {
 			fail(req.ID, err)
 			return
 		}
+		// DEPLAO_ADAPTER: localPath media transport for the sticker image.
+		var stickerPath struct {
+			LocalPath string `json:"localPath"`
+		}
+		_ = json.Unmarshal(req.Params, &stickerPath)
+		if len(opts.Data) == 0 && stickerPath.LocalPath != "" {
+			data, err := readAndValidateLocalPath(stickerPath.LocalPath, "sendE2EESticker")
+			if err != nil {
+				fail(req.ID, err)
+				return
+			}
+			opts.Data = data
+		}
 		res, err := client.SendE2EESticker(&opts)
 		if err != nil {
 			fail(req.ID, err)
@@ -305,6 +475,7 @@ func handle(req *request) {
 		ok(req.ID, res)
 
 	case "sendE2EEAudio":
+		// DEPLAO_ADAPTER: localPath media transport (see readAndValidateLocalPath)
 		if client == nil {
 			fail(req.ID, fmt.Errorf("client not initialised"))
 			return
@@ -313,14 +484,17 @@ func handle(req *request) {
 			ChatJID   string `json:"chatJid"`
 			AudioPath string `json:"audioPath"`
 			MimeType  string `json:"mimeType"`
+			// DEPLAO_ADAPTER: voice notes (push-to-talk) with their length.
+			PTT      bool `json:"ptt"`
+			Duration int  `json:"duration"`
 		}
 		if err := json.Unmarshal(req.Params, &ap); err != nil {
 			fail(req.ID, err)
 			return
 		}
-		aData, err := os.ReadFile(ap.AudioPath)
+		aData, err := readAndValidateLocalPath(ap.AudioPath, "sendE2EEAudio")
 		if err != nil {
-			fail(req.ID, fmt.Errorf("failed to read audio file: %w", err))
+			fail(req.ID, err)
 			return
 		}
 		mimeType := ap.MimeType
@@ -331,7 +505,8 @@ func handle(req *request) {
 			ChatJID:  ap.ChatJID,
 			Data:     aData,
 			MimeType: mimeType,
-			PTT:      false,
+			PTT:      ap.PTT,
+			Duration: ap.Duration,
 		})
 		if err != nil {
 			fail(req.ID, err)
@@ -340,6 +515,7 @@ func handle(req *request) {
 		ok(req.ID, res)
 
 	case "sendE2EEVideo":
+		// DEPLAO_ADAPTER: localPath media transport (see readAndValidateLocalPath)
 		if client == nil {
 			fail(req.ID, fmt.Errorf("client not initialised"))
 			return
@@ -353,9 +529,9 @@ func handle(req *request) {
 			fail(req.ID, err)
 			return
 		}
-		vData, err := os.ReadFile(vp.VideoPath)
+		vData, err := readAndValidateLocalPath(vp.VideoPath, "sendE2EEVideo")
 		if err != nil {
-			fail(req.ID, fmt.Errorf("failed to read video file: %w", err))
+			fail(req.ID, err)
 			return
 		}
 		res, err := client.SendE2EEVideo(&bridge.SendE2EEVideoOptions{
@@ -371,6 +547,7 @@ func handle(req *request) {
 		ok(req.ID, res)
 
 	case "sendE2EEImage":
+		// DEPLAO_ADAPTER: localPath media transport (see readAndValidateLocalPath)
 		if client == nil {
 			fail(req.ID, fmt.Errorf("client not initialised"))
 			return
@@ -384,9 +561,9 @@ func handle(req *request) {
 			fail(req.ID, err)
 			return
 		}
-		data, err := os.ReadFile(p.ImagePath)
+		data, err := readAndValidateLocalPath(p.ImagePath, "sendE2EEImage")
 		if err != nil {
-			fail(req.ID, fmt.Errorf("failed to read image file: %w", err))
+			fail(req.ID, err)
 			return
 		}
 		mimeType := "image/jpeg"
@@ -410,6 +587,7 @@ func handle(req *request) {
 		ok(req.ID, res)
 
 	case "sendE2EEDocument":
+		// DEPLAO_ADAPTER: localPath media transport (see readAndValidateLocalPath)
 		if client == nil {
 			fail(req.ID, fmt.Errorf("client not initialised"))
 			return
@@ -423,9 +601,9 @@ func handle(req *request) {
 			fail(req.ID, err)
 			return
 		}
-		docData, err := os.ReadFile(docP.FilePath)
+		docData, err := readAndValidateLocalPath(docP.FilePath, "sendE2EEDocument")
 		if err != nil {
-			fail(req.ID, fmt.Errorf("failed to read file: %w", err))
+			fail(req.ID, err)
 			return
 		}
 		res, err := client.SendE2EEDocument(&bridge.SendE2EEDocumentOptions{
@@ -438,6 +616,151 @@ func handle(req *request) {
 			return
 		}
 		ok(req.ID, res)
+
+	case "sendTypingIndicator":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var tp struct {
+			ThreadID   int64 `json:"threadId"`
+			IsTyping   bool  `json:"isTyping"`
+			IsGroup    bool  `json:"isGroup"`
+			ThreadType int64 `json:"threadType"`
+		}
+		if err := json.Unmarshal(req.Params, &tp); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		if err := client.SendTypingIndicator(tp.ThreadID, tp.IsTyping, tp.IsGroup, tp.ThreadType); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, map[string]interface{}{})
+
+	case "sendE2EETyping":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var etp struct {
+			ChatJID  string `json:"chatJid"`
+			IsTyping bool   `json:"isTyping"`
+		}
+		if err := json.Unmarshal(req.Params, &etp); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		if err := client.SendE2EETyping(etp.ChatJID, etp.IsTyping); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, map[string]interface{}{})
+
+	case "markRead":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var mrp struct {
+			ThreadID    int64 `json:"threadId"`
+			WatermarkTs int64 `json:"watermarkTs"`
+			// DEPLAO_ADAPTER: 95 for end-to-end encrypted threads.
+			SyncGroup int64 `json:"syncGroup"`
+		}
+		if err := json.Unmarshal(req.Params, &mrp); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		if mrp.SyncGroup > 1 {
+			if err := client.MarkThreadRead(mrp.ThreadID, mrp.WatermarkTs, mrp.SyncGroup); err != nil {
+				fail(req.ID, err)
+				return
+			}
+			ok(req.ID, map[string]interface{}{})
+			return
+		}
+		if err := client.MarkRead(mrp.ThreadID, mrp.WatermarkTs); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, map[string]interface{}{})
+
+	case "editMessage":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var p struct {
+			MessageID string `json:"messageId"`
+			NewText   string `json:"newText"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		if err := client.EditMessage(p.MessageID, p.NewText); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, map[string]interface{}{})
+
+	case "unsendMessage":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var p struct {
+			MessageID string `json:"messageId"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		if err := client.UnsendMessage(p.MessageID); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, map[string]interface{}{})
+
+	case "editE2EEMessage":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var emp struct {
+			ChatJID   string `json:"chatJid"`
+			MessageID string `json:"messageId"`
+			NewText   string `json:"newText"`
+		}
+		if err := json.Unmarshal(req.Params, &emp); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		if err := client.EditE2EEMessage(emp.ChatJID, emp.MessageID, emp.NewText); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, map[string]interface{}{})
+
+	case "unsendE2EEMessage":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var ump struct {
+			ChatJID   string `json:"chatJid"`
+			MessageID string `json:"messageId"`
+		}
+		if err := json.Unmarshal(req.Params, &ump); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		if err := client.UnsendE2EEMessage(ump.ChatJID, ump.MessageID); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, map[string]interface{}{})
 
 	case "downloadE2EEAttachment":
 		if client == nil {
@@ -456,6 +779,59 @@ func handle(req *request) {
 		}
 		ok(req.ID, res)
 
+	case "getUserInfo":
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		// IDs are strings across the Electron boundary to avoid JavaScript number
+		// precision loss. The Messenger task itself requires a signed int64.
+		var p struct {
+			UserID string `json:"userId"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		userID, err := strconv.ParseInt(p.UserID, 10, 64)
+		if err != nil || userID <= 0 {
+			fail(req.ID, fmt.Errorf("invalid userId"))
+			return
+		}
+		info, err := client.GetUserInfo(&bridge.GetUserInfoOptions{UserID: userID})
+		if err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, info)
+
+	case "createGroup":
+		// DEPLAO_ADAPTER: quick "Tạo nhóm" action. Participant ids are strings across the
+		// Electron boundary (JavaScript number precision); the task needs int64.
+		if client == nil {
+			fail(req.ID, fmt.Errorf("client not initialised"))
+			return
+		}
+		var p struct {
+			Participants []string `json:"participants"`
+			Name         string   `json:"name"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			fail(req.ID, err)
+			return
+		}
+		participants, err := bridge.ParseParticipantIDs(p.Participants)
+		if err != nil {
+			fail(req.ID, err)
+			return
+		}
+		created, err := client.CreateGroup(participants, p.Name)
+		if err != nil {
+			fail(req.ID, err)
+			return
+		}
+		ok(req.ID, created)
+
 	case "disconnect":
 		if client != nil {
 			client.Disconnect()
@@ -468,28 +844,62 @@ func handle(req *request) {
 	}
 }
 
-func main() {
-	// Use a large buffer because initial sync data can be substantial.
-	reader := bufio.NewReaderSize(os.Stdin, 1<<20)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			var req request
-			if jerr := json.Unmarshal(line, &req); jerr != nil {
-				fail(0, fmt.Errorf("invalid json: %w", jerr))
-			} else {
-				handle(&req)
-			}
-		}
-		if err != nil {
-			if err == io.EOF {
-				if client != nil {
-					client.Disconnect()
-				}
-				return
-			}
-			fmt.Fprintln(os.Stderr, "stdin error:", err)
+// handleSafely turns a panic in one request into an error response for that
+// request. Without it, a nil dereference inside a dependency (seen in the
+// Messenger Lite Bloks interpreter) killed the whole process, and Electron only
+// saw "Bridge exited". DEPLAO_ADAPTER.
+func handleSafely(req *request) {
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
 			return
 		}
+		fmt.Fprintf(os.Stderr, "panic in %s: %v\n%s\n", req.Method, recovered, debug.Stack())
+		fail(req.ID, fmt.Errorf("internal bridge error in %s: %v", req.Method, recovered))
+	}()
+	handleRequest(req)
+}
+
+// handleRequest is a test seam for handleSafely.
+var handleRequest = handle
+
+// serveRequests reads one JSON-RPC request per line, rejecting any line larger
+// than maxRequestBytes (fbchat-v2 2.3.2) instead of buffering it without bound.
+func serveRequests(input io.Reader, maxRequestBytes int) error {
+	if maxRequestBytes <= 0 {
+		return fmt.Errorf("max request size must be positive")
+	}
+	initialBufferSize := 64 * 1024
+	if maxRequestBytes < initialBufferSize {
+		initialBufferSize = maxRequestBytes
+	}
+	scanner := bufio.NewScanner(input)
+	scanner.Buffer(make([]byte, initialBufferSize), maxRequestBytes)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var req request
+		if err := json.Unmarshal(line, &req); err != nil {
+			fail(0, fmt.Errorf("invalid json: %w", err))
+			continue
+		}
+		handleSafely(&req)
+	}
+	return scanner.Err()
+}
+
+func disconnectClient() {
+	if client != nil {
+		client.Disconnect()
+		client = nil
+	}
+}
+
+func main() {
+	defer disconnectClient()
+	if err := serveRequests(os.Stdin, maxRPCRequestBytes); err != nil {
+		fail(0, fmt.Errorf("stdin request exceeds the 150 MiB limit or could not be read: %w", err))
 	}
 }

@@ -1,7 +1,8 @@
 import React from 'react';
-import type { ScanType } from '../../../../services/facebook/FacebookScanTypes';
+import type { ScanType } from '../../../../services/facebook/scan/FacebookScanTypes';
 import type { ScanFilters } from './ScanSessionTypes';
 import { YEAR_OPTIONS, COMMENT_SORT_OPTIONS } from './ScanSessionTypes';
+import { tr } from '../../../../shared/i18n';
 
 interface Props {
   scanType: ScanType;
@@ -21,7 +22,7 @@ export default function ScanFiltersPanel({ scanType, filters, onChange }: Props)
   const showCommentKeyword = scanType === 'post_comments';
   const showPhoneFilter = scanType === 'post_comments';
 
-  // Không hiển thị gì nếu không có filter nào phù hợp
+  // Show nothing if no filter matches
   if (!showYearFilter && !showPublicFilter && !showRecentFilter && !showCommentSort && !showCommentKeyword && !showPhoneFilter) {
     return null;
   }
@@ -32,8 +33,8 @@ export default function ScanFiltersPanel({ scanType, filters, onChange }: Props)
       {showPublicFilter && (
         <label className="flex items-center gap-1 cursor-pointer flex-shrink-0">
           <input type="checkbox" checked={!!filters.public} onChange={(e) => update({ public: e.target.checked })}
-            className="w-3 h-3 rounded bg-gray-700 border-gray-500 text-blue-500" />
-          <span className="text-[11px] text-gray-400">Công khai</span>
+            className="w-3 h-3 rounded bg-muted border-border-strong text-blue-500" />
+          <span className="text-[11px] text-muted-foreground">{tr('Công khai')}</span>
         </label>
       )}
 
@@ -41,15 +42,15 @@ export default function ScanFiltersPanel({ scanType, filters, onChange }: Props)
       {showRecentFilter && (
         <label className="flex items-center gap-1 cursor-pointer flex-shrink-0">
           <input type="checkbox" checked={!!filters.recent} onChange={(e) => update({ recent: e.target.checked })}
-            className="w-3 h-3 rounded bg-gray-700 border-gray-500 text-blue-500" />
-          <span className="text-[11px] text-gray-400">Gần đây</span>
+            className="w-3 h-3 rounded bg-muted border-border-strong text-blue-500" />
+          <span className="text-[11px] text-muted-foreground">{tr('Gần đây')}</span>
         </label>
       )}
 
       {/* Year filter */}
       {showYearFilter && (
         <select value={filters.year || ''} onChange={(e) => update({ year: e.target.value })}
-          className="bg-gray-700/50 text-gray-300 text-[11px] rounded-lg px-2 py-1.5 border border-gray-600/30 focus:outline-none focus:border-blue-500 flex-shrink-0">
+          className="bg-muted/50 text-foreground/80 text-[11px] rounded-lg px-2 py-1.5 border border-input/30 focus:outline-none focus:border-blue-500 flex-shrink-0">
           {YEAR_OPTIONS.map(opt => (<option key={opt.value} value={opt.value}>{opt.label}</option>))}
         </select>
       )}
@@ -57,7 +58,7 @@ export default function ScanFiltersPanel({ scanType, filters, onChange }: Props)
       {/* Comment sort */}
       {showCommentSort && (
         <select value={filters.commentSort || 'chronological'} onChange={(e) => update({ commentSort: e.target.value as 'chronological' | 'relevant' })}
-          className="bg-gray-700/50 text-gray-300 text-[11px] rounded-lg px-2 py-1.5 border border-gray-600/30 focus:outline-none focus:border-blue-500 flex-shrink-0">
+          className="bg-muted/50 text-foreground/80 text-[11px] rounded-lg px-2 py-1.5 border border-input/30 focus:outline-none focus:border-blue-500 flex-shrink-0">
           {COMMENT_SORT_OPTIONS.map(opt => (<option key={opt.value} value={opt.value}>{opt.label}</option>))}
         </select>
       )}
@@ -65,16 +66,16 @@ export default function ScanFiltersPanel({ scanType, filters, onChange }: Props)
       {/* Comment keyword filter */}
       {showCommentKeyword && (
         <input type="text" value={filters.commentKeyword || ''} onChange={(e) => update({ commentKeyword: e.target.value })}
-          placeholder="Lọc từ khóa..."
-          className="bg-gray-700/50 text-gray-300 text-[11px] rounded-lg px-2.5 py-1.5 w-32 border border-gray-600/30 focus:outline-none focus:border-blue-500 placeholder-gray-500 flex-shrink-0" />
+          placeholder={tr('Lọc từ khóa...')}
+          className="bg-muted/50 text-foreground/80 text-[11px] rounded-lg px-2.5 py-1.5 w-32 border border-input/30 focus:outline-none focus:border-blue-500 placeholder-subtle-foreground flex-shrink-0" />
       )}
 
       {/* Phone detection (post comments) */}
       {showPhoneFilter && (
         <label className="flex items-center gap-1 cursor-pointer flex-shrink-0">
           <input type="checkbox" checked={!!filters.detectPhone} onChange={(e) => update({ detectPhone: e.target.checked })}
-            className="w-3 h-3 rounded bg-gray-700 border-gray-500 text-emerald-500" />
-          <span className="text-[11px] text-gray-400">Có SĐT</span>
+            className="w-3 h-3 rounded bg-muted border-border-strong text-emerald-500" />
+          <span className="text-[11px] text-muted-foreground">{tr('Có SĐT')}</span>
         </label>
       )}
     </div>

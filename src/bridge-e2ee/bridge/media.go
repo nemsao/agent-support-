@@ -3,9 +3,12 @@ package bridge
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +25,104 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 )
+
+const (
+	maxDownloadedMediaSize    int64 = 100 * 1024 * 1024
+	maxEncryptedMediaOverhead int64 = 64
+	mediaKeyDecodedSize             = 32
+	mediaDigestDecodedSize          = 32
+)
+
+var errDownloadedMediaTooLarge = errors.New("media exceeds the 100 MiB limit")
+
+type boundedMediaFile struct {
+	*os.File
+	maxSize int64
+}
+
+func createE2EEMediaTempFile(maxSize int64) (*boundedMediaFile, error) {
+	file, err := createPrivateTempFile(os.TempDir(), "fbchat-e2ee-media-*", 0600)
+	if err != nil {
+		return nil, fmt.Errorf("create bounded E2EE media file: %w", err)
+	}
+	return &boundedMediaFile{File: file, maxSize: maxSize}, nil
+}
+
+func (file *boundedMediaFile) validateWrite(offset int64, length int) error {
+	if offset < 0 || offset > file.maxSize || int64(length) > file.maxSize-offset {
+		return errDownloadedMediaTooLarge
+	}
+	return nil
+}
+
+func (file *boundedMediaFile) Write(data []byte) (int, error) {
+	offset, err := file.File.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
+	if err = file.validateWrite(offset, len(data)); err != nil {
+		return 0, err
+	}
+	return file.File.Write(data)
+}
+
+func (file *boundedMediaFile) WriteString(data string) (int, error) {
+	offset, err := file.File.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
+	if err = file.validateWrite(offset, len(data)); err != nil {
+		return 0, err
+	}
+	return file.File.WriteString(data)
+}
+
+func (file *boundedMediaFile) WriteAt(data []byte, offset int64) (int, error) {
+	if err := file.validateWrite(offset, len(data)); err != nil {
+		return 0, err
+	}
+	return file.File.WriteAt(data, offset)
+}
+
+func (file *boundedMediaFile) ReadFrom(source io.Reader) (int64, error) {
+	// *os.File implements io.ReaderFrom. Without this override, method promotion
+	// lets io.Copy bypass Write and therefore bypass the hard size limit.
+	return io.Copy(struct{ io.Writer }{file}, source)
+}
+
+func (file *boundedMediaFile) Truncate(size int64) error {
+	if size < 0 || size > file.maxSize {
+		return errDownloadedMediaTooLarge
+	}
+	return file.File.Truncate(size)
+}
+
+var allowedMediaHosts = []string{
+	"facebook.com",
+	"fbcdn.net",
+	"fbsbx.com",
+	"messenger.com",
+}
+
+func validateMediaURL(rawURL string) (*url.URL, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid media URL: %w", err)
+	}
+	if parsed.Scheme != "https" || parsed.User != nil || parsed.Hostname() == "" {
+		return nil, fmt.Errorf("media URL must be an HTTPS URL without user info")
+	}
+	if parsed.Port() != "" && parsed.Port() != "443" {
+		return nil, fmt.Errorf("media URL uses a disallowed port")
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	for _, allowed := range allowedMediaHosts {
+		if host == allowed || strings.HasSuffix(host, "."+allowed) {
+			return parsed, nil
+		}
+	}
+	return nil, fmt.Errorf("media host is not trusted: %s", host)
+}
 
 // UploadMediaOptions for uploading media
 type UploadMediaOptions struct {
@@ -226,13 +327,40 @@ func (c *Client) SendFile(opts *SendFileOptions) (*SendMessageResult, error) {
 }
 
 // DownloadMedia downloads media from a URL
-func (c *Client) DownloadMedia(url string) ([]byte, error) {
-	resp, err := http.Get(url)
+func (c *Client) DownloadMedia(rawURL string) ([]byte, error) {
+	parsed, err := validateMediaURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many media redirects")
+			}
+			_, redirectErr := validateMediaURL(req.URL.String())
+			return redirectErr
+		},
+	}
+	resp, err := client.Get(parsed.String())
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("media download returned HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxDownloadedMediaSize {
+		return nil, errDownloadedMediaTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadedMediaSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxDownloadedMediaSize {
+		return nil, errDownloadedMediaTooLarge
+	}
+	return data, nil
 }
 
 // ForwardMessageOptions for forwarding messages
@@ -513,7 +641,8 @@ type SendE2EEImageOptions struct {
 
 // SendE2EEImage sends an E2EE image
 func (c *Client) SendE2EEImage(opts *SendE2EEImageOptions) (*SendMessageResult, error) {
-	if c.E2EE == nil || !c.E2EE.IsConnected() {
+	e2eeClient := c.snapshotE2EEClient()
+	if e2eeClient == nil || !e2eeClient.IsConnected() {
 		return nil, ErrE2EENotConnected
 	}
 
@@ -538,7 +667,7 @@ func (c *Client) SendE2EEImage(opts *SendE2EEImageOptions) (*SendMessageResult, 
 	}
 
 	// Upload media
-	uploaded, err := c.E2EE.Upload(c.ctx, opts.Data, whatsmeow.MediaImage)
+	uploaded, err := e2eeClient.Upload(c.ctx, opts.Data, whatsmeow.MediaImage)
 	if err != nil {
 		return nil, err
 	}
@@ -609,7 +738,7 @@ func (c *Client) SendE2EEImage(opts *SendE2EEImageOptions) (*SendMessageResult, 
 	}
 
 	msgID := strconv.FormatInt(time.Now().UnixNano(), 10)
-	resp, err := c.E2EE.SendFBMessage(c.ctx, chatJID, waMsg, metadata, whatsmeow.SendRequestExtra{
+	resp, err := e2eeClient.SendFBMessage(c.ctx, chatJID, waMsg, c.withChatTimer(chatJID, metadata), whatsmeow.SendRequestExtra{ // DEPLAO_ADAPTER: chat timer
 		ID:          msgID,
 		MediaHandle: uploaded.Handle,
 	})
@@ -638,7 +767,8 @@ type SendE2EEVideoOptions struct {
 
 // SendE2EEVideo sends an E2EE video
 func (c *Client) SendE2EEVideo(opts *SendE2EEVideoOptions) (*SendMessageResult, error) {
-	if c.E2EE == nil || !c.E2EE.IsConnected() {
+	e2eeClient := c.snapshotE2EEClient()
+	if e2eeClient == nil || !e2eeClient.IsConnected() {
 		return nil, ErrE2EENotConnected
 	}
 
@@ -662,7 +792,7 @@ func (c *Client) SendE2EEVideo(opts *SendE2EEVideoOptions) (*SendMessageResult, 
 	}
 
 	// Upload media
-	uploaded, err := c.E2EE.Upload(c.ctx, opts.Data, whatsmeow.MediaVideo)
+	uploaded, err := e2eeClient.Upload(c.ctx, opts.Data, whatsmeow.MediaVideo)
 	if err != nil {
 		return nil, err
 	}
@@ -735,7 +865,7 @@ func (c *Client) SendE2EEVideo(opts *SendE2EEVideoOptions) (*SendMessageResult, 
 	}
 
 	msgID := strconv.FormatInt(time.Now().UnixNano(), 10)
-	resp, err := c.E2EE.SendFBMessage(c.ctx, chatJID, waMsg, metadata, whatsmeow.SendRequestExtra{
+	resp, err := e2eeClient.SendFBMessage(c.ctx, chatJID, waMsg, c.withChatTimer(chatJID, metadata), whatsmeow.SendRequestExtra{ // DEPLAO_ADAPTER: chat timer
 		ID:          msgID,
 		MediaHandle: uploaded.Handle,
 	})
@@ -762,7 +892,8 @@ type SendE2EEAudioOptions struct {
 
 // SendE2EEAudio sends an E2EE audio/voice message
 func (c *Client) SendE2EEAudio(opts *SendE2EEAudioOptions) (*SendMessageResult, error) {
-	if c.E2EE == nil || !c.E2EE.IsConnected() {
+	e2eeClient := c.snapshotE2EEClient()
+	if e2eeClient == nil || !e2eeClient.IsConnected() {
 		return nil, ErrE2EENotConnected
 	}
 
@@ -777,7 +908,7 @@ func (c *Client) SendE2EEAudio(opts *SendE2EEAudioOptions) (*SendMessageResult, 
 	}
 
 	// Upload media
-	uploaded, err := c.E2EE.Upload(c.ctx, opts.Data, whatsmeow.MediaAudio)
+	uploaded, err := e2eeClient.Upload(c.ctx, opts.Data, whatsmeow.MediaAudio)
 	if err != nil {
 		return nil, err
 	}
@@ -840,7 +971,7 @@ func (c *Client) SendE2EEAudio(opts *SendE2EEAudioOptions) (*SendMessageResult, 
 	}
 
 	msgID := strconv.FormatInt(time.Now().UnixNano(), 10)
-	resp, err := c.E2EE.SendFBMessage(c.ctx, chatJID, waMsg, metadata, whatsmeow.SendRequestExtra{
+	resp, err := e2eeClient.SendFBMessage(c.ctx, chatJID, waMsg, c.withChatTimer(chatJID, metadata), whatsmeow.SendRequestExtra{ // DEPLAO_ADAPTER: chat timer
 		ID:          msgID,
 		MediaHandle: uploaded.Handle,
 	})
@@ -866,7 +997,8 @@ type SendE2EEDocumentOptions struct {
 
 // SendE2EEDocument sends an E2EE document/file
 func (c *Client) SendE2EEDocument(opts *SendE2EEDocumentOptions) (*SendMessageResult, error) {
-	if c.E2EE == nil || !c.E2EE.IsConnected() {
+	e2eeClient := c.snapshotE2EEClient()
+	if e2eeClient == nil || !e2eeClient.IsConnected() {
 		return nil, ErrE2EENotConnected
 	}
 
@@ -881,7 +1013,7 @@ func (c *Client) SendE2EEDocument(opts *SendE2EEDocumentOptions) (*SendMessageRe
 	}
 
 	// Upload media
-	uploaded, err := c.E2EE.Upload(c.ctx, opts.Data, whatsmeow.MediaDocument)
+	uploaded, err := e2eeClient.Upload(c.ctx, opts.Data, whatsmeow.MediaDocument)
 	if err != nil {
 		return nil, err
 	}
@@ -942,7 +1074,7 @@ func (c *Client) SendE2EEDocument(opts *SendE2EEDocumentOptions) (*SendMessageRe
 	}
 
 	msgID := strconv.FormatInt(time.Now().UnixNano(), 10)
-	resp, err := c.E2EE.SendFBMessage(c.ctx, chatJID, waMsg, metadata, whatsmeow.SendRequestExtra{
+	resp, err := e2eeClient.SendFBMessage(c.ctx, chatJID, waMsg, c.withChatTimer(chatJID, metadata), whatsmeow.SendRequestExtra{ // DEPLAO_ADAPTER: chat timer
 		ID:          msgID,
 		MediaHandle: uploaded.Handle,
 	})
@@ -969,7 +1101,8 @@ type SendE2EEStickerOptions struct {
 
 // SendE2EESticker sends an E2EE sticker
 func (c *Client) SendE2EESticker(opts *SendE2EEStickerOptions) (*SendMessageResult, error) {
-	if c.E2EE == nil || !c.E2EE.IsConnected() {
+	e2eeClient := c.snapshotE2EEClient()
+	if e2eeClient == nil || !e2eeClient.IsConnected() {
 		return nil, ErrE2EENotConnected
 	}
 
@@ -993,7 +1126,7 @@ func (c *Client) SendE2EESticker(opts *SendE2EEStickerOptions) (*SendMessageResu
 	}
 
 	// Upload media (stickers are typically image/webp)
-	uploaded, err := c.E2EE.Upload(c.ctx, opts.Data, whatsmeow.MediaImage)
+	uploaded, err := e2eeClient.Upload(c.ctx, opts.Data, whatsmeow.MediaImage)
 	if err != nil {
 		return nil, err
 	}
@@ -1059,7 +1192,7 @@ func (c *Client) SendE2EESticker(opts *SendE2EEStickerOptions) (*SendMessageResu
 	}
 
 	msgID := strconv.FormatInt(time.Now().UnixNano(), 10)
-	resp, err := c.E2EE.SendFBMessage(c.ctx, chatJID, waMsg, metadata, whatsmeow.SendRequestExtra{
+	resp, err := e2eeClient.SendFBMessage(c.ctx, chatJID, waMsg, c.withChatTimer(chatJID, metadata), whatsmeow.SendRequestExtra{ // DEPLAO_ADAPTER: chat timer
 		ID:          msgID,
 		MediaHandle: uploaded.Handle,
 	})
@@ -1093,24 +1226,28 @@ type DownloadE2EEMediaResult struct {
 
 // DownloadE2EEMedia downloads and decrypts E2EE media
 func (c *Client) DownloadE2EEMedia(opts *DownloadE2EEMediaOptions) (*DownloadE2EEMediaResult, error) {
-	if c.E2EE == nil || !c.E2EE.IsConnected() {
+	e2eeClient := c.snapshotE2EEClient()
+	if e2eeClient == nil || !e2eeClient.IsConnected() {
 		return nil, ErrE2EENotConnected
+	}
+	if err := validateDownloadE2EEMediaOptions(opts); err != nil {
+		return nil, err
 	}
 
 	// Decode base64 keys
-	mediaKey, err := decodeBase64(opts.MediaKey)
+	mediaKey, err := decodeBase64Field("mediaKey", opts.MediaKey, mediaKeyDecodedSize)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode mediaKey: %w", err)
+		return nil, err
 	}
-	mediaSHA256, err := decodeBase64(opts.MediaSHA256)
+	mediaSHA256, err := decodeBase64Field("mediaSha256", opts.MediaSHA256, mediaDigestDecodedSize)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode mediaSha256: %w", err)
+		return nil, err
 	}
 	var mediaEncSHA256 []byte
 	if opts.MediaEncSHA256 != "" {
-		mediaEncSHA256, err = decodeBase64(opts.MediaEncSHA256)
+		mediaEncSHA256, err = decodeBase64Field("mediaEncSha256", opts.MediaEncSHA256, mediaDigestDecodedSize)
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode mediaEncSha256: %w", err)
+			return nil, err
 		}
 	}
 
@@ -1131,19 +1268,53 @@ func (c *Client) DownloadE2EEMedia(opts *DownloadE2EEMediaOptions) (*DownloadE2E
 		waMediaType = whatsmeow.MediaDocument
 	}
 
-	// Create WAMediaTransport Integral for download
-	directPath := opts.DirectPath
-	integral := &waMediaTransport.WAMediaTransport_Integral{
-		MediaKey:      mediaKey,
-		FileSHA256:    mediaSHA256,
-		FileEncSHA256: mediaEncSHA256,
-		DirectPath:    &directPath,
+	maxTemporarySize := maxDownloadedMediaSize + maxEncryptedMediaOverhead
+	if opts.FileSize > 0 {
+		maxTemporarySize = opts.FileSize + maxEncryptedMediaOverhead
 	}
 
-	// Download and decrypt
-	data, err := c.E2EE.DownloadFB(c.ctx, integral, waMediaType)
+	boundedFile, err := createE2EEMediaTempFile(maxTemporarySize)
+	if err != nil {
+		return nil, err
+	}
+	temporaryPath := boundedFile.Name()
+	defer func() {
+		_ = boundedFile.Close()
+		_ = os.Remove(temporaryPath)
+	}()
+
+	// Stream encrypted bytes into a hard-capped file, decrypt in place, then
+	// allocate the returned byte slice only after the plaintext size is known.
+	err = e2eeClient.DownloadMediaWithPathToFile(
+		c.ctx,
+		opts.DirectPath,
+		mediaEncSHA256,
+		mediaSHA256,
+		mediaKey,
+		waMediaType,
+		"",
+		false,
+		boundedFile,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download E2EE media: %w", err)
+	}
+	fileInfo, err := boundedFile.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat downloaded E2EE media: %w", err)
+	}
+	if fileInfo.Size() > maxDownloadedMediaSize {
+		return nil, errDownloadedMediaTooLarge
+	}
+	if _, err = boundedFile.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("rewind downloaded E2EE media: %w", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(boundedFile, maxDownloadedMediaSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read downloaded E2EE media: %w", err)
+	}
+	if int64(len(data)) > maxDownloadedMediaSize {
+		return nil, errDownloadedMediaTooLarge
 	}
 
 	return &DownloadE2EEMediaResult{
@@ -1153,9 +1324,31 @@ func (c *Client) DownloadE2EEMedia(opts *DownloadE2EEMediaOptions) (*DownloadE2E
 	}, nil
 }
 
-// decodeBase64 decodes a base64 string
-func decodeBase64(s string) ([]byte, error) {
-	return base64.StdEncoding.DecodeString(s)
+func validateDownloadE2EEMediaOptions(opts *DownloadE2EEMediaOptions) error {
+	if opts == nil {
+		return errors.New("download E2EE media options are required")
+	}
+	if opts.FileSize < 0 {
+		return errors.New("E2EE media fileSize must not be negative")
+	}
+	if opts.FileSize > maxDownloadedMediaSize {
+		return errDownloadedMediaTooLarge
+	}
+	return nil
+}
+
+func decodeBase64Field(fieldName, encoded string, expectedSize int) ([]byte, error) {
+	if len(encoded) > base64.StdEncoding.EncodedLen(expectedSize) {
+		return nil, fmt.Errorf("invalid %s length", fieldName)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode %s: %w", fieldName, err)
+	}
+	if len(decoded) != expectedSize {
+		return nil, fmt.Errorf("invalid %s length: got %d, want %d", fieldName, len(decoded), expectedSize)
+	}
+	return decoded, nil
 }
 
 // Unused imports fix

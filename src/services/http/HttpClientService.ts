@@ -1,15 +1,55 @@
 import * as http from 'http';
 import Logger from '../../utils/Logger';
+import { BOSS_URL_CHANGED_EVENT } from '../../shared/cloud/tunnelAddress';
+import { zaloReactionIconToEmoji } from '../../shared/zalo/zaloReactions';
+import { applyBossUrlAnnouncement } from '../tunnel/BossUrlAnnouncement';
 import EventBroadcaster from '../event/EventBroadcaster';
-import SocketIOClient from '../socket/SocketIOClient';
+import SocketIOClient, { type SocketStatusInfo } from '../socket/SocketIOClient';
+import { EMPLOYEE_FORWARD_CHANNELS } from '../socket/relayChannels';
+import {
+    AUTH_EXPIRED_MESSAGE,
+    heartbeatResyncReason,
+    socketResyncNeeded,
+    type EmployeeResyncReason,
+} from '../../shared/employee/employeeConnection';
+import { tr } from '../../shared/i18n';
+
+/** Extra info sent along when the connection status changes (main → HttpConnectionManager → renderer). */
+export interface ServiceStatusInfo {
+    /** The Boss rejected the token (heartbeat 401 / Socket.IO auth) → heartbeat and socket stopped; login is needed again. */
+    authExpired?: boolean;
+    /** Kicked by Boss (relay:kicked) → disconnected, will not reconnect automatically. */
+    kicked?: boolean;
+    reason?: string;
+}
+
+export interface ConnectResult {
+    success: boolean;
+    error?: string;
+    /** Boss returned 401 during registration → the token expired / is invalid; retrying is pointless. */
+    authExpired?: boolean;
+    /** disconnect() was called while connecting. */
+    cancelled?: boolean;
+}
+
+export interface SnapshotMeta {
+    /** The renderer must apply this immediately (skip the 60 s throttle of workspace:initialState). */
+    forced?: boolean;
+    reason?: string;
+}
+
+export type WakeKind = 'resume' | 'unlock-screen' | 'network-online';
 
 /**
  * HttpClientService - Employee side only.
  * Replaces SocketClientService.
  *
- * - Runs a lightweight HTTP server to receive pushed events from Boss
+ * - Runs a lightweight HTTP server to receive events pushed from Boss
  * - Sends proxy actions to Boss via HTTP POST
- * - Heartbeat every 15s to keep registration alive
+ * - Heartbeat every 15s to keep the registration alive (self-recovering: keeps running while the connection is lost)
+ * - Detects an expired token (heartbeat 401 x2 / Socket.IO auth) → stops, reports authExpired
+ * - Reports onResync when Socket.IO / heartbeat recovers after a gap of more than 10 s, after the machine wakes from sleep, or when the Socket.IO catch-up
+ *   cannot replay what was missed (Boss restarted / buffer too small / old Boss version)
  */
 class HttpClientService {
     private static instance: HttpClientService;
@@ -24,78 +64,37 @@ class HttpClientService {
 
     private consecutiveHeartbeatFailures = 0;
     private static MAX_HEARTBEAT_FAILURES = 5;
+    private static HEARTBEAT_INTERVAL_MS = 15_000;
+    /** 401 in a row before concluding the token has expired (a single one may come from Boss restarting). */
+    private static AUTH_FAILURES_BEFORE_EXPIRED = 2;
     private callbackUrl = '';
 
-    private onStatusChange: ((connected: boolean, latency: number) => void) | null = null;
-    private onInitialState: ((data: any) => void) | null = null;
+    /** Incremented on every connect()/disconnect() → discards the results of older connect / heartbeat attempts. */
+    private generation = 0;
+    private heartbeatInFlight = false;
+    private consecutiveAuthFailures = 0;
+    private authExpired = false;
+    /** When the current heartbeat-failure streak started (0 = healthy). */
+    private firstHeartbeatFailureAt = 0;
+    /** The machine just woke from sleep → resync as soon as the next heartbeat succeeds. */
+    private pendingWakeResync = false;
+    private lastSocketConnected: boolean | null = null;
+
+    private onStatusChange: ((connected: boolean, latency: number, info?: ServiceStatusInfo) => void) | null = null;
+    private onInitialState: ((data: any, meta?: SnapshotMeta) => void) | null = null;
     private onAccountAccessUpdate: ((data: any) => void) | null = null;
     private onPermissionUpdate: ((data: any) => void) | null = null;
+    private onResync: ((reason: EmployeeResyncReason, gapMs: number) => void) | null = null;
 
-    /** Socket.IO client - transport duy nhất cho real-time event */
+    /** Socket.IO client: the only transport for real-time events */
     private socketIOClient = new SocketIOClient();
 
-    /** Channels to forward to local EventBroadcaster */
-    private static FORWARD_CHANNELS = [
-        'event:message',
-        'event:reaction',
-        'event:groupEvent',
-        'event:groupInfoUpdate',
-        'event:pollVote',
-        'event:pinsUpdated',
-        'event:connected',
-        'event:disconnected',
-        'event:friendRequest',
-        'event:friendAccepted',
-        'event:typing',
-        'event:seen',
-        'event:undo',
-        'event:delete',
-        'event:reminder',
-        'event:localPath',
-        'event:listenerDead',
-        'relay:messageSentByEmployee',
-        'erp:event:taskCreated',
-        'erp:event:taskUpdated',
-        'erp:event:taskDeleted',
-        'erp:event:commentAdded',
-        'erp:event:projectCreated',
-        'erp:event:projectUpdated',
-        'erp:event:projectDeleted',
-        'erp:event:calendarEventCreated',
-        'erp:event:calendarEventUpdated',
-        'erp:event:calendarEventDeleted',
-        'erp:event:notification',
-        'erp:event:reminder',
-        'erp:event:noteCreated',
-        'erp:event:noteUpdated',
-        'erp:event:noteDeleted',
-        'erp:event:noteShared',
-        'erp:event:leaveCreated',
-        'erp:event:leaveDecided',
-        'erp:event:attendanceUpdated',
-        'erp:event:departmentUpdated',
-        'erp:event:employeeProfileUpdated',
-        // ─── CRM / Settings real-time sync ────────────────────────────
-        'db:localLabelChanged',
-        'db:localLabelThreadChanged',
-        'db:pinnedMessageChanged',
-        'db:localQuickMessageChanged',
-        'crm:campaignChanged',
-        'crm:noteChanged',
-        'db:pinnedConversationChanged',
-        'db:contactFlagsChanged',
-        'db:contactAliasChanged',
-        'event:friendRequestSent',
-        'event:friendRequestRemoved',
-        'crm:queueUpdate',
-        'crm:queueStatus',
-        'crm:campaignDone',
-        'workflow:executed',
-        'integration:payment',
-        'integration:webhook',
-        // ─── AI agent step stream (workflow agent chạy trên Boss) ──────
-        'ai:agentStep',
-    ];
+    /**
+     * Channels to forward to the local EventBroadcaster: the SAME list that Boss relays (relayChannels.ts). Previously this was a separate list:
+     * Boss relayed db:unreadChanged, db:conversationDeleted, db:contactProfileUpdated, library:*,
+     * erp:event:employeeProfileDeleted… but the employee dropped them, so they never reached the renderer.
+     */
+    private static FORWARD_CHANNELS: ReadonlySet<string> = EMPLOYEE_FORWARD_CHANNELS;
 
     public static getInstance(): HttpClientService {
         if (!HttpClientService.instance) {
@@ -106,12 +105,20 @@ class HttpClientService {
 
     // ─── Lifecycle ────────────────────────────────────────────────────
 
-    public async connect(bossUrl: string, token: string): Promise<{ success: boolean; error?: string }> {
+    public async connect(bossUrl: string, token: string): Promise<ConnectResult> {
         if (this.connected) {
             this.disconnect();
         }
 
+        const gen = ++this.generation;
+        const cancelled: ConnectResult = { success: false, error: tr('Đã huỷ kết nối'), cancelled: true };
         this.token = token;
+        this.authExpired = false;
+        this.consecutiveAuthFailures = 0;
+        this.consecutiveHeartbeatFailures = 0;
+        this.firstHeartbeatFailureAt = 0;
+        this.pendingWakeResync = false;
+        this.lastSocketConnected = null;
 
         // Normalize URL
         let url = bossUrl;
@@ -126,17 +133,20 @@ class HttpClientService {
         try {
             // 1. Verify Boss is reachable via health check
             const health = await this.httpGet(`${this.bossUrl}/api/health`, {}, 8000).catch(() => null);
+            if (gen !== this.generation) return cancelled;
             if (!health?.status) {
-                return { success: false, error: 'Không thể kết nối tới Boss. Kiểm tra địa chỉ và relay server đã bật chưa.' };
+                return { success: false, error: tr('Không thể kết nối tới Boss. Kiểm tra địa chỉ và relay server đã bật chưa.') };
             }
 
             // 2. Start local HTTP server for LAN callback fallback (non-fatal if fails)
             this.callbackUrl = '';
             try {
                 await this.startLocalServer();
+                if (gen !== this.generation) return cancelled;
                 this.callbackUrl = `http://${this.getLocalIP()}:${this.localPort}`;
                 Logger.log(`[HttpClientService] LAN callback server ready at ${this.callbackUrl}`);
             } catch {
+                if (gen !== this.generation) return cancelled;
                 // WAN-only mode - local server not needed, SSE is the only channel
                 Logger.log('[HttpClientService] Local server not available (WAN-only mode)');
             }
@@ -147,10 +157,16 @@ class HttpClientService {
                 { callbackUrl: this.callbackUrl },
                 { Authorization: `Bearer ${token}` }
             );
+            if (gen !== this.generation) return cancelled;
 
             if (!hbResult.success) {
                 this.stopLocalServer(); // Clean up local server before returning
-                return { success: false, error: hbResult.error || 'Không thể kết nối tới Boss' };
+                if (this.isAuthFailure(hbResult)) {
+                    this.authExpired = true;
+                    Logger.warn('[HttpClientService] Boss từ chối token (HTTP 401) — phiên đăng nhập hết hạn');
+                    return { success: false, error: AUTH_EXPIRED_MESSAGE, authExpired: true };
+                }
+                return { success: false, error: hbResult.error || tr('Không thể kết nối tới Boss') };
             }
 
             this.connected = true;
@@ -163,10 +179,18 @@ class HttpClientService {
             this.socketIOClient.setOnEvent((channel, eventData) => {
                 this.handlePushedEvent(channel, eventData);
             });
-            this.socketIOClient.setOnStatusChange((connected) => {
-                Logger.log(`[HttpClientService] Socket.IO ${connected ? '🟢' : '🔴'} (workspace=${this.workspaceId})`);
+            this.socketIOClient.setOnStatusChange((sioConnected, info) => this.handleSocketStatus(gen, sioConnected, info));
+            this.socketIOClient.setOnAuthRejected((message) => {
+                if (gen === this.generation) this.handleAuthExpired('Socket.IO', message);
             });
-            this.socketIOClient.connect(this.bossUrl, this.token);
+            // Catch-up could not replay what was missed (Boss restarted / buffer too small / old Boss) → employee:resync
+            this.socketIOClient.setOnResync((reason, gapMs) => {
+                if (gen === this.generation) this.onResync?.(reason, gapMs);
+            });
+            // ts (Boss time) of the registration heartbeat: the first connection only asks to replay events from this time onward
+            this.socketIOClient.connect(this.bossUrl, this.token, {
+                sinceTs: typeof hbResult?.ts === 'number' ? hbResult.ts : undefined,
+            });
 
             // 5. Fetch initial snapshot
             try {
@@ -174,6 +198,7 @@ class HttpClientService {
                     `${this.bossUrl}/api/sync/snapshot`,
                     { Authorization: `Bearer ${token}` }
                 );
+                if (gen !== this.generation) return cancelled;
                 if (snapshot?.success && snapshot?.snapshot) {
                     this.onInitialState?.(snapshot.snapshot);
                 }
@@ -183,6 +208,7 @@ class HttpClientService {
 
             return { success: true };
         } catch (err: any) {
+            if (gen !== this.generation) return cancelled;
             Logger.error(`[HttpClientService] Connect error: ${err.message}`);
             this.stopLocalServer();
             return { success: false, error: err.message };
@@ -190,14 +216,19 @@ class HttpClientService {
     }
 
     public disconnect(): void {
+        this.generation++;
         this.stopHeartbeat();
+        this.heartbeatInFlight = false;
         this.stopLocalServer();
         this.socketIOClient.disconnect();
         this.onStatusChange = null;
         this.onInitialState = null;
         this.onAccountAccessUpdate = null;
+        this.onPermissionUpdate = null;
+        this.onResync = null;
         this.connected = false;
         this.callbackUrl = '';
+        this.pendingWakeResync = false;
         Logger.log('[HttpClientService] Disconnected');
     }
 
@@ -205,22 +236,78 @@ class HttpClientService {
         return this.connected;
     }
 
-    public getStatus(): { connected: boolean; bossUrl: string; latency: number } {
-        return { connected: this.connected, bossUrl: this.bossUrl, latency: this.latencyMs };
+    public getStatus(): { connected: boolean; bossUrl: string; latency: number; authExpired: boolean } {
+        return { connected: this.connected, bossUrl: this.bossUrl, latency: this.latencyMs, authExpired: this.authExpired };
+    }
+
+    // ─── Wake / health (called from HttpConnectionManager) ─────────────────
+
+    /**
+     * The machine woke from sleep / was unlocked / the network came back: heartbeat right away instead of waiting for the 15 s cycle.
+     * resume: always reopen Socket.IO (the old socket may already be dead without knowing it) and resync when the heartbeat succeeds.
+     */
+    public handleWake(kind: WakeKind): void {
+        if (!this.heartbeatTimer || this.authExpired) return; // not running / already stopped
+        if (kind === 'resume') {
+            this.pendingWakeResync = true;
+            this.socketIOClient.reconnectNow('máy vừa ngủ dậy');
+        } else if (!this.socketIOClient.isConnected()) {
+            this.socketIOClient.reconnectNow(kind);
+        }
+        void this.runHeartbeat();
+    }
+
+    /** Safety net (health check every 60 s): heartbeat OK but Socket.IO has given up → reopen it. */
+    public ensureRealtime(): void {
+        if (!this.connected || this.authExpired || !this.heartbeatTimer) return;
+        if (this.socketIOClient.isConnected() || this.socketIOClient.isRecovering()) return;
+        Logger.warn(`[HttpClientService] Socket.IO không chạy trong khi heartbeat OK (workspace=${this.workspaceId}) — kết nối lại`);
+        this.socketIOClient.reconnectNow('health check');
+    }
+
+    private handleSocketStatus(gen: number, sioConnected: boolean, info?: SocketStatusInfo): void {
+        if (gen !== this.generation) return;
+        if (this.lastSocketConnected !== sioConnected) {
+            this.lastSocketConnected = sioConnected;
+            Logger.log(`[HttpClientService] Socket.IO ${sioConnected ? '🟢' : '🔴'} (workspace=${this.workspaceId}${info?.reason ? `, ${info.reason}` : ''})`);
+        }
+        if (sioConnected && socketResyncNeeded(info?.gapMs)) {
+            this.onResync?.('socket-reconnect', info!.gapMs!);
+        }
+    }
+
+    /** Token rejected by Boss → stop heartbeat + socket (retrying is pointless), report authExpired. */
+    private handleAuthExpired(source: string, message: string): void {
+        if (this.authExpired) return;
+        this.authExpired = true;
+        this.connected = false;
+        this.latencyMs = 0;
+        this.pendingWakeResync = false;
+        this.stopHeartbeat();
+        this.socketIOClient.stop();
+        Logger.warn(`[HttpClientService] Phiên đăng nhập hết hạn (${source}: ${message}) — dừng heartbeat + Socket.IO, chờ đăng nhập lại (workspace=${this.workspaceId})`);
+        this.onStatusChange?.(false, 0, { authExpired: true, reason: message });
+    }
+
+    /** Heartbeat / registration returns 401 (Boss: authenticateRequest() = null). */
+    private isAuthFailure(result: any): boolean {
+        if (!result || result.success) return false;
+        if (result.__httpStatus === 401) return true;
+        return /^unauthori[sz]ed$/i.test(String(result.error || '').trim());
     }
 
     // ─── Proxy actions through Boss ──────────────────────────────────
 
-    public async proxyAction(channel: string, params: any): Promise<any> {
+    public async proxyAction(channel: string, params: any, timeoutMs = 30000): Promise<any> {
         if (!this.connected) {
-            throw new Error('Chưa kết nối tới BOSS');
+            throw new Error(tr('Chưa kết nối tới BOSS'));
         }
 
         return this.httpPost(
             `${this.bossUrl}/api/proxy/action`,
             { channel, params },
             { Authorization: `Bearer ${this.token}` },
-            30000
+            timeoutMs > 0 ? timeoutMs : 30000
         );
     }
 
@@ -253,10 +340,10 @@ class HttpClientService {
 
     // ─── Callbacks ────────────────────────────────────────────────────
 
-    public setOnStatusChange(cb: (connected: boolean, latency: number) => void): void {
+    public setOnStatusChange(cb: (connected: boolean, latency: number, info?: ServiceStatusInfo) => void): void {
         this.onStatusChange = cb;
     }
-    public setOnInitialState(cb: (data: any) => void): void {
+    public setOnInitialState(cb: (data: any, meta?: SnapshotMeta) => void): void {
         this.onInitialState = cb;
     }
     public setOnAccountAccessUpdate(cb: (data: any) => void): void {
@@ -265,28 +352,36 @@ class HttpClientService {
     public setOnPermissionUpdate(cb: (data: any) => void): void {
         this.onPermissionUpdate = cb;
     }
+    /** Connection recovered after a gap longer than RESYNC_GAP_MS, the machine woke from sleep, or the catch-up was insufficient → the renderer reloads its data. */
+    public setOnResync(cb: (reason: EmployeeResyncReason, gapMs: number) => void): void {
+        this.onResync = cb;
+    }
     public setWorkspaceId(id: string): void {
         this.workspaceId = id;
     }
 
     // ─── Snapshot ─────────────────────────────────────────────────────
 
-    /** Request fresh account/employee snapshot from Boss (for SSE reconnect recovery) */
-    public async requestSnapshot(): Promise<{ success: boolean; snapshot?: any; error?: string }> {
+    /** Request fresh account/employee snapshot from Boss (reconnect recovery / 403 ACCOUNT_FORBIDDEN) */
+    public async requestSnapshot(meta?: SnapshotMeta): Promise<{ success: boolean; snapshot?: any; error?: string }> {
         if (!this.connected) {
-            return { success: false, error: 'Chưa kết nối tới BOSS' };
+            return { success: false, error: tr('Chưa kết nối tới BOSS') };
         }
+        const gen = this.generation;
         try {
             const result = await this.httpGet(
                 `${this.bossUrl}/api/sync/snapshot`,
                 { Authorization: `Bearer ${this.token}` },
                 15000
             );
+            if (gen !== this.generation) {
+                return { success: false, error: tr('Đã huỷ kết nối') };
+            }
             if (!result?.success || !result?.snapshot) {
                 return { success: false, error: result?.error || 'Snapshot failed' };
             }
             // Forward snapshot to renderer as initialState (refreshes account status)
-            this.onInitialState?.(result.snapshot);
+            this.onInitialState?.(result.snapshot, meta);
             Logger.log(`[HttpClientService] Snapshot refreshed: assigned=${result.snapshot.assignedAccounts?.length || 0}, online=${result.snapshot.onlineAccounts?.length || 0}`);
             return { success: true, snapshot: result.snapshot };
         } catch (err: any) {
@@ -380,8 +475,16 @@ class HttpClientService {
         }
         if (channel === 'relay:kicked') {
             Logger.log(`[HttpClientService] Kicked by boss: ${data?.reason}`);
+            // disconnect() clears the callbacks, so keep them first to still be able to notify the manager/renderer
+            const notify = this.onStatusChange;
             this.disconnect();
-            this.onStatusChange?.(false, 0);
+            notify?.(false, 0, { kicked: true, reason: data?.reason || tr('Bị ngắt kết nối bởi quản lý') });
+            return;
+        }
+
+        // Boss reports that the address (tunnel) changed: switch automatically if the saved address is exactly the old one; always notify the renderer
+        if (channel === BOSS_URL_CHANGED_EVENT) {
+            applyBossUrlAnnouncement(this.workspaceId, data);
             return;
         }
 
@@ -407,6 +510,13 @@ class HttpClientService {
             return;
         }
 
+        // "Xoá khỏi app" (remove from app) from Boss / another employee (scope 'app'): delete it fully from the employee DB, pass the event unchanged to the renderer
+        // (the branch below turns a message into event:undo → shows "đã thu hồi" (unsent), which is wrong for remove-from-app)
+        if (channel === 'event:delete' && data?.scope === 'app' && data?.zaloId && Array.isArray(data?.msgIds) && data.msgIds.length) {
+            this.saveRelayAppDeleteToWorkspaceDb(String(data.zaloId), data.msgIds.map(String), data);
+            return;
+        }
+
         // Persist delete (chat.delete) to employee DB - same as undo, mark as recalled.
         if (channel === 'event:delete' && data?.zaloId && Array.isArray(data?.msgIds) && data.msgIds.length) {
             this.saveRelayRecallToWorkspaceDb('event:delete', data, data.zaloId, data.msgIds.map(String), data.threadId);
@@ -417,7 +527,7 @@ class HttpClientService {
         if (channel === 'relay:messageSentByEmployee' && data?.zaloId && data?.employee_id) {
             try {
                 const DatabaseService = require('../database/DatabaseService').default;
-                const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+                const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
                 const db = DatabaseService.getInstance();
 
                 // Resolve target DB path for this workspace
@@ -476,7 +586,7 @@ class HttpClientService {
         if (channel === 'db:contactAliasChanged' && data) {
             try {
                 const DatabaseService = require('../database/DatabaseService').default;
-                const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+                const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
                 const db = DatabaseService.getInstance();
 
                 let targetDbPath: string | null = null;
@@ -506,8 +616,11 @@ class HttpClientService {
         }
 
         // Persist conversation-level events from Boss to employee's local DB
-        // (labels, pins, quick messages, CRM, pinned conversations, contact settings)
-        if (HttpClientService.FORWARD_CHANNELS.includes(channel)) {
+        // (labels, pins, quick messages, CRM, pinned conversations, contact settings).
+        // The employee UI reads data via REST (DataAccessor): the local DB is only a cache. New channels (Telegram edit / delete
+        // messages, Facebook, library, mark-as-read…) only need to be forwarded; the renderer updates the store from the payload.
+        // Still send to the renderer even when this workspace is running in the background (the store is keyed by zaloId, so accounts do not mix).
+        if (HttpClientService.FORWARD_CHANNELS.has(channel)) {
             this.persistRelayConversationEvent(channel, data);
             // Forward to renderer always. Data was persisted to correct DB via withDbPath above.
             EventBroadcaster.sendDirect(channel, data);
@@ -521,7 +634,7 @@ class HttpClientService {
     private persistRelayConversationEvent(channel: string, data: any): void {
         try {
             const DatabaseService = require('../database/DatabaseService').default;
-            const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+            const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
             const db = DatabaseService.getInstance();
 
             // Resolve workspace DB path
@@ -634,9 +747,11 @@ class HttpClientService {
 
             // ── Contact flags ──
             if (channel === 'db:contactFlagsChanged' && data) {
+                // Employee REST commands emit { zaloId, … }; Boss IPC emits { ownerZaloId, … }
+                const ownerZaloId = data.ownerZaloId || data.zaloId;
                 runOnWsDb(() => {
-                    if (data.ownerZaloId && data.contactId && data.flags) {
-                        db.setContactFlags(data.ownerZaloId, data.contactId, data.flags);
+                    if (ownerZaloId && data.contactId && data.flags) {
+                        db.setContactFlags(ownerZaloId, data.contactId, data.flags);
                     }
                 });
                 return;
@@ -662,9 +777,9 @@ class HttpClientService {
         }
     }
 
-    // ─── Socket.IO client — thay thế toàn bộ SSE ────────────────
-    // HttpClientService dùng SocketIOClient cho real-time event.
-    // SSE đã được xoá. Xem src/services/socket/SocketIOClient.ts
+    // ─── Socket.IO client: replaces all of SSE ────────────────
+    // HttpClientService uses SocketIOClient for real-time events.
+    // SSE has been removed. See src/services/socket/SocketIOClient.ts
 
 
     // ─── Heartbeat ────────────────────────────────────────────────────
@@ -678,7 +793,7 @@ class HttpClientService {
     private saveRelayReactionToWorkspaceDb(zaloId: string, reaction: any): void {
         try {
             const DatabaseService = require('../database/DatabaseService').default;
-            const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+            const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
             const db = DatabaseService.getInstance();
             const wm = WorkspaceManager.getInstance();
 
@@ -690,16 +805,8 @@ class HttpClientService {
                 ? String(rMsg[0].gMsgID || rMsg[0].cMsgID || '')
                 : String(rData.msgId || reaction.msgId || '');
             const rawIcon: string = rData.content?.rIcon || reaction.content?.rIcon || reaction.rIcon || rData.rIcon || '';
-            const ICON_MAP: Record<string, string> = {
-                '/-heart': '❤️', '/-strong': '👍', ':>': '😆', ':o': '😮',
-                ':-((':  '😢', ':-h': '😡', ':-*': '😘', ":')": '😂',
-                '/-shit': '💩', '/-rose': '🌹', '/-break': '💔', '/-weak': '👎',
-                ';xx': '😍', ';-/': '😕', ';-)': '😉', '/-fade': '🥱',
-                '_()_': '🙏', '/-no': '🙅', '/-ok': '👌', '/-v': '✌️',
-                '/-thanks': '🙏', '/-punch': '👊', ':-bye': '👋', ':((': '😭',
-                ':))': '😁', '$-)': '🤑',
-            };
-            const emoji = ICON_MAP[rawIcon] || rawIcon;
+            const emoji = zaloReactionIconToEmoji(rawIcon);
+            const threadId = String(reaction.threadId || rData.idTo || rData.threadId || '') || undefined;
 
             if (!userId || !targetMsgId) {
                 Logger.warn(`[HttpClientService] saveRelayReaction: missing userId or targetMsgId`);
@@ -720,11 +827,11 @@ class HttpClientService {
 
             if (needSwitch) {
                 db.withDbPath(targetDbPath!, () => {
-                    db.updateMessageReaction(zaloId, targetMsgId, userId, emoji);
+                    db.updateMessageReaction(zaloId, targetMsgId, userId, emoji, threadId);
                 });
                 Logger.log(`[HttpClientService] Saved relay reaction to ${targetDbPath} via withDbPath`);
             } else {
-                db.updateMessageReaction(zaloId, targetMsgId, userId, emoji);
+                db.updateMessageReaction(zaloId, targetMsgId, userId, emoji, threadId);
                 Logger.log(`[HttpClientService] Saved relay reaction to active DB (our workspace)`);
             }
 
@@ -740,10 +847,27 @@ class HttpClientService {
      * Called for event:undo and event:delete - both just mark messages as recalled.
      * Uses withDbPath to target the correct DB when another workspace is active.
      */
+    /** "Xoá khỏi app" (remove from app) from Boss: delete the message from the employee workspace DB (the right DB even when another workspace is open), then notify the renderer. */
+    private saveRelayAppDeleteToWorkspaceDb(zaloId: string, msgIds: string[], data: any): void {
+        try {
+            const DatabaseService = require('../database/DatabaseService').default;
+            const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
+            const db = DatabaseService.getInstance();
+            const ws = this.workspaceId ? WorkspaceManager.getInstance().getWorkspaceById(this.workspaceId) : null;
+            const targetDbPath = ws ? WorkspaceManager.getInstance().resolveDbPath(ws.dbPath || 'deplao-tool.db') : null;
+            const doDelete = () => db.deleteMessages(zaloId, msgIds, data?.threadId ? String(data.threadId) : undefined);
+            if (targetDbPath && targetDbPath !== db.getDbPath()) db.withDbPath(targetDbPath, doDelete);
+            else doDelete();
+        } catch (err: any) {
+            Logger.warn(`[HttpClientService] saveRelayAppDelete error: ${err.message}`);
+        }
+        EventBroadcaster.sendDirect('event:delete', data);
+    }
+
     private saveRelayRecallToWorkspaceDb(_channel: string, _originalData: any, zaloId: string, msgIds: string[], threadId?: string): void {
         try {
             const DatabaseService = require('../database/DatabaseService').default;
-            const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+            const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
             const db = DatabaseService.getInstance();
             const wm = WorkspaceManager.getInstance();
 
@@ -760,7 +884,7 @@ class HttpClientService {
 
             const doRecall = () => {
                 for (const msgId of msgIds) {
-                    db.markMessageRecalled(zaloId, msgId);
+                    db.markMessageRecalled(zaloId, msgId, threadId || undefined);
                     if (threadId) {
                         try { db.updateLastMessageIfRecalled(zaloId, threadId, msgId); } catch {}
                     }
@@ -796,7 +920,7 @@ class HttpClientService {
     private saveRelayMessageToWorkspaceDb(zaloId: string, message: any): void {
         try {
             const DatabaseService = require('../database/DatabaseService').default;
-            const WorkspaceManager = require('../../utils/WorkspaceManager').default;
+            const WorkspaceManager = require('../../utils/app/WorkspaceManager').default;
             const db = DatabaseService.getInstance();
             const wm = WorkspaceManager.getInstance();
 
@@ -854,51 +978,79 @@ class HttpClientService {
     private startHeartbeat(): void {
         this.stopHeartbeat();
         this.consecutiveHeartbeatFailures = 0;
-        this.heartbeatTimer = setInterval(async () => {
-            // Kể cả khi đã disconnected → vẫn thử heartbeat để tự reconnect
-            const start = Date.now();
-            try {
-                const sioConnected = this.socketIOClient.isConnected();
-                const result = await this.httpPost(
-                    `${this.bossUrl}/api/auth/heartbeat`,
-                    { callbackUrl: this.callbackUrl, sioConnected },
-                    { Authorization: `Bearer ${this.token}` },
-                    10000
-                );
+        this.firstHeartbeatFailureAt = 0;
+        // Even when already disconnected → still try the heartbeat to reconnect automatically
+        this.heartbeatTimer = setInterval(() => { void this.runHeartbeat(); }, HttpClientService.HEARTBEAT_INTERVAL_MS);
+    }
 
-                if (result.success) {
-                    this.latencyMs = Date.now() - start;
-                    // Nếu trước đó đang disconnected mà heartbeat thành công → reconnect!
-                    if (!this.connected) {
-                        this.connected = true;
-                        Logger.log('[HttpClientService] ✅ Reconnected via heartbeat');
-                    }
-                    this.consecutiveHeartbeatFailures = 0;
-                    this.onStatusChange?.(true, this.latencyMs);
-                } else {
-                    this.consecutiveHeartbeatFailures++;
-                    if (this.connected) this.onStatusChange?.(false, 0);
-                    if (this.consecutiveHeartbeatFailures >= HttpClientService.MAX_HEARTBEAT_FAILURES) {
-                        if (this.connected) {
-                            Logger.warn(`[HttpClientService] ${this.consecutiveHeartbeatFailures} consecutive heartbeat failures - marking disconnected`);
-                            this.connected = false;
-                            this.onStatusChange?.(false, 0);
-                        }
-                    }
-                }
-            } catch (err) {
-                this.latencyMs = 0;
-                this.consecutiveHeartbeatFailures++;
-                if (this.connected) this.onStatusChange?.(false, 0);
-                if (this.consecutiveHeartbeatFailures >= HttpClientService.MAX_HEARTBEAT_FAILURES) {
-                    if (this.connected) {
-                        Logger.warn(`[HttpClientService] ${this.consecutiveHeartbeatFailures} consecutive heartbeat failures (error) - marking disconnected`);
-                        this.connected = false;
-                        this.onStatusChange?.(false, 0);
-                    }
-                }
+    /** One heartbeat tick (every 15 s, or called right away when the machine wakes from sleep); never runs overlapping. */
+    private async runHeartbeat(): Promise<void> {
+        if (this.heartbeatInFlight || this.authExpired || !this.bossUrl) return;
+        const gen = this.generation;
+        this.heartbeatInFlight = true;
+        const start = Date.now();
+        try {
+            const sioConnected = this.socketIOClient.isConnected();
+            const result = await this.httpPost(
+                `${this.bossUrl}/api/auth/heartbeat`,
+                { callbackUrl: this.callbackUrl, sioConnected },
+                { Authorization: `Bearer ${this.token}` },
+                10000
+            );
+            if (gen !== this.generation) return;
+            if (result?.success) {
+                this.onHeartbeatOk(Date.now() - start);
+            } else {
+                this.onHeartbeatFailure(start, result?.error || 'heartbeat failed', this.isAuthFailure(result));
             }
-        }, 15_000);
+        } catch (err: any) {
+            if (gen !== this.generation) return;
+            this.onHeartbeatFailure(start, err?.message || 'heartbeat error', false);
+        } finally {
+            if (gen === this.generation) this.heartbeatInFlight = false;
+        }
+    }
+
+    private onHeartbeatOk(latency: number): void {
+        const now = Date.now();
+        const failuresBefore = this.consecutiveHeartbeatFailures;
+        const gapMs = this.firstHeartbeatFailureAt ? now - this.firstHeartbeatFailureAt : 0;
+        const resyncReason = heartbeatResyncReason({ failuresBefore, gapMs, pendingWake: this.pendingWakeResync });
+
+        this.latencyMs = latency;
+        this.consecutiveHeartbeatFailures = 0;
+        this.consecutiveAuthFailures = 0;
+        this.firstHeartbeatFailureAt = 0;
+        this.pendingWakeResync = false;
+        // If it was disconnected before and the heartbeat now succeeds → reconnect!
+        if (!this.connected) {
+            this.connected = true;
+            Logger.log(`[HttpClientService] ✅ Reconnected via heartbeat (sau ${failuresBefore} lần lỗi, ${Math.round(gapMs / 1000)}s)`);
+        }
+        this.onStatusChange?.(true, latency);
+
+        // Boss was unreachable just now: Socket.IO may be waiting in a long backoff → reopen it right away
+        if (failuresBefore > 0 && !this.socketIOClient.isConnected()) {
+            this.socketIOClient.reconnectNow('heartbeat hồi phục');
+        }
+        if (resyncReason) this.onResync?.(resyncReason, gapMs);
+    }
+
+    private onHeartbeatFailure(start: number, error: string, authFailure: boolean): void {
+        this.latencyMs = 0;
+        if (!this.firstHeartbeatFailureAt) this.firstHeartbeatFailureAt = start;
+        this.consecutiveHeartbeatFailures++;
+        this.consecutiveAuthFailures = authFailure ? this.consecutiveAuthFailures + 1 : 0;
+        if (authFailure && this.consecutiveAuthFailures >= HttpClientService.AUTH_FAILURES_BEFORE_EXPIRED) {
+            this.handleAuthExpired('heartbeat 401', error);
+            return;
+        }
+        if (this.connected) this.onStatusChange?.(false, 0);
+        if (this.consecutiveHeartbeatFailures >= HttpClientService.MAX_HEARTBEAT_FAILURES && this.connected) {
+            Logger.warn(`[HttpClientService] ${this.consecutiveHeartbeatFailures} consecutive heartbeat failures - marking disconnected (${error})`);
+            this.connected = false;
+            this.onStatusChange?.(false, 0);
+        }
     }
 
     private stopHeartbeat(): void {
@@ -922,8 +1074,8 @@ class HttpClientService {
             if (hostname.endsWith('.loca.lt') || hostname.endsWith('.localtunnel.me')) {
                 return { 'bypass-tunnel-reminder': 'true' };
             }
-            // ngrok free domains chèn trang cảnh báo trình duyệt → header này bỏ qua,
-            // trả JSON trực tiếp thay vì HTML interstitial.
+            // ngrok free domains insert a browser warning page → this header skips it,
+            // and returns JSON directly instead of the HTML interstitial.
             if (hostname.endsWith('.ngrok-free.dev') || hostname.endsWith('.ngrok-free.app') || hostname.endsWith('.ngrok.app') || hostname.endsWith('.ngrok.io')) {
                 return { 'ngrok-skip-browser-warning': 'true' };
             }
@@ -942,7 +1094,7 @@ class HttpClientService {
             Logger.warn('[HttpClientService] Received HTML response instead of JSON (tunnel interstitial?)');
             return {
                 success: false,
-                error: 'URL tunnel cần xác nhận trình duyệt. Vui lòng mở địa chỉ Boss trong trình duyệt một lần để kích hoạt, sau đó thử lại.',
+                error: tr('URL tunnel cần xác nhận trình duyệt. Vui lòng mở địa chỉ Boss trong trình duyệt một lần để kích hoạt, sau đó thử lại.'),
             };
         }
         try {
@@ -950,6 +1102,19 @@ class HttpClientService {
         } catch {
             return { success: false, error: 'Invalid JSON response' };
         }
+    }
+
+    /**
+     * Attach the HTTP status to the parsed result as a NON-enumerable property (`__httpStatus`)
+     * → detects a 401 without it leaking into IPC / JSON (structured clone skips non-enumerable properties).
+     */
+    private withHttpStatus(parsed: any, statusCode?: number): any {
+        if (parsed && typeof parsed === 'object' && statusCode) {
+            try {
+                Object.defineProperty(parsed, '__httpStatus', { value: statusCode, enumerable: false, configurable: true });
+            } catch { /* ignore */ }
+        }
+        return parsed;
     }
 
     private httpPost(url: string, body: any, headers: Record<string, string> = {}, timeout = 15000): Promise<any> {
@@ -977,7 +1142,7 @@ class HttpClientService {
                     (res: http.IncomingMessage) => {
                         let data = '';
                         res.on('data', (chunk: Buffer) => { data += chunk.toString(); });
-                        res.on('end', () => resolve(this.parseJsonResponse(data)));
+                        res.on('end', () => resolve(this.withHttpStatus(this.parseJsonResponse(data), res.statusCode)));
                     }
                 );
 
@@ -1051,7 +1216,7 @@ class HttpClientService {
                     (res: http.IncomingMessage) => {
                         let data = '';
                         res.on('data', (chunk: Buffer) => { data += chunk.toString(); });
-                        res.on('end', () => resolve(this.parseJsonResponse(data)));
+                        res.on('end', () => resolve(this.withHttpStatus(this.parseJsonResponse(data), res.statusCode)));
                     }
                 );
 

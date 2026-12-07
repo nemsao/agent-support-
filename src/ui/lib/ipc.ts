@@ -428,6 +428,30 @@ declare global {
         getPendingQuoteReplies:  (params: { assistantId: string; accountId: string; threadId: string }) => Promise<{ success: boolean; replies: any[]; error?: string }>;
         completeQuoteReplies:    (params: { assistantId: string; accountId: string; threadId: string; replyIds: string[] }) => Promise<{ success: boolean; count: number; error?: string }>;
       };
+      quote: {
+        getConfig:    () => Promise<{ success: boolean; config?: any; error?: string }>;
+        saveConfig:   (config: any) => Promise<{ success: boolean; config?: any; error?: string }>;
+        listRequests: (limit?: number) => Promise<{ success: boolean; requests?: any[]; error?: string }>;
+        getRequest:   (requestId: string) => Promise<{ success: boolean; request?: any; error?: string }>;
+        approve:      (requestId: string) => Promise<{ success: boolean; error?: string }>;
+        reject:       (requestId: string, reason?: string) => Promise<{ success: boolean; error?: string }>;
+        setItemPrice: (requestId: string, itemId: string, unitPrice: number) => Promise<{ success: boolean; error?: string }>;
+        regenerate:   (requestId: string) => Promise<{ success: boolean; error?: string }>;
+        openDocument: (requestId: string) => Promise<{ success: boolean; error?: string }>;
+      };
+      fbComment: {
+        getConfig:   () => Promise<{ success: boolean; config?: any; status?: any; error?: string }>;
+        saveConfig:  (config: any) => Promise<{ success: boolean; config?: any; error?: string }>;
+        getStatus:   () => Promise<{ success: boolean; status?: any; error?: string }>;
+        listReplies: (limit?: number, status?: string) => Promise<{ success: boolean; replies?: any[]; error?: string }>;
+        runNow:      () => Promise<{ success: boolean; status?: any; error?: string }>;
+        connect:     () => Promise<{ success: boolean; pages?: any[]; status?: any; config?: any; error?: string }>;
+        approve:     (key: string, reply?: string) => Promise<{ success: boolean; error?: string }>;
+        updateReply: (key: string, reply: string) => Promise<{ success: boolean; error?: string }>;
+        skip:        (key: string) => Promise<{ success: boolean; error?: string }>;
+        allowResend: (key: string) => Promise<{ success: boolean; error?: string }>;
+        confirmSent: (key: string) => Promise<{ success: boolean; error?: string }>;
+      };
       tunnel: {
         start:  () => Promise<{ success: boolean; url?: string; error?: string }>;
         stop:   () => Promise<{ success: boolean; error?: string }>;
@@ -810,6 +834,8 @@ export const ipc = {
   workflow: window.electronAPI?.workflow,
   integration: window.electronAPI?.integration,
   ai: window.electronAPI?.ai,
+  quote: window.electronAPI?.quote,
+  fbComment: window.electronAPI?.fbComment,
   tunnel: window.electronAPI?.tunnel,
   employee: window.electronAPI?.employee,
   workspace: window.electronAPI?.workspace,

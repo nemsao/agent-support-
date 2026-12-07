@@ -3391,6 +3391,20 @@ class WorkflowEngineService {
     return [...this.workflows.values()];
   }
 
+  /**
+   * Run one action node outside a workflow so other services (quote pipeline)
+   * reuse the channel send paths, including Facebook E2EE and the per-account
+   * send queue. `cfg` is used as-is; templates are not rendered.
+   */
+  public async runAction(type: NodeType, cfg: Record<string, any>, pageId: string, trigger: any = {}): Promise<Record<string, any>> {
+    const node: WorkflowNode = { id: `adhoc_${type}`, type, position: { x: 0, y: 0 }, config: cfg };
+    const ctx: ExecutionContext = {
+      trigger, nodes: {}, variables: {}, pageId,
+      skippedNodes: new Set(), _wfNodes: [node], _wfName: 'adhoc',
+    };
+    return this.executeNode(node, cfg, ctx, { id: 'adhoc', name: 'adhoc', nodes: [node], edges: [] } as any);
+  }
+
   // ─── Structured AI response helpers ───────────────────────────────────────
 
   /**

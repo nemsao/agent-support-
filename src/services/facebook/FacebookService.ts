@@ -159,7 +159,14 @@ export class FacebookService {
       const service = new FacebookService(instanceKey, cookie, proxyId);
       FacebookService.instances.set(instanceKey, service);
       // Tự động kết nối
-      await service.connect();
+      try {
+        await service.connect();
+      } catch (err) {
+        // Không giữ instance hỏng: lần kết nối lại sau phải tạo mới và connect thật.
+        FacebookService.instances.delete(instanceKey);
+        await service.disconnect().catch(() => {});
+        throw err;
+      }
     }
     return FacebookService.instances.get(instanceKey)!;
   }

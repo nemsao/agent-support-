@@ -435,19 +435,20 @@ export function registerFacebookIpc(): void {
         proxyId = accRow?.proxy_id ?? null;
       } catch { proxyId = null; }
 
-      // Test cookie health trước
       const cookie = secureGet(fbCookieKey(internalId)) || account.cookie_encrypted;
       if (!cookie) return { success: false, error: 'No cookie found for this account' };
 
+      // connect() tự kiểm tra session qua proxy của tài khoản; không tải trang chủ thêm lần nữa.
+      let service: FacebookService;
       try {
-        const { checkCookieAlive } = require('../../src/services/facebook/FacebookSession');
-        const alive = await checkCookieAlive(cookie);
-        if (!alive) return { success: false, error: 'Cookie đã hết hạn. Vui lòng đăng nhập lại Facebook và copy cookie mới.' };
-      } catch (healthErr: any) {
-        Logger.warn(`[facebookIpc] fb:connect health check failed: ${healthErr.message}, proceeding anyway`);
+        service = await FacebookConnectionManager.getOrCreate(internalId, cookie, proxyId);
+      } catch (connectErr: any) {
+        if (isFBSessionError(connectErr.message)) {
+          return { success: false, error: 'Cookie đã hết hạn hoặc Facebook yêu cầu xác minh. Vui lòng đăng nhập lại Facebook và copy cookie mới.' };
+        }
+        throw connectErr;
       }
-
-      const service = await FacebookConnectionManager.getOrCreate(internalId, cookie, proxyId);
+      reconnectState.delete(internalId);
 
       // Reset retry count để lần mất kết nối sau bắt đầu lại từ attempt 0
       if (service.isConnected()) {
@@ -469,6 +470,7 @@ export function registerFacebookIpc(): void {
     try {
       const internalId = resolveInternalId(accountId);
       await FacebookConnectionManager.disconnect(internalId);
+      reconnectState.delete(internalId);
       DatabaseService.getInstance().updateFBAccountStatus(internalId, 'disconnected');
       return { success: true };
     } catch (err: any) {
@@ -1985,62 +1987,113 @@ ipcMain.handle('fb:setGroupLink', async (_event, params: {
   }
 });
 
+/** Homepage loaded but without a logged-in session: cookie expired or a checkpoint. Retrying will not help. */
+function isFBSessionError(message: string): boolean {
+  return /Missing required session fields|FacebookID is not numeric/i.test(message || '');
+}
+
+// Retry delays after a failed (re)connect: 1, 3, 10, 30 minutes, then hourly.
+const RECONNECT_BACKOFF_MIN = [1, 3, 10, 30, 60];
+const WATCHDOG_MS = 2 * 60_000;
+/** A 'disconnected' listener gets this long to recover by itself before the supervisor steps in. */
+const DISCONNECTED_GRACE_MS = 10 * 60_000;
+const reconnectState = new Map<string, { attempts: number; nextAt: number; badSince: number; reason?: string }>();
+let watchdogStarted = false;
+
+/** Connect one account. Returns 'ok', 'session' (needs re-login, never retried) or 'retry'. */
+async function connectFBAccount(acc: any): Promise<'ok' | 'session' | 'retry'> {
+  const cookie = secureGet(fbCookieKey(acc.id)) || acc.cookie_encrypted;
+  if (!cookie) {
+    Logger.warn(`[facebookIpc] reconnect ${acc.id}: no cookie found, skipping`);
+    return 'session';
+  }
+  let proxyId: number | null | undefined;
+  try {
+    const accRow = DatabaseService.getInstance().queryOne<any>('SELECT proxy_id FROM accounts WHERE zalo_id = ?', [acc.facebook_id || acc.id]);
+    proxyId = accRow?.proxy_id ?? null;
+  } catch { proxyId = null; }
+  try {
+    // connect() validates the session through the account's own proxy.
+    const service = await FacebookConnectionManager.getOrCreate(acc.id, cookie, proxyId);
+    if (service.isConnected()) service.resetListenerRetryCount?.();
+    reconnectState.delete(acc.id);
+    Logger.log(`[facebookIpc] reconnect ${acc.id}: connected`);
+    return 'ok';
+  } catch (err: any) {
+    if (isFBSessionError(err.message)) {
+      Logger.warn(`[facebookIpc] reconnect ${acc.id}: session invalid (${err.message}); needs re-login, not retrying`);
+      reconnectState.set(acc.id, { attempts: 0, nextAt: Infinity, badSince: Date.now(), reason: 'cookie_expired' });
+      try { EventBroadcaster.broadcastListenerDead(acc.facebook_id || acc.id, 'cookie_expired'); } catch {}
+      return 'session';
+    }
+    const prev = reconnectState.get(acc.id);
+    const attempts = (prev?.attempts || 0) + 1;
+    const delayMin = RECONNECT_BACKOFF_MIN[Math.min(attempts - 1, RECONNECT_BACKOFF_MIN.length - 1)];
+    reconnectState.set(acc.id, { attempts, nextAt: Date.now() + delayMin * 60_000, badSince: prev?.badSince || Date.now(), reason: err.message });
+    Logger.warn(`[facebookIpc] reconnect ${acc.id}: ${err.message} → retry #${attempts} in ${delayMin} min`);
+    return 'retry';
+  }
+}
+
+/**
+ * Keeps wanted accounts online: retries failed connects with backoff and
+ * rebuilds services whose listener died (error) or stayed disconnected past
+ * the grace period. Accounts the user disconnected are not wanted anymore.
+ */
+async function reconnectWatchdog(): Promise<void> {
+  const now = Date.now();
+  for (const acc of DatabaseService.getInstance().getFBAccounts()) {
+    if (!FacebookConnectionManager.isWanted(acc.id)) continue;
+    const service = FacebookConnectionManager.get(acc.id);
+    const status = service?.getStatus();
+    const state = reconnectState.get(acc.id);
+    if (status === 'connected' || status === 'connecting') { reconnectState.delete(acc.id); continue; }
+    if (status === 'cookie_expired' || state?.reason === 'cookie_expired') continue;
+    if (status === 'disconnected') {
+      // The MQTT listener retries on its own; give it time first.
+      const badSince = state?.badSince || now;
+      if (!state) reconnectState.set(acc.id, { attempts: 0, nextAt: badSince + DISCONNECTED_GRACE_MS, badSince });
+      if (now - badSince < DISCONNECTED_GRACE_MS) continue;
+    }
+    if (state && state.nextAt > now) continue;
+    Logger.log(`[facebookIpc] watchdog: reconnecting ${acc.id} (status=${status || 'none'})`);
+    await connectFBAccount(acc);
+  }
+}
+
 /**
  * Auto-reconnect tất cả FB accounts khi app khởi động.
  * - Bỏ qua account đã connected
- * - Test cookie health trước khi connect
- * - Nếu cookie expired → bỏ qua (không thử)
+ * - Không tải trang chủ riêng để "test cookie": connect() đã kiểm tra session qua đúng proxy
+ * - Cookie hết hạn → không thử lại; lỗi mạng/tạm thời → thử lại theo backoff
+ * - Giãn cách vài giây giữa các account để không đăng nhập dồn dập cùng lúc
  */
 export async function reconnectAllFBAccounts(): Promise<void> {
   try {
     const accounts = DatabaseService.getInstance().getFBAccounts();
     Logger.log(`[facebookIpc] reconnectAllFBAccounts: ${accounts.length} FB accounts found`);
-    for (const acc of accounts) {
+    for (const [index, acc] of accounts.entries()) {
       try {
-        // Bỏ qua account đã connected
         const existing = FacebookConnectionManager.get(acc.id);
         if (existing && existing.isConnected()) {
           Logger.log(`[facebookIpc] reconnectAllFBAccounts ${acc.id}: already connected, skipping`);
           continue;
         }
-
-        const cookie = secureGet(fbCookieKey(acc.id)) || acc.cookie_encrypted;
-        if (!cookie) {
-          Logger.warn(`[facebookIpc] reconnectAllFBAccounts ${acc.id}: no cookie found, skipping`);
-          continue;
-        }
-
-        // Test cookie health trước khi connect
-        try {
-          const { checkCookieAlive } = require('../../src/services/facebook/FacebookSession');
-          const alive = await checkCookieAlive(cookie);
-          if (!alive) {
-            Logger.warn(`[facebookIpc] reconnectAllFBAccounts ${acc.id}: cookie expired, skipping`);
-            continue;
-          }
-        } catch (healthErr: any) {
-          Logger.warn(`[facebookIpc] reconnectAllFBAccounts ${acc.id}: health check failed: ${healthErr.message}, trying anyway`);
-        }
-
-        // Đọc proxy_id từ unified accounts table
-        let proxyId: number | null | undefined;
-        try {
-          const accRow = DatabaseService.getInstance().queryOne<any>('SELECT proxy_id FROM accounts WHERE zalo_id = ?', [acc.facebook_id || acc.id]);
-          proxyId = accRow?.proxy_id ?? null;
-        } catch { proxyId = null; }
-
-        const service = await FacebookConnectionManager.getOrCreate(acc.id, cookie, proxyId);
-        // Reset retry count sau khi connect thành công
-        if (service.isConnected()) {
-          service.resetListenerRetryCount?.();
-        }
-        Logger.log(`[facebookIpc] reconnectAllFBAccounts ${acc.id}: connected successfully`);
+        if (index > 0) await new Promise(resolve => setTimeout(resolve, 2000 + Math.random() * 4000));
+        FacebookConnectionManager.markWanted(acc.id);
+        await connectFBAccount(acc);
       } catch (err: any) {
         Logger.warn(`[facebookIpc] reconnectAllFBAccounts ${acc.id}: ${err.message}`);
       }
     }
   } catch (err: any) {
     Logger.warn(`[facebookIpc] reconnectAllFBAccounts error: ${err.message}`);
+  }
+  if (!watchdogStarted) {
+    watchdogStarted = true;
+    setInterval(() => {
+      reconnectWatchdog().catch(err => Logger.warn(`[facebookIpc] watchdog error: ${err.message}`));
+    }, WATCHDOG_MS).unref?.();
   }
 }
 

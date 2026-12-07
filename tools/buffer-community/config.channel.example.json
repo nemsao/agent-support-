@@ -1,0 +1,12 @@
+{
+  "scope": "channel",
+  "communityUrl": "https://publish.buffer.com/channels/6a7046e099afb44349f16378/community",
+  "facebookPageId": "122104069077415026",
+  "pageName": "cctv aumatic",
+  "defaultReply": "Cảm ơn bạn đã quan tâm bài viết của mình nhé!",
+  "rules": [],
+  "maxRepliesPerRun": 3,
+  "pollSeconds": 120,
+  "maxScrollPages": 100,
+  "confirmationTimeoutMs": 45000
+}

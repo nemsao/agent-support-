@@ -1,0 +1,19 @@
+{
+  "name": "deplao-buffer-community-automation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Automate Buffer Community using its website and observe the internal GraphQL requests.",
+  "scripts": {
+    "login": "node cli.cjs login",
+    "preview": "node cli.cjs run",
+    "send": "node cli.cjs run --send",
+    "watch": "node cli.cjs run --send --watch",
+    "login:page": "node cli.cjs login --config config.channel.example.json",
+    "preview:page": "node cli.cjs run --config config.channel.example.json",
+    "send:page": "node cli.cjs run --send --config config.channel.example.json",
+    "watch:page": "node cli.cjs run --send --watch --config config.channel.example.json",
+    "test": "node --test test/*.test.cjs"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": { "playwright-core": "1.64.1" }
+}

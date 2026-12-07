@@ -44,7 +44,9 @@ export default class QuoteReplyAgentService {
       try {
         // Resume only events already received and not completed. Opening the app
         // must not scan historical messages and manufacture new notifications.
-        const tasks = database.queryOtherDb(dbPath, db => db.prepare(`SELECT DISTINCT task_id FROM ai_zalo_quote_replies WHERE status = 'pending'`).all());
+        // pipeline_quote tasks belong to QuotePipelineService.
+        const tasks = database.queryOtherDb(dbPath, db => db.prepare(`SELECT DISTINCT r.task_id FROM ai_zalo_quote_replies r
+          JOIN ai_zalo_tasks t ON t.id = r.task_id WHERE r.status = 'pending' AND t.task_type = 'quote'`).all());
         for (const task of tasks as any[]) this.wake(dbPath, task.task_id);
       } catch (error: any) {
         Logger.warn(`[QuoteReplyAgent] recovery: ${error.message}`);
@@ -80,7 +82,7 @@ export default class QuoteReplyAgentService {
       const replies = db.prepare(`SELECT r.id, r.content, d.display_name FROM ai_zalo_quote_replies r
         JOIN ai_zalo_deliveries d ON d.id = r.delivery_id
         WHERE r.task_id = ? AND r.status = 'pending' ORDER BY r.created_at, r.rowid LIMIT 200`).all(taskId) as any[];
-      if (!task || !replies.length) return null;
+      if (!task || task.task_type !== 'quote' || !replies.length) return null;
       let conversation = db.prepare(`SELECT id FROM ai_conversations WHERE assistant_id = ? AND zalo_id = ? AND thread_id = ? ORDER BY last_message_at DESC LIMIT 1`)
         .get(task.assistant_id, task.source_account_id, task.source_thread_id) as any;
       if (!conversation) {

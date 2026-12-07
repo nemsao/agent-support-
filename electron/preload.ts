@@ -393,6 +393,34 @@ contextBridge.exposeInMainWorld('electronAPI', {
      completeQuoteReplies:    (params: any) => ipcRenderer.invoke('ai:completeQuoteReplies', params),
   },
 
+  // ─── Quote pipeline (multi-agent báo giá) ─────────────────────────
+  quote: {
+    getConfig:    () => ipcRenderer.invoke('quote:getConfig'),
+    saveConfig:   (config: any) => ipcRenderer.invoke('quote:saveConfig', { config }),
+    listRequests: (limit?: number) => ipcRenderer.invoke('quote:listRequests', { limit }),
+    getRequest:   (requestId: string) => ipcRenderer.invoke('quote:getRequest', { requestId }),
+    approve:      (requestId: string) => ipcRenderer.invoke('quote:approve', { requestId }),
+    reject:       (requestId: string, reason?: string) => ipcRenderer.invoke('quote:reject', { requestId, reason }),
+    setItemPrice: (requestId: string, itemId: string, unitPrice: number) => ipcRenderer.invoke('quote:setItemPrice', { requestId, itemId, unitPrice }),
+    regenerate:   (requestId: string) => ipcRenderer.invoke('quote:regenerate', { requestId }),
+    openDocument: (requestId: string) => ipcRenderer.invoke('quote:openDocument', { requestId }),
+  },
+
+  // ─── Facebook comment replies (Buffer Community) ──────────────────
+  fbComment: {
+    getConfig:   () => ipcRenderer.invoke('fbComment:getConfig'),
+    saveConfig:  (config: any) => ipcRenderer.invoke('fbComment:saveConfig', { config }),
+    getStatus:   () => ipcRenderer.invoke('fbComment:getStatus'),
+    listReplies: (limit?: number, status?: string) => ipcRenderer.invoke('fbComment:listReplies', { limit, status }),
+    runNow:      () => ipcRenderer.invoke('fbComment:runNow'),
+    connect:     () => ipcRenderer.invoke('fbComment:connect'),
+    approve:     (key: string, reply?: string) => ipcRenderer.invoke('fbComment:approve', { key, reply }),
+    updateReply: (key: string, reply: string) => ipcRenderer.invoke('fbComment:updateReply', { key, reply }),
+    skip:        (key: string) => ipcRenderer.invoke('fbComment:skip', { key }),
+    allowResend: (key: string) => ipcRenderer.invoke('fbComment:allowResend', { key }),
+    confirmSent: (key: string) => ipcRenderer.invoke('fbComment:confirmSent', { key }),
+  },
+
   // ─── Tunnel ───────────────────────────────────────────────────────
   tunnel: {
     start:  () => ipcRenderer.invoke('tunnel:start'),
@@ -844,6 +872,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
       'ai:quoteReply',
       'ai:quoteProcessing',
       'ai:quoteUpdated',
+      'quote:updated',
+      'fbComment:updated',
     ];
     if (validChannels.includes(channel)) {
       const subscription = (_event: any, ...args: any[]) => callback(...args);

@@ -8,6 +8,8 @@ import type { TelegramPeer } from '../../models/telegram';
 import { CHANNEL } from '../../ui/lib/channelHelper';
 import { getTelegramMessagePreview } from '../telegram/TelegramMessagePreview';
 import { AI_ZALO_TRACKING_SCHEMA } from './aiZaloTrackingSchema';
+import { QUOTE_PIPELINE_SCHEMA } from '../quote/quoteSchema';
+import { BUFFER_COMMENT_SCHEMA } from '../facebook/buffer/bufferCommentSchema';
 
 // better-sqlite3: native SQLite - no WASM heap, memory-mapped I/O
 let db: BetterSqlite3.Database | null = null;
@@ -1034,6 +1036,8 @@ class DatabaseService {
         `);
 
         this.exec(AI_ZALO_TRACKING_SCHEMA);
+        this.exec(QUOTE_PIPELINE_SCHEMA);
+        this.exec(BUFFER_COMMENT_SCHEMA);
         // Existing user databases may have been created before quote task types
         // were introduced. Keep old tracked messages classified as ordinary
         // sends so they cannot wake the automatic price collection flow.

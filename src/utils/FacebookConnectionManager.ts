@@ -9,20 +9,42 @@ import Logger from './Logger';
 
 class FacebookConnectionManager {
   private static connections = new Map<string, FacebookService>();
+  /** Accounts that should stay online (auto-reconnect); an explicit disconnect removes them. */
+  private static wanted = new Set<string>();
 
   /**
    * Lấy hoặc tạo FacebookService instance
    * Nếu đã có instance với accountId này → trả về instance cũ
    */
   public static async getOrCreate(accountId: string, cookie: string, proxyId?: number | null): Promise<FacebookService> {
+    this.wanted.add(accountId);
     if (this.connections.has(accountId)) {
       const existing = this.connections.get(accountId)!;
-      if (proxyId !== undefined) existing.setProxy(proxyId);
-      return existing;
+      const status = existing.getStatus();
+      if (status === 'connected' || status === 'connecting') {
+        if (proxyId !== undefined) existing.setProxy(proxyId);
+        return existing;
+      }
+      // Dead (error / cookie_expired / disconnected): returning it would look like
+      // success while nothing is connected, so rebuild it from scratch.
+      Logger.log(`[FacebookConnectionManager] Recreating ${accountId} (status=${status})`);
+      await this.drop(accountId);
     }
     const service = await FacebookService.getInstance(accountId, cookie, proxyId);
     this.connections.set(accountId, service);
     return service;
+  }
+
+  public static isWanted(accountId: string): boolean { return this.wanted.has(accountId); }
+  public static markWanted(accountId: string): void { this.wanted.add(accountId); }
+  public static wantedIds(): string[] { return Array.from(this.wanted); }
+
+  /** Tear down an instance without forgetting that the account should be online. */
+  private static async drop(accountId: string): Promise<void> {
+    const service = this.connections.get(accountId);
+    if (service) await service.disconnect().catch(() => {});
+    FacebookService.removeInstance(accountId);
+    this.connections.delete(accountId);
   }
 
   /**
@@ -36,6 +58,7 @@ class FacebookConnectionManager {
    * Ngắt kết nối 1 account
    */
   public static async disconnect(accountId: string): Promise<void> {
+    this.wanted.delete(accountId);
     const service = this.connections.get(accountId);
     if (service) {
       await service.disconnect();

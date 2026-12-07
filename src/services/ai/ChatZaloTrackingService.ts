@@ -104,7 +104,7 @@ export default class ChatZaloTrackingService {
     if (db.query(`SELECT id FROM ai_zalo_quote_replies WHERE account_id = ? AND thread_id = ? AND thread_type = ? AND message_id = ? LIMIT 1`,
       [accountId, threadId, threadType, msgId]).length) return undefined;
     const deliveries = db.query<any>(`SELECT d.*, t.assistant_id, t.source_account_id, t.source_thread_id FROM ai_zalo_deliveries d JOIN ai_zalo_tasks t ON t.id = d.task_id
-      WHERE t.task_type = 'quote' AND d.account_id = ? AND d.thread_id = ? AND d.thread_type = ? AND d.status = 'sent'
+      WHERE t.task_type IN ('quote', 'pipeline_quote') AND d.account_id = ? AND d.thread_id = ? AND d.thread_type = ? AND d.status = 'sent'
       AND d.sent_at IS NOT NULL AND ? >= d.started_at
       ORDER BY d.sent_at DESC LIMIT 20`, [accountId, threadId, threadType, timestamp]);
     for (const delivery of deliveries) {

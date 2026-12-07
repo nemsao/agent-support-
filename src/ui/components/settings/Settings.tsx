@@ -20,8 +20,10 @@ import LogViewer from './LogViewer';
 import { loadSeenTabs, markTabSeen, SETTINGS_WATCHLIST, hasUnseenChangelog, markChangelogSeen } from '@/utils/settingsSeenTabs';
 import { isZalo, isFacebook, isTelegram } from '@/lib/channelHelper';
 import GlobalAISettings from './GlobalAISettings';
+import QuotePipelineSettings from './QuotePipelineSettings';
+import FacebookCommentSettings from './FacebookCommentSettings';
 
-type SettingsTab = 'notifications' | 'accounts' | 'storage' | 'conversation' | 'employees' | 'workspace' | 'introduction' | 'changelog' | 'appearance' | 'proxy' | 'security' | 'webhooks' | 'logs' | 'ai';
+type SettingsTab = 'notifications' | 'accounts' | 'storage' | 'conversation' | 'employees' | 'workspace' | 'introduction' | 'changelog' | 'appearance' | 'proxy' | 'security' | 'webhooks' | 'logs' | 'ai' | 'quote' | 'fbComment';
 
 export default function Settings() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('conversation');
@@ -161,6 +163,8 @@ export default function Settings() {
   const NAV_ITEMS: { id: SettingsTab; icon: React.ReactNode; label: string; requiredPerm?: string }[] = [
     { id: 'conversation',  icon: <MessageIcon className="w-4 h-4" />, label: 'Hội thoại' },
     { id: 'ai',            icon: <BotIcon className="w-4 h-4" />, label: 'AI dùng chung' },
+    { id: 'quote',         icon: <ClipboardListIcon className="w-4 h-4" />, label: 'Báo giá tự động' },
+    { id: 'fbComment',     icon: <MessageIcon className="w-4 h-4" />, label: 'Trả lời comment FB' },
     { id: 'appearance',    icon: <PaletteIcon className="w-4 h-4" />, label: 'Giao diện' },
     { id: 'notifications', icon: <BellIcon className="w-4 h-4" />, label: 'Thông báo' },
     { id: 'accounts',      icon: <UserIcon className="w-4 h-4" />, label: 'Tài khoản', requiredPerm: 'settings_accounts' },
@@ -224,6 +228,8 @@ export default function Settings() {
       <div className="flex-1 overflow-y-auto pb-6 p-2 space-y-5">
 
         {activeTab === 'ai' && <GlobalAISettings />}
+        {activeTab === 'quote' && <QuotePipelineSettings />}
+        {activeTab === 'fbComment' && <FacebookCommentSettings />}
 
         {/* ── Appearance ── */}
         {activeTab === 'appearance' && (
